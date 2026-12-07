@@ -27,7 +27,7 @@ def assemble(root, source, rust_build, run, output, direction, comparison=nat.co
     case = nat.REVIEWED_CASES[comparison]
     review = ReviewedSlot.load(case.requirement, case.profile, case.adapter, direction, source)
     inputs = review.implementation_inputs()
-    tracked = gate.tracked_inputs(source) if source is not None else None
+    tracked = review.pinned_inputs(source)
     receipt = {"kind": "external-boundary-receipt", "requirement": case.requirement, "profile": case.profile,
                "adapter": case.adapter, "direction": direction, "result": "pass", "implementation_inputs": inputs,
                "observation": regular_ref(run, root), "artifacts": []}
@@ -43,7 +43,7 @@ def assemble(root, source, rust_build, run, output, direction, comparison=nat.co
     receipt.update(build=build_provenance(root, native, build), processes=processes,
                    artifacts=[{"path": path, "sha256": digest} for path, digest in sorted(artifacts.by_path.items())])
     validate_build(artifacts, receipt, build)
-    nat.require(review.implementation_inputs() == inputs and (source is None or gate.tracked_inputs(source) == tracked),
+    nat.require(review.implementation_inputs() == inputs and review.pinned_inputs(source) == tracked,
                 "sources changed during NAT evidence assembly")
     return export(root, output, [(receipt, review)], record_prefix=case.record_prefix)
 

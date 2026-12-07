@@ -222,6 +222,25 @@ pub struct RegistrationView<'a> {
     /// Last committed effective address set; poll expire before publishing it.
     pub advertised: &'a [Advertised],
 }
+
+impl RegistrationView<'_> {
+    fn allows_mapping(&self, protocol: u8, endpoint: SocketAddress) -> bool {
+        let port = endpoint.port();
+        self.protocol == protocol
+            && matches!(protocol, 6 | 17)
+            && port != 0
+            && !endpoint.is_unspecified()
+            && self.bindings.iter().any(|&binding| {
+                binding.port() == port
+                    && binding.same_family(endpoint)
+                    && (binding.is_unspecified() || binding.same_ip(endpoint))
+                    && !matches!((binding, endpoint),
+                        (SocketAddress::V6 { scope: a, .. }, SocketAddress::V6 { scope: b, .. })
+                            if a != 0 && a != b)
+            })
+    }
+}
+
 /// Checked plan for the real outgoing helper. It is not a success/ACK.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Reversal {
@@ -412,13 +431,7 @@ impl Core {
                 internal,
             } => {
                 let registration = self.registration(source)?.ok_or(Error::NotReady)?;
-                if registration.protocol != protocol
-                    || !matches!(protocol, 6 | 17)
-                    || !registration
-                        .bindings
-                        .iter()
-                        .any(|binding| binding.binds(internal))
-                {
+                if !registration.allows_mapping(protocol, internal) {
                     return Err(Error::InvalidInput);
                 }
             }

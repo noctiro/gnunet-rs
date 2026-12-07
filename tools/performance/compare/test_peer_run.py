@@ -42,6 +42,7 @@ class PeerRunTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "peer"
             cli = ["--reference", "reference", "--rust-node-build", "node", "--rust-hello-build", "hello",
+                   "--c-driver-build", "driver.json",
                    "--output", str(output), "--trials", str(trials), "--transport", transport, "--pairing", pairing]
             if heap:
                 cli.extend(["--valgrind", sys.executable])
@@ -52,11 +53,12 @@ class PeerRunTest(unittest.TestCase):
                   patch("execution.Inputs.load", return_value=inputs) as load,
                   patch.object(peer, "pair_trial", side_effect=trial),
                   patch.object(peer, "summary", side_effect=summarize),
-                  contextlib.redirect_stdout(io.StringIO())):
+                  contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
                 status = peer.run(args)
             self.assertEqual(load.call_args.args[1], f"peer_{transport}")
             self.assertEqual(load.call_args.kwargs["receipts"], {"rust_node": Path("node"), "rust_hello": Path("hello")})
-            self.assertEqual(load.call_args.kwargs["build_probe"], (peer.build_driver, "core-traffic"))
+            self.assertIs(load.call_args.kwargs["build_probe"], peer.CORE_DRIVERS[f"peer_{transport}"])
+            self.assertEqual(load.call_args.kwargs["driver_build"], Path("driver.json"))
             result = json.loads((output / "result.json").read_text(encoding="utf-8"))
         inputs.verify.assert_called_once_with()
         return status, result, attempts

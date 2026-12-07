@@ -4,6 +4,7 @@ import copy
 from contextlib import contextmanager
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -12,7 +13,7 @@ import tarfile
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import release as gate
 import statistics_persistence as persistence
@@ -31,38 +32,41 @@ class Baseline:
 
 
 def setUpModule():
-    Baseline.legacy = gate.read_data()
-    Baseline.req, Baseline.survey, Baseline.schema, Baseline.lock = gate.read_requirements()
-    Baseline.index = gate.load_json(gate.DATA / "release-evidence.json")
+    Baseline.req, Baseline.survey, Baseline.lock = gate.read_requirements()
+    Baseline.index = {"schema": 1, "kind": "external-release-evidence-index", "records": [],
+                      "requirements_sha256": Baseline.lock["requirements_sha256"]}
 
 
 class ReleaseControls(Baseline, unittest.TestCase):
-    def invalid_requirement(self, mutate):
-        r = copy.deepcopy(self.req)
-        mutate(r)
-        with self.assertRaises(gate.Invalid):
-            gate.validate_requirements(r, self.survey, self.schema, self.legacy)
-
-    def test_full_external_floor_and_partial_cases_retained(self):
-        cases = gate.validate_requirements(self.req, self.survey, self.schema, self.legacy)
-        self.assertEqual((len(self.req["required_subsystems"]), len(self.req["required_foundations"])), (34, 8))
-        self.assertEqual(len(self.req["registry_assignments"]), 677)
-        self.assertEqual(len(self.req["unknowns"]), 734)
-        self.assertEqual(len(cases), 156)
-        self.assertEqual(len(self.survey["paths"]), 2193)
-        self.assertFalse(self.req["C_helper_mapping_required"])
-
     def test_pending_inventory_blocks_even_empty_consistent_evidence(self):
-        bundle = gate.EvidenceBundle.read(gate.ROOT, gate.DATA / "release-evidence.json")
-        with patch.object(gate, "REVIEW_CATALOG_SHA256", None):
-            report = gate.evaluate(self.req, [bundle], self.lock["requirements_sha256"], self.survey)
+        with patch.object(gate, "reviewed_additions", return_value=None):
+            report = gate.evaluate(self.req, [], self.lock["requirements_sha256"], self.survey)
         self.assertFalse(report["release_ready"])
-        self.assertEqual(len(report["unknown_contracts"]), 734)
-        self.assertEqual(len(report["pending_cases"]) - report["draft_semantic_cases"], 156)
-        self.assertEqual(report["draft_semantic_cases"], 147)
-        self.assertEqual(len(report["pending_cases"]), 303)
-        with self.assertRaises(gate.Invalid):
-            gate.require_release(report)
+        self.assertEqual(report["unknown_contracts"], list(gate.unknown_contract_ids(self.req)))
+        retained_cases = [row["id"] for row in self.req["case_obligations"]]
+        draft_cases = [case for inventory in gate.semantic_summaries(self.req, self.survey) for case in inventory["cases"]]
+        self.assertCountEqual(report["pending_cases"], retained_cases + draft_cases)
+
+    def test_historical_names_are_resolved_without_removing_registry_assignments(self):
+        historic = {row["id"] for row in self.req["reviewed_partial_messages"]
+                    if row["disposition"] == "no-current-runtime-reference"}
+        assignments = {row["id"]: row["number"] for row in self.req["registry_assignments"]}
+        pending = {name.removeprefix("registry:") for name in gate.unknown_contract_ids(self.req)
+                   if name.startswith("registry:")}
+        self.assertEqual(assignments.keys() - pending, historic)
+        self.assertEqual(assignments["TRANSPORT_SET_QUOTA"], assignments["TRANSPORT_RECV_OK"])
+        self.assertIn("TRANSPORT_SET_QUOTA", historic)
+        self.assertTrue({"TRANSPORT_RECV_OK", "TRANSPORT_COMMUNICATOR_KX_CONFIRMATION",
+                         "TRANSPORT_COMMUNICATOR_FC_LIMITS"} <= pending)
+
+    def test_historical_review_cannot_close_a_referenced_or_different_assignment(self):
+        for change in ({"source_references": [{"path": "src/use.c", "line": 1}]}, {"number": 1}, {"required": True}):
+            with self.subTest(change=change):
+                requirements = copy.deepcopy(self.req)
+                row = next(row for row in requirements["reviewed_partial_messages"] if row["id"] == "TRANSPORT_XU_MESSAGE")
+                row.update(change)
+                with self.assertRaisesRegex(gate.Invalid, "invalid historical registry review"):
+                    gate.unknown_contract_ids(requirements)
 
     def test_reviewed_profiles_bind_current_source_paths(self):
         catalog = gate.reviewed_additions(self.req, self.survey, gate.semantic_summaries(self.req, self.survey),
@@ -71,17 +75,6 @@ class ReleaseControls(Baseline, unittest.TestCase):
             with self.subTest(profile=profile["id"]):
                 inputs = gate.implementation_inputs(gate.ROOT, profile["implementation_inputs"])
                 self.assertIn("Cargo.lock", inputs)
-
-    def test_no_helper_symbol_catalog_is_read_by_release_gate(self):
-        # This test denies every attempted API-catalog read. The externally
-        # complete owner projection remains a separate draft integrity input.
-        original = gate.load_json
-        def no_api(path):
-            self.assertNotIn("spec/gnunet/api/", str(path))
-            return original(path)
-        with patch.object(gate, "load_json", no_api):
-            req, survey, schema, _ = gate.read_requirements()
-            gate.validate_requirements(req, survey, schema, self.legacy)
 
     def test_only_profile_inputs_invalidate_actor_and_package_bindings(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -103,43 +96,7 @@ class ReleaseControls(Baseline, unittest.TestCase):
             with self.assertRaises(gate.Invalid):
                 gate.implementation_inputs(root, scope)
 
-    def test_owner_cannot_be_dropped_or_downgraded(self):
-        self.invalid_requirement(lambda x: x["required_subsystems"].pop())
-        self.invalid_requirement(lambda x: x["required_foundations"].pop())
-        self.invalid_requirement(lambda x: x.update(C_helper_mapping_required=True))
-
-    def test_all_numeric_aliases_and_zero_reference_identities_retained(self):
-        self.invalid_requirement(lambda x: x["registry_assignments"].pop())
-        def dedup(x):
-            seen = set()
-            x["registry_assignments"] = [r for r in x["registry_assignments"] if r["number"] not in seen and not seen.add(r["number"])]
-        self.invalid_requirement(dedup)
-        self.assertIn("PSYC_MESSAGE_HEADER", {x["id"] for x in self.req["registry_assignments"]})
-
-    def test_nonregistry_and_zero_token_capabilities_cannot_disappear(self):
-        self.invalid_requirement(lambda x: x["nonregistry_obligations"].pop())
-        self.invalid_requirement(lambda x: x["unknowns"].__setitem__(slice(None), [r for r in x["unknowns"] if not r["id"].startswith("nonregistry:")]))
-        for name in ["src/service/rest/identity_plugin.c", "src/service/transport/gnunet-communicator-http3.c"]:
-            self.assertIn(name, self.survey["paths"])
-
-    def test_unknowns_cannot_be_deleted_completed_or_waived(self):
-        self.invalid_requirement(lambda x: x["unknowns"].pop())
-        self.invalid_requirement(lambda x: x["unknowns"][0].update(status="complete"))
-        self.invalid_requirement(lambda x: x.update(complete_semantic_inventory=True))
-        self.invalid_requirement(lambda x: x["coverage_policy"].update(unknowns_may_be_waived_by_evidence=True))
-
-    def test_generated_macro_non_C_and_supported_variant_review_remain_blocking(self):
-        for suffix in ["generated-non-C", "build-platform-variants", "third-party-negotiation", "submodules-docs"]:
-            self.invalid_requirement(lambda x, suffix=suffix: x["unknowns"].__setitem__(slice(None), [r for r in x["unknowns"] if r["id"] != "survey:" + suffix]))
-
-    def test_contract_state_failure_profile_cases_cannot_shrink(self):
-        self.invalid_requirement(lambda x: x["case_obligations"].pop())
-        self.invalid_requirement(lambda x: x["reviewed_partial_operations"][0]["required_cases"].pop())
-        self.invalid_requirement(lambda x: x["reviewed_partial_profiles"][-1]["required_operations"].pop())
-        self.invalid_requirement(lambda x: x["case_obligations"][0].update(profile_direction_review="reviewed", evidence_slots=[]))
-
-    def test_false_credit_and_unknown_extra_fields_rejected(self):
-        self.invalid_requirement(lambda x: x.update(full_GNUnet_conformance_verified=True))
+    def test_evidence_index_cannot_declare_release_readiness(self):
         r = copy.deepcopy(self.index)
         r["release_ready"] = True
         with tempfile.TemporaryDirectory() as temp:
@@ -152,7 +109,7 @@ class ReleaseControls(Baseline, unittest.TestCase):
             s = copy.deepcopy(self.survey)
             s[field] = True
             with self.assertRaises(gate.Invalid):
-                gate.validate_requirements(self.req, s, self.schema, self.legacy)
+                gate.validate_requirements(self.req, s, self.lock)
 
     def test_new_implementation_status_cannot_rewrite_review_lock(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -177,13 +134,17 @@ class ReleaseControls(Baseline, unittest.TestCase):
                 with self.assertRaises(gate.Invalid):
                     gate.regular(root, name)
 
-    def test_missing_reference_schema_or_requirement_bytes_are_not_accepted(self):
+    def test_current_baseline_is_self_contained_and_rejects_changed_requirements(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            for name in ["release-lock.json", "release-requirements.json", "release-source-index.json", "release-evidence.schema.json"]:
+            for name in ("release-lock.json", "release-requirements.json", "release-source-index.json"):
                 (root / name).write_bytes((gate.DATA / name).read_bytes())
-            (root / "release-requirements.json").write_text("{}")
-            with self.assertRaises(gate.Invalid):
+            self.assertEqual(gate.read_requirements(root), (self.req, self.survey, self.lock))
+
+            requirements = copy.deepcopy(self.req)
+            requirements["case_obligations"].pop()
+            (root / "release-requirements.json").write_text(json.dumps(requirements))
+            with self.assertRaisesRegex(gate.Invalid, "unreviewed release input: release-requirements.json"):
                 gate.read_requirements(root)
 
 
@@ -195,13 +156,15 @@ class ReceiptFixture(unittest.TestCase):
         self.req = copy.deepcopy(Baseline.req)
         self.survey = {"ref.c": {"kind": "file", "sha256": "1" * 64}}
         self.scope = {"files": ["src.rs"], "directories": []}
-        for name in ["binary", "loaded", "raw", "observation", "review", "build-config", "build-receipt", "src.rs"]:
+        for name in ["binary", "loaded", "raw", "observation", "build-config", "build-receipt", "src.rs"]:
             (self.root / name).write_text("synthetic " + name)
         self.inputs = gate.implementation_inputs(self.root, self.scope)
-        self.script = self.root / "adapter.py"
+        self.script = self.root / "tools/external-contracts/adapter.py"
+        self.script.parent.mkdir(parents=True)
         self.script.write_text('import sys,json,hashlib\np=sys.argv[sys.argv.index("--receipt")+1]\nprint(json.dumps({"receipt_sha256":hashlib.sha256(open(p,"rb").read()).hexdigest(),"semantic_verdict":"pass"}))\n')
-        self.adapter = {"id": "synthetic-test-only", "script": "adapter.py", "sha256": gate.sha(self.script), "review": "synthetic control, no protocol credit"}
-        self.receipt = {"schema": 1, "kind": "external-boundary-receipt", "requirement": "core.init-loopback:case:1", "profile": "core-host-selfloop", "direction": "C-to-Rust", "adapter": self.adapter["id"], "result": "pass", "implementation_inputs": self.inputs, "reference_revision": gate.REVISION, "reference_inputs": self.survey, "build": {"profile": "synthetic", "argv": ["test-only"], "toolchain": {"python": "test"}, "binaries": [self.ref("binary")], "inputs": [self.ref("build-config")], "receipt": self.ref("build-receipt")}, "processes": [], "artifacts": [self.ref("raw")], "observation": self.ref("observation"), "review": self.ref("review")}
+        self.adapter = {"id": "synthetic-test-only", "script": self.script.relative_to(self.root).as_posix(),
+                        "review": "synthetic control, no protocol credit"}
+        self.receipt = {"schema": gate.GIT_RECEIPT_SCHEMA, "kind": "external-boundary-receipt", "requirement": "core.init-loopback:case:1", "profile": "core-host-selfloop", "direction": "C-to-Rust", "adapter": self.adapter["id"], "result": "pass", "implementation_inputs": self.inputs, "reference_revision": gate.REVISION, "reference_inputs_sha256": gate.canonical_digest(self.survey), "build": {"profile": "synthetic", "argv": ["test-only"], "toolchain": {"python": "test"}, "binaries": [self.ref("binary")], "inputs": [self.ref("build-config")], "receipt": self.ref("build-receipt")}, "processes": [], "artifacts": [self.ref("raw")], "observation": self.ref("observation")}
         self.case = next(x for x in self.req["case_obligations"] if x["id"] == self.receipt["requirement"])
         self.case["profile_direction_review"] = "reviewed"
         self.case["evidence_slots"] = [{key: self.receipt[key] for key in ("profile", "direction", "adapter")}]
@@ -220,9 +183,9 @@ class ReceiptFixture(unittest.TestCase):
 
 
     def bind_review(self, case, profile):
-        review = gate.evidence_review(case, profile, self.receipt["direction"], self.adapter)
-        (self.root / "review").write_text(json.dumps(review))
-        self.receipt["review"] = self.ref("review")
+        with patch.object(gate, "ROOT", self.root):
+            self.receipt["slot_binding_sha256"] = gate.slot_binding_digest(
+                case, profile, self.receipt["direction"], self.adapter)
 
 
     def verify(self, adapters=True, *, published_reference=None):
@@ -232,7 +195,8 @@ class ReceiptFixture(unittest.TestCase):
             return gate.verify_receipt(raw, self.path, {self.case["id"]: self.case},
                                        {self.profile["id"]: self.profile},
                                        lambda profile: gate.implementation_inputs(self.root, profile["implementation_inputs"]),
-                                       self.survey, self.root, {self.adapter["id"]: self.adapter} if adapters else {},
+                                       gate.canonical_digest(self.survey), self.root,
+                                       {self.adapter["id"]: self.adapter} if adapters else {},
                                        published_reference=published_reference)
 
 
@@ -293,7 +257,7 @@ class UdpReceiptControls(ReceiptFixture):
         for name in ("archive", "signature"):
             files[name]["sha256"] = identity[name + "_sha256"]
         self.receipt.pop("reference_revision")
-        self.receipt.pop("reference_inputs")
+        self.receipt.pop("reference_inputs_sha256")
         source = identity | {"source_tree_sha256": "a" * 64, "version": "0.0.0"}
         self.receipt.update(schema=2, published_reference={"source": source, "files": files})
         with self.assertRaisesRegex(gate.Invalid, "no reviewed signed package"):
@@ -321,17 +285,24 @@ class ReceiptControls(ReceiptFixture):
         with self.assertRaises(gate.Invalid):
             self.verify(adapters=False)
 
-    def test_current_gate_registers_no_historical_receipt_as_current(self):
-        self.assertEqual(self.req["evidence_adapters"], [])
-        self.assertEqual(Baseline.index["records"], [])
+    def test_shared_artifact_is_hashed_once_before_and_once_after_adapter(self):
+        self.receipt["artifacts"].append(self.ref("binary"))
+        with patch.object(gate, "sha", wraps=gate.sha) as hash_file:
+            self.verify()
+        self.assertEqual(hash_file.call_args_list.count(call((self.root / "binary").resolve())), 2)
+
+    def test_shared_artifact_must_use_the_same_digest_in_every_role(self):
+        self.receipt["artifacts"].append({"path": "binary", "sha256": "0" * 64})
+        with self.assertRaisesRegex(gate.Invalid, "conflicting artifact digests: binary"):
+            self.verify()
 
     def test_old_or_partial_implementation_source_map_rejected(self):
         self.rejected(lambda x: x.update(implementation_inputs={}))
 
-    def test_reference_revision_and_full_reference_map_are_required(self):
+    def test_reference_revision_and_source_survey_digest_are_required(self):
         self.rejected(lambda x: x.update(reference_revision="old"))
         self.receipt["reference_revision"] = gate.REVISION
-        self.rejected(lambda x: x.update(reference_inputs={}))
+        self.rejected(lambda x: x.update(reference_inputs_sha256="0" * 64))
 
     def test_actual_binary_drift_cannot_be_relabelled_as_same_actor(self):
         self.rejected(lambda x: x["processes"][0].update(binary_after="0" * 64))
@@ -360,19 +331,38 @@ class ReceiptControls(ReceiptFixture):
         p = copy.deepcopy(self.receipt["processes"][0]);p["role"] = "mock-core-service"
         self.rejected(lambda x: x["processes"].append(p))
 
-    def test_artifact_tamper_missing_review_and_empty_build_rejected(self):
+    def test_changed_artifact_is_rejected(self):
         (self.root / "raw").write_text("changed")
-        with self.assertRaises(gate.Invalid):
-            self.verify()
-        self.receipt["artifacts"] = [self.ref("raw")]
-        (self.root / "review").unlink()
-        with self.assertRaises(gate.Invalid):
+        with self.assertRaisesRegex(gate.Invalid, "artifact/source digest mismatch: raw"):
             self.verify()
 
-    def test_unbound_adapter_source_rejected(self):
-        self.script.write_text("print('pass')")
-        with self.assertRaises(gate.Invalid):
+    def test_missing_or_incorrect_slot_binding_is_rejected(self):
+        self.receipt["slot_binding_sha256"] = "0" * 64
+        with self.assertRaisesRegex(gate.Invalid, "receipt does not bind the reviewed slot"):
             self.verify()
+        self.receipt.pop("slot_binding_sha256")
+        with self.assertRaisesRegex(gate.Invalid, "invalid fields: external receipt"):
+            self.verify()
+
+    def test_changed_adapter_source_invalidates_the_old_slot(self):
+        self.verify()
+        self.script.write_bytes(self.script.read_bytes() + b"\n# revised checkout source\n")
+        with self.assertRaisesRegex(gate.Invalid, "receipt does not bind the reviewed slot"):
+            self.verify()
+        self.bind_review(self.case, self.profile)
+        self.verify()
+
+    def test_adapter_source_must_remain_unchanged_during_verification(self):
+        run = gate.subprocess.run
+
+        def change_after_verification(*args, **kwargs):
+            result = run(*args, **kwargs)
+            self.script.write_bytes(self.script.read_bytes() + b"\n# changed during verification\n")
+            return result
+
+        with patch.object(gate.subprocess, "run", side_effect=change_after_verification):
+            with self.assertRaisesRegex(gate.Invalid, "adapter changed during release verification"):
+                self.verify()
 
     def test_wrong_profile_unknown_direction_and_case_rejected(self):
         self.rejected(lambda x: x.update(direction="C-ABI-helper"))
@@ -389,7 +379,7 @@ class ReceiptControls(ReceiptFixture):
         with self.assertRaisesRegex(gate.Invalid, "no reviewed evidence slot"):
             self.verify()
         self.receipt["direction"] = "C-to-Rust"
-        # Even a registered and pinned adapter can only verify its reviewed slot.
+        # A registered adapter can only verify its reviewed slot.
         self.adapter["id"] = self.receipt["adapter"] = "another-adapter"
         with self.assertRaisesRegex(gate.Invalid, "no reviewed evidence slot"):
             self.verify()
@@ -399,13 +389,13 @@ class ReceiptControls(ReceiptFixture):
 
     def test_duplicate_case_direction_does_not_inflate_coverage(self):
         self.survey = Baseline.survey["paths"]
-        self.receipt["reference_inputs"] = self.survey
+        self.receipt["reference_inputs_sha256"] = gate.canonical_digest(self.survey)
         self.verify()
         self.req["evidence_adapters"] = [self.adapter]
         index = {"schema": 1, "kind": "external-release-evidence-index", "requirements_sha256": "a" * 64,
                  "records": [self.ref("receipt.json"), self.ref("receipt.json")]}
         bundle = write_bundle_index(self.root, index)
-        with patch.object(gate, "ROOT", self.root), patch.object(gate, "REVIEW_CATALOG_SHA256", None):
+        with patch.object(gate, "ROOT", self.root), patch.object(gate, "reviewed_additions", return_value=None):
             with self.assertRaisesRegex(gate.Invalid, "duplicate evidence receipt"):
                 gate.evaluate(self.req, [bundle], "a" * 64, Baseline.survey)
 
@@ -451,33 +441,78 @@ class EvidenceBundleControls(ReceiptFixture):
     def write_bundle(self, name, direction):
         root = self.root / name
         root.mkdir()
-        receipt = dict(self.receipt, direction=direction, reference_inputs=Baseline.survey["paths"])
+        receipt = dict(self.receipt, direction=direction, reference_inputs_sha256=gate.canonical_digest(Baseline.survey["paths"]))
         for path in {ref["path"] for ref in gate.receipt_files(receipt)}:
             shutil.copyfile(self.root / path, root / path)
-        review = gate.evidence_review(self.case, self.profile, direction, self.adapter)
-        (root / "review").write_text(json.dumps(review))
-        receipt["review"] = {"path": "review", "sha256": gate.sha(root / "review")}
+        with patch.object(gate, "ROOT", self.root):
+            receipt["slot_binding_sha256"] = gate.slot_binding_digest(self.case, self.profile, direction, self.adapter)
         path = root / self.path.name
         path.write_text(json.dumps(receipt))
         return write_bundle_index(root, dict(Baseline.index,
                                              records=[{"path": path.name, "sha256": gate.sha(path)}]))
 
-    def evaluate_bundles(self, *bundles):
-        with patch.object(gate, "ROOT", self.root), patch.object(gate, "REVIEW_CATALOG_SHA256", None):
+    def evaluate_bundles(self, *bundles, report_invalid=False):
+        with patch.object(gate, "ROOT", self.root), patch.object(gate, "reviewed_additions", return_value=None):
             return gate.evaluate(self.req, bundles, Baseline.lock["requirements_sha256"],
-                                 Baseline.survey)
+                                 Baseline.survey, report_invalid_evidence=report_invalid)
 
     def test_distinct_slots_with_the_same_receipt_and_artifact_paths(self):
         report = self.evaluate_bundles(self.forward, self.reverse)
-        self.assertEqual(report["integrity_checked_receipts"], 2)
+        self.assertEqual(len(report["verified_evidence_slots"]), 2)
         self.assertNotIn(self.case["id"], report["pending_cases"])
         self.assertFalse(report["release_ready"])
+
+    def test_local_results_use_original_inputs_and_share_the_bundle_gate(self):
+        results = self.root / "local"
+        results.mkdir()
+        (results / gate.LOCAL_INPUT_ROOT).write_text(str(self.root.resolve()))
+        name = gate.local_result_name(self.case["id"], self.profile["id"], "C-to-Rust", "pinned")
+        (results / name).write_bytes((self.forward.root / self.path.name).read_bytes())
+        # A misplaced receipt must not claim another slot.
+        (results / "wrong.json").write_bytes((results / name).read_bytes())
+        local = list(gate.local_results(results, reference_source_checked=True))
+        report = self.evaluate_bundles(*local, self.reverse, report_invalid=True)
+        self.assertEqual(len(report["verified_evidence_slots"]), 2)
+        self.assertEqual(len(report["invalid_evidence"]), 1)
+        self.assertIn("local result identity mismatch", report["invalid_evidence"][0]["error"])
+
+        # The gate reads the originals; the portable copy cannot mask input drift.
+        (self.root / "raw").write_bytes(b"changed")
+        report = self.evaluate_bundles(*local, self.reverse, report_invalid=True)
+        self.assertEqual([slot["direction"] for slot in report["verified_evidence_slots"]], ["Rust-to-C"])
+        self.assertTrue(any("artifact/source digest mismatch: raw" in invalid["error"]
+                            for invalid in report["invalid_evidence"]))
+        unchecked = gate.local_results(results, reference_source_checked=False)
+        report = self.evaluate_bundles(*unchecked, report_invalid=True)
+        self.assertFalse(report["verified_evidence_slots"])
+        self.assertTrue(all("needs the reference checkout" in invalid["error"]
+                            for invalid in report["invalid_evidence"]))
 
     def test_duplicate_slot_across_bundles_is_rejected(self):
         root = self.root / "duplicate"
         shutil.copytree(self.forward.root, root)
         with self.assertRaisesRegex(gate.Invalid, "duplicate case/profile/direction/reference"):
             self.evaluate_bundles(self.forward, gate.EvidenceBundle.read(root))
+        report = self.evaluate_bundles(self.forward.root, root, self.reverse.root, report_invalid=True)
+        self.assertEqual({row["input"] for row in report["invalid_evidence"]}, {str(self.forward.root), str(root)})
+        self.assertEqual([slot["direction"] for slot in report["verified_evidence_slots"]], ["Rust-to-C"])
+        self.assertFalse(report["release_ready"])
+
+    def test_report_invalid_evidence_keeps_only_complete_bundle_slots(self):
+        missing = self.root / "missing-index"
+        missing.mkdir()
+        index = gate.load_json(self.forward.index_path)
+        index["records"].append({"path": "missing-receipt.json", "sha256": "1" * 64})
+        write_bundle_index(self.forward.root, index)
+        with patch.object(gate, "verify_receipt", wraps=gate.verify_receipt) as verify:
+            report = self.evaluate_bundles(missing, self.forward.root, self.reverse.root, report_invalid=True)
+        self.assertEqual(verify.call_count, 2)
+        errors = {row["input"]: row["error"] for row in report["invalid_evidence"]}
+        self.assertIn("index.json", errors[str(missing)])
+        self.assertIn("missing-receipt.json", errors[str(self.forward.root)])
+        self.assertEqual([slot["direction"] for slot in report["verified_evidence_slots"]], ["Rust-to-C"])
+        self.assertIn(self.case["id"], report["pending_cases"])
+        self.assertFalse(report["release_ready"])
 
     def test_missing_file_cannot_be_resolved_from_a_different_root(self):
         (self.reverse.root / "raw").unlink()
@@ -496,10 +531,16 @@ class EvidenceBundleControls(ReceiptFixture):
         with patch.object(gate, "verify_receipt", side_effect=change_index):
             with self.assertRaisesRegex(gate.Invalid, "evidence index changed during release verification"):
                 self.evaluate_bundles(self.forward, self.reverse)
+            self.forward.index_path.write_bytes(self.forward.index_bytes)
+            report = self.evaluate_bundles(self.forward.root, self.reverse.root, report_invalid=True)
+        invalid, = report["invalid_evidence"]
+        self.assertEqual(invalid["input"], str(self.forward.root))
+        self.assertIn("evidence index changed during release verification", invalid["error"])
+        self.assertEqual([slot["direction"] for slot in report["verified_evidence_slots"]], ["Rust-to-C"])
 
 
 class ReviewedCatalogControls(ReceiptFixture):
-    """Synthetic catalog fixtures, isolated from canonical approval."""
+    """Synthetic catalog fixtures, isolated from the checkout catalog."""
 
     def setUp(self):
         super().setUp()
@@ -511,7 +552,7 @@ class ReviewedCatalogControls(ReceiptFixture):
         self.catalog_survey["paths"].update(self.survey)
         self.catalog = {
             "schema": 2, "kind": "external-release-review-catalog",
-            "stage2_lock_sha256": gate.RELEASE_LOCK_SHA256, "reference_revision": gate.REVISION,
+            "release_lock_sha256": gate.RELEASE_LOCK_SHA256, "reference_revision": gate.REVISION,
             "operations": [{
                 "id": operation_id, "owner": "statistics", "contract": "Synthetic operation",
                 "source_refs": [{"path": "ref.c", "sha256": self.survey["ref.c"]["sha256"],
@@ -532,7 +573,7 @@ class ReviewedCatalogControls(ReceiptFixture):
             "dispositions": [],
         }
         self.receipt.update(requirement=self.case_id, profile=profile_id,
-                            reference_inputs=self.catalog_survey["paths"])
+                            reference_inputs_sha256=gate.canonical_digest(self.catalog_survey["paths"]))
         self.bind_review(self.catalog["cases"][0], self.catalog["profiles"][0])
         for row in self.baseline["semantic_inventories"]:
             destination = self.root / row["path"]
@@ -540,42 +581,55 @@ class ReviewedCatalogControls(ReceiptFixture):
             destination.write_bytes((gate.DATA / row["path"]).read_bytes())
         self.catalog_path = self.root / gate.REVIEW_CATALOG_NAME
 
-    def evaluate_catalog(self, records=(), pinned=True, expected_digest=None, reference_source=None):
+    def evaluate_catalog(self, records=(), reference_source=None, *, evidence_root=None):
         self.catalog_path.write_text(json.dumps(self.catalog))
-        pin = (expected_digest or gate.sha(self.catalog_path)) if pinned else None
-        bundle = write_bundle_index(self.root, dict(Baseline.index, records=list(records)))
-        with patch.object(gate, "ROOT", self.root), patch.object(gate, "REVIEW_CATALOG_SHA256", pin):
+        bundle = write_bundle_index(evidence_root or self.root, dict(Baseline.index, records=list(records)))
+        with patch.object(gate, "ROOT", self.root):
             return gate.evaluate(self.baseline, [bundle], Baseline.lock["requirements_sha256"],
                                  self.catalog_survey, self.root, reference_source)
 
-    def test_review_catalog_cannot_self_pin_even_if_its_evidence_is_provided(self):
-        report = self.evaluate_catalog(pinned=False)
-        self.assertNotIn("reviewed_additions", report)
-        self.assertNotIn(self.case_id, report["pending_cases"])
-        self.path.write_text(json.dumps(self.receipt))
-        with self.assertRaisesRegex(gate.Invalid, "unknown case/direction"):
-            self.evaluate_catalog([self.ref(self.path.name)], pinned=False)
+    def test_bundle_cannot_replace_the_checkout_catalog_or_adapter(self):
+        bundle = self.root / "incoming"
+        bundle.mkdir()
+        for ref in gate.receipt_files(self.receipt):
+            path = ref["path"]
+            shutil.copyfile(self.root / path, bundle / path)
+        (bundle / gate.REVIEW_CATALOG_NAME).write_text("{}")
+        untrusted_script = bundle / self.adapter["script"]
+        untrusted_script.parent.mkdir(parents=True)
+        untrusted_script.write_text("raise SystemExit('bundle adapter executed')")
+        receipt = bundle / self.path.name
+        receipt.write_text(json.dumps(self.receipt))
+
+        def evaluate():
+            return self.evaluate_catalog([{"path": receipt.name, "sha256": gate.sha(receipt)}],
+                                         evidence_root=bundle)
+
+        self.assertEqual(len(evaluate()["verified_evidence_slots"]), 1)
+        receipt.write_text(json.dumps(dict(self.receipt, script=self.adapter["script"])))
+        with self.assertRaisesRegex(gate.Invalid, "invalid fields: external receipt"):
+            evaluate()
 
     def test_shared_implementation_inputs_preserve_concrete_slot_binding(self):
         self.path.write_text(json.dumps(self.receipt))
         record = self.ref(self.path.name)
         self.catalog["implementation_input_scopes"] = {"native-build": self.scope}
         self.catalog["profiles"][0]["implementation_inputs"] = "native-build"
-        self.assertEqual(self.evaluate_catalog([record])["integrity_checked_receipts"], 1)
+        self.assertEqual(len(self.evaluate_catalog([record])["verified_evidence_slots"]), 1)
         self.catalog["implementation_input_scopes"] = {"unused-build": self.scope}
         with self.assertRaisesRegex(gate.Invalid, "unknown implementation input scope"):
             self.evaluate_catalog([record])
 
-    def test_pinned_catalog_authorizes_exact_evidence_without_displacing_the_floor(self):
+    def test_checkout_catalog_authorizes_exact_evidence_without_displacing_the_floor(self):
         pending = self.evaluate_catalog()
         self.assertIn(self.case_id, pending["pending_cases"])
-        self.assertEqual(pending["reviewed_additions"]["cases"], [self.case_id])
+        self.assertIn(self.case_id, [row["case"] for row in pending["pending_evidence_slots"]])
         self.path.write_text(json.dumps(self.receipt))
         report = self.evaluate_catalog([self.ref(self.path.name)])
-        self.assertEqual(report["integrity_checked_receipts"], 1)
+        self.assertEqual(len(report["verified_evidence_slots"]), 1)
         self.assertEqual(report["pending_cases"], [x for x in pending["pending_cases"] if x != self.case_id])
-        self.assertEqual(report["unknown_contracts"], [x["id"] for x in self.baseline["unknowns"]])
-        self.assertEqual(report["retained_state_failure_cases"], len(self.baseline["case_obligations"]))
+        self.assertEqual(report["unknown_contracts"], list(gate.unknown_contract_ids(self.baseline)))
+        self.assertTrue({row["id"] for row in self.baseline["case_obligations"]} <= set(report["pending_cases"]))
         self.assertEqual(self.baseline, Baseline.req)
         self.assertFalse(report["release_ready"])
         self.receipt["direction"] = "Rust-to-C"
@@ -583,42 +637,11 @@ class ReviewedCatalogControls(ReceiptFixture):
         with self.assertRaisesRegex(gate.Invalid, "no reviewed evidence slot"):
             self.evaluate_catalog([self.ref(self.path.name)])
 
-    def test_independent_bundles_keep_verified_slots_and_recheck_their_build_inputs(self):
-        self.catalog_path.write_text(json.dumps(self.catalog))
-        self.path.write_text(json.dumps(self.receipt))
-        write_bundle_index(self.root, dict(Baseline.index, records=[self.ref(self.path.name)]))
-        invalid = self.root / "invalid"
-        invalid.mkdir()
-        (invalid / "index.json").write_text("{}")
-        args = (self.baseline, [self.root, invalid], Baseline.lock["requirements_sha256"],
-                self.catalog_survey, self.root, None)
-
-        with (patch.object(gate, "ROOT", self.root),
-              patch.object(gate, "REVIEW_CATALOG_SHA256", gate.sha(self.catalog_path))):
-            good, bad = gate.independent_reports(*args)
-            self.assertEqual(good["report"]["integrity_checked_receipts"], 1)
-            self.assertIn("invalid fields: evidence index", bad["error"])
-
-            read = gate.EvidenceBundle.read
-
-            def change_after_first_check(root):
-                if root == invalid:
-                    (self.root / "src.rs").write_text("changed after the valid bundle")
-                return read(root)
-
-            with patch.object(gate.EvidenceBundle, "read", side_effect=change_after_first_check):
-                stale, bad = gate.independent_reports(*args)
-            self.assertNotIn("report", stale)
-            self.assertIn("profile inputs changed during release verification", stale["error"])
-            self.assertIn("invalid fields: evidence index", bad["error"])
-
-    def test_catalog_rejects_wrong_pin_wrong_baseline_and_waiver(self):
-        with self.assertRaisesRegex(gate.Invalid, "digest mismatch"):
-            self.evaluate_catalog(expected_digest="1" * 64)
-        self.catalog["stage2_lock_sha256"] = "1" * 64
+    def test_catalog_rejects_wrong_baseline_and_waiver(self):
+        self.catalog["release_lock_sha256"] = "1" * 64
         with self.assertRaisesRegex(gate.Invalid, "different release baseline"):
             self.evaluate_catalog()
-        self.catalog["stage2_lock_sha256"] = gate.RELEASE_LOCK_SHA256
+        self.catalog["release_lock_sha256"] = gate.RELEASE_LOCK_SHA256
         self.catalog["unknowns"] = []
         with self.assertRaisesRegex(gate.Invalid, "invalid fields: review catalog"):
             self.evaluate_catalog()
@@ -628,7 +651,7 @@ class ReviewedCatalogControls(ReceiptFixture):
         operation["id"] = self.baseline["reviewed_partial_operations"][0]["id"]
         with self.assertRaisesRegex(gate.Invalid, "reuses an existing identity"):
             self.evaluate_catalog()
-        operation["id"] = gate.semantic_summaries(self.baseline, self.catalog_survey)[0]["draft_operations"][0]
+        operation["id"] = next(iter(gate.semantic_summaries(self.baseline, self.catalog_survey)[0]["operations"]))
         with self.assertRaisesRegex(gate.Invalid, "changed the retained semantic operation"):
             self.evaluate_catalog()
 
@@ -643,11 +666,10 @@ class ReviewedCatalogControls(ReceiptFixture):
         self.bind_review(case, profile)
         pending = self.evaluate_catalog()
         self.assertEqual(pending["pending_cases"].count(case["id"]), 1)
-        self.assertEqual(pending["retained_state_failure_cases"], len(self.baseline["case_obligations"]))
         self.path.write_text(json.dumps(self.receipt))
         record = self.ref(self.path.name)
         report = self.evaluate_catalog([record])
-        self.assertEqual(report["integrity_checked_receipts"], 1)
+        self.assertEqual(len(report["verified_evidence_slots"]), 1)
         self.assertNotIn(case["id"], report["pending_cases"])
         self.assertFalse(report["release_ready"])
         case["contract"] = "narrower contract"
@@ -667,18 +689,22 @@ class ReviewedCatalogControls(ReceiptFixture):
             self.evaluate_catalog()
 
     def test_reference_only_classification_preserves_registry_floor(self):
-        row = {"id": "registry:TRANSPORT_XU_MESSAGE", "decision": "reference-only",
-               "reason": "Fixture for a source-reviewed inactive registration",
+        row = {"id": "registry:DUMMY", "decision": "reference-only",
+               "reason": "Synthetic review of an otherwise unclassified registration",
                "source_refs": self.catalog["operations"][0]["source_refs"]}
         self.catalog["dispositions"].append(row)
         report = self.evaluate_catalog()
-        self.assertNotIn(row["id"], report["unknown_contracts"])
-        self.assertEqual(report["registry_assignments"], len(self.baseline["registry_assignments"]))
-        self.assertIn(row["id"], {x["id"] for x in self.baseline["unknowns"]})
+        unknowns = gate.unknown_contract_ids(self.baseline)
+        self.assertIn(row["id"], unknowns)
+        self.assertCountEqual(report["unknown_contracts"],
+                              [name for name in unknowns if name != row["id"]])
         for forbidden in ("owner:statistics", "registry:CORE_INIT", "registry:FS_CADET_QUERY"):
             row["id"] = forbidden
             with self.assertRaisesRegex(gate.Invalid, "required behavior"):
                 self.evaluate_catalog()
+        row["id"] = "registry:TRANSPORT_XU_MESSAGE"
+        with self.assertRaisesRegex(gate.Invalid, "disposition has no retained obligation"):
+            self.evaluate_catalog()
 
     def test_mapped_registry_obligation_cannot_omit_retained_cases(self):
         self.catalog["dispositions"].append(
@@ -718,7 +744,7 @@ class ReviewedCatalogControls(ReceiptFixture):
         ref = self.ref(self.path.name)
         case = self.catalog["cases"][0]
         case["evidence_slots"].append(dict(case["evidence_slots"][0], direction="Rust-to-C"))
-        self.assertEqual(self.evaluate_catalog([ref])["integrity_checked_receipts"], 1)
+        self.assertEqual(len(self.evaluate_catalog([ref])["verified_evidence_slots"]), 1)
         case["contract"] = "Changed contract for the same case"
         with self.assertRaisesRegex(gate.Invalid, "does not bind the reviewed slot"):
             self.evaluate_catalog([ref])
@@ -738,25 +764,43 @@ class ReviewedCatalogControls(ReceiptFixture):
         with self.assertRaisesRegex(gate.Invalid, "unrelated profile, direction or adapter"):
             self.evaluate_catalog()
 
-    def test_catalog_checks_original_source_and_adapter_pins_before_any_receipt(self):
+    def test_catalog_checks_reference_sources_and_adapter_paths_without_receipts(self):
         ref = self.catalog["operations"][0]["source_refs"][0]
         original = ref["sha256"]
         ref["sha256"] = "0" * 64
         with self.assertRaisesRegex(gate.Invalid, "absent or hash differs"):
             self.evaluate_catalog()
         ref["sha256"] = original
-        self.script.write_text("print('changed adapter')")
-        with self.assertRaisesRegex(gate.Invalid, "digest mismatch"):
+        self.script.unlink()
+        with self.assertRaisesRegex(gate.Invalid, "missing/nonregular file"):
             self.evaluate_catalog()
 
+    def test_catalog_cannot_select_generated_adapter_code(self):
+        generated = self.root / "target/adapter.py"
+        generated.parent.mkdir()
+        shutil.copyfile(self.script, generated)
+        self.adapter["script"] = generated.relative_to(self.root).as_posix()
+        with self.assertRaisesRegex(gate.Invalid, "generated path in review inputs"):
+            self.evaluate_catalog()
 
+    def test_catalog_change_during_verification_rejects_results(self):
+        verify = gate.verify_receipt
+
+        def mutate_catalog(*args, **kwargs):
+            key = verify(*args, **kwargs)
+            self.catalog_path.write_bytes(self.catalog_path.read_bytes() + b"\n")
+            return key
+
+        self.path.write_text(json.dumps(self.receipt))
+        with patch.object(gate, "verify_receipt", side_effect=mutate_catalog):
+            with self.assertRaisesRegex(gate.Invalid, "review input changed during release verification: .*catalog"):
+                self.evaluate_catalog([self.ref(self.path.name)])
 
 class SemanticDraftControls(unittest.TestCase):
     """Actual pending catalog mutations; no protocol/runtime completion proof."""
     @classmethod
     def setUpClass(cls):
-        cls.req, cls.survey, cls.schema, cls.lock = gate.read_requirements()
-        cls.legacy = gate.read_data()
+        cls.req, cls.survey, cls.lock = gate.read_requirements()
         cls.path = gate.DATA / cls.req["semantic_inventories"][0]["path"]
         cls.inventory = gate.load_json(cls.path)
 
@@ -766,13 +810,13 @@ class SemanticDraftControls(unittest.TestCase):
         with self.assertRaises(gate.Invalid):
             gate.validate_inventory(row, self.req["registry_assignments"], self.survey["paths"], gate.REVISION, gate.DIRECTIONS)
 
-    def test_canonical_draft_counts_and_original_floor_are_distinct(self):
-        gate.validate_requirements(self.req, self.survey, self.schema, self.legacy)
+    def test_draft_inventory_is_separate_from_release_cases(self):
+        gate.validate_requirements(self.req, self.survey, self.lock)
         rows = gate.semantic_summaries(self.req, self.survey)
         self.assertEqual(len(rows), 1)
-        self.assertEqual((len(rows[0]["draft_operations"]), len(rows[0]["draft_cases"]), len(rows[0]["draft_profiles"]), len(rows[0]["draft_registry_classifications"])), (38, 147, 18, 23))
-        self.assertEqual(len(self.req["unknowns"]), 734)
-        self.assertEqual(len(self.req["case_obligations"]), 156)
+        for section in ("operations", "cases", "profiles", "registry_classifications"):
+            self.assertEqual(list(rows[0][section]), [row["id"] for row in self.inventory[section]])
+        self.assertTrue(set(rows[0]["cases"]).isdisjoint(row["id"] for row in self.req["case_obligations"]))
         self.assertEqual(self.req["evidence_adapters"], [])
 
     def test_draft_review_and_owner_complete_claims_are_rejected(self):
@@ -832,7 +876,6 @@ class SemanticDraftControls(unittest.TestCase):
         self.invalid_inventory(lambda x: x["cases"].append(copy.deepcopy(x["cases"][0])))
         self.invalid_inventory(lambda x: x["registry_classifications"][0].update(number=True))
         self.invalid_inventory(lambda x: x["registry_classifications"][0].update(number=65535))
-        self.invalid_inventory(lambda x: x["registry_classifications"][0].update(unknown_obligation="owner:fs"))
 
     def test_wrong_profile_direction_and_case_membership_are_rejected(self):
         self.invalid_inventory(lambda x: x["cases"][0].update(profile_candidates=["fs-invented"]))
@@ -856,44 +899,41 @@ class SemanticDraftControls(unittest.TestCase):
         changed = copy.deepcopy(self.req)
         changed["semantic_inventories"] = []
         with self.assertRaises(gate.Invalid):
-            gate.validate_requirements(changed, self.survey, self.schema, self.legacy)
+            gate.validate_requirements(changed, self.survey, self.lock)
 
     def test_rehashed_catalog_cannot_change_trusted_requirement_reference(self):
         changed = copy.deepcopy(self.req)
         changed["semantic_inventories"][0]["sha256"] = "0" * 64
         with self.assertRaises(gate.Invalid):
-            gate.validate_requirements(changed, self.survey, self.schema, self.legacy)
+            gate.validate_requirements(changed, self.survey, self.lock)
 
-    def test_historical_stage1_is_readable_but_not_a_canonical_downgrade(self):
-        history = gate.DATA / "history/stage1"
-        req, survey, schema, lock = gate.read_requirements(history, historical=True)
-        self.assertEqual(req["schema"], 1)
-        self.assertEqual(len(gate.validate_requirements(req, survey, schema, self.legacy, history)), 156)
-        with self.assertRaises(gate.Invalid):
-            gate.read_requirements(history)
-        with patch.object(gate, "REVIEW_CATALOG_SHA256", "a" * 64):
-            bundle = gate.EvidenceBundle.read(gate.ROOT, history / "release-evidence.json")
-            report = gate.evaluate(req, [bundle], lock["requirements_sha256"], survey, history)
-        self.assertNotIn("reviewed_additions", report)
-        self.assertEqual((len(report["unknown_contracts"]), len(report["pending_cases"]), report["semantic_inventories"]), (734, 156, 0))
-        with self.assertRaises(gate.Invalid):
-            gate.require_release(report)
-
-    def test_unknowns_and_pending_slots_derive_readiness_instead_of_status_credit(self):
-        self.assertEqual(gate.release_state(["owner:fs"], [], [], True), (False, False))
-        self.assertEqual(gate.release_state([], ["case"], [], True), (True, False))
-        self.assertEqual(gate.release_state([], [], ["draft-profile"], True), (False, False))
-        self.assertEqual(gate.release_state([], [], [], False), (True, False))
-        # Predicate control only: production first validates the preserved floor,
-        # review authority and every actual receipt. This is no protocol proof.
-        self.assertEqual(gate.release_state([], [], [], True), (True, True))
+    def test_unresolved_requirements_block_release(self):
+        self.assertFalse(gate.release_ready(["owner:fs"], [], [], True))
+        self.assertFalse(gate.release_ready([], ["case"], [], True))
+        self.assertFalse(gate.release_ready([], [], ["draft-profile"], True))
+        self.assertFalse(gate.release_ready([], [], [], False))
+        self.assertTrue(gate.release_ready([], [], [], True))
 
     def test_optional_helper_does_not_erase_required_extraction_or_unknowns(self):
         operations = {x["id"]: x for x in self.inventory["operations"]}
         self.assertEqual(operations["fs:optional-helper-ipc"]["necessity"], "selected-external-boundary")
         self.assertEqual(operations["fs:scan-extract"]["necessity"], "always")
         self.assertEqual(len([x for x in self.inventory["registry_classifications"] if x["id"].startswith("FS_PUBLISH_HELPER_")]), 7)
-        self.assertEqual(len([x for x in self.req["unknowns"] if x["id"].startswith("registry:FS_PUBLISH_HELPER_")]), 7)
+        self.assertEqual(len([name for name in gate.unknown_contract_ids(self.req)
+                              if name.startswith("registry:FS_PUBLISH_HELPER_")]), 7)
+
+    def test_review_report_keeps_owner_and_registry_obligations_in_one_section(self):
+        report = gate.evaluate(self.req, [], self.lock["requirements_sha256"], self.survey)
+        unknowns = set(report["unknown_contracts"])
+        pending = set(report["pending_semantic_review"])
+        self.assertIn("owner:fs", unknowns)
+        self.assertNotIn("owner:fs", pending)
+        for row in self.inventory["registry_classifications"]:
+            name = row["id"]
+            self.assertIn("registry:" + name, unknowns)
+            self.assertNotIn(name, pending)
+            self.assertNotIn("registry:" + name, pending)
+        self.assertIn("fs:scan-extract", pending)
 
     def test_conditional_helper_nonselection_cannot_self_waive_review(self):
         row = next(x for x in self.inventory["profiles"] if x["id"] == "fs-optional-official-helper")
@@ -906,12 +946,10 @@ class SemanticDraftControls(unittest.TestCase):
             operation = next(x for x in value["operations"] if x["id"] == "fs:optional-helper-ipc")
             operation["condition"] = ""
         self.invalid_inventory(erase_condition)
-        bundle = gate.EvidenceBundle.read(gate.ROOT, gate.DATA / "release-evidence.json")
-        report = gate.evaluate(self.req, [bundle], self.lock["requirements_sha256"], self.survey)
-        self.assertEqual(report["conditional_draft_operations"], ["fs:optional-helper-ipc"])
-        self.assertEqual(len(report["conditional_draft_cases"]), 4)
-        self.assertTrue(set(report["conditional_draft_cases"]) <= set(report["pending_cases"]))
-        self.assertEqual(len(report["unknown_contracts"]), 734)
+        report = gate.evaluate(self.req, [], self.lock["requirements_sha256"], self.survey)
+        self.assertIn("fs:optional-helper-ipc", report["pending_semantic_review"])
+        operation = next(x for x in self.inventory["operations"] if x["id"] == "fs:optional-helper-ipc")
+        self.assertTrue(set(operation["case_ids"]) <= set(report["pending_cases"]))
         self.assertFalse(report["release_ready"])
 
     def test_malformed_cross_reference_targets_are_refused_before_following(self):
@@ -957,6 +995,7 @@ class StatisticsReceiptFixture:
         profile = self.profile
         directory = self.root / "build" / self.directory.parent.name / profile.direction
         directory.mkdir(parents=True)
+        target_dir = directory.parent / "target"
 
         def bind(name, raw):
             path = directory / name
@@ -970,7 +1009,16 @@ class StatisticsReceiptFixture:
         for row, participant in (self.rust, self.c):
             tag = row["name"]
             image = b"\x7fELF synthetic " + tag.encode()
-            artifact = gate.load_json(rust_build)["binary"] if rust_build and row is self.rust[0] else bind(tag, image)
+            if row is self.rust[0]:
+                if rust_build is not None:
+                    artifact = gate.load_json(rust_build)["binary"]
+                else:
+                    path = target_dir / "debug" / profile.program
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(image)
+                    artifact = watch_receipt.regular_ref(path)
+            else:
+                artifact = bind(tag, image)
             participant.update(original=artifact["path"], sha256=artifact["sha256"])
             epoch = row["ready_images"]
             binary = epoch["binary"]
@@ -1027,8 +1075,8 @@ class StatisticsReceiptFixture:
         rust = {
             "schema": watch.BUILD_SCHEMA, "kind": watch.BUILD_KIND, "host": host, "exit_code": 0,
             "source_inputs": self.input_map,
-            "argv": ["cargo", "build", "--offline", "--locked", "--package", profile.package,
-                     "--bin", profile.program, "--target", target],
+            "argv": ["cargo", "build", "--locked", "--offline", "--jobs", "1", "--package", profile.package,
+                     "--bin", profile.program, "--target-dir", str(target_dir), "--message-format=json"],
             "binary": {"path": rust_bin["original"], "sha256": rust_bin["sha256"]},
             "lockfile": {"path": str(gate.ROOT / "Cargo.lock"), "sha256": self.input_map["Cargo.lock"]},
             "cargo_log": cargo_log, "cargo_stderr": bind("cargo.err", b""),
@@ -1042,7 +1090,7 @@ class StatisticsReceiptFixture:
 class StatisticsWatchControls(StatisticsReceiptFixture, unittest.TestCase):
     def setUp(self):
         super().setUp()
-        self.slots = watch_receipt.ReviewedWatch.load_slots(tuple(watch.PROFILES))
+        self.slots = watch_receipt.reviewed_slots(watch.PROFILES)
         self.prepare_run(watch.FORWARD)
 
     def prepare_run(self, profile, origin="git"):
@@ -1116,13 +1164,21 @@ DISABLE_SOCKET_FORWARDING = YES
         with self.assertRaisesRegex(ValueError, "expected one WATCH value"):
             self.assemble(build, self.root / "bundle")
 
+    def test_watch_build_with_explicit_target_is_rejected(self):
+        build = self.assembly_inputs()
+        record = gate.load_json(build)
+        record["argv"].extend(("--target", "x86_64-unknown-linux-gnu"))
+        build.write_text(json.dumps(record))
+        with self.assertRaisesRegex(ValueError, "wrong Rust build command"):
+            self.assemble(build, self.root / "bundle")
+
     def capture(self, build):
         self.retain("result.json", json.dumps(self.run).encode())
         return watch_receipt.Capture(self.profile.direction, self.directory / "result.json", build)
 
     def assemble_captures(self, output, captures, git=True):
         with patch.object(gate, "tracked_inputs", return_value=self.slot.reference_inputs), \
-                patch.object(watch_receipt.ReviewedWatch, "load_slots", return_value=self.slots):
+                patch.object(watch_receipt, "reviewed_slots", return_value=self.slots):
             source = self.root / "official-source" if git else None
             return watch_receipt.assemble(self.root, source, output, captures)
 
@@ -1135,16 +1191,28 @@ DISABLE_SOCKET_FORWARDING = YES
         self.assemble(build, output)
         with self.assertRaises(FileExistsError):
             self.assemble(build, output)
-        req, survey, _, lock = gate.read_requirements()
+        req, survey, lock = gate.read_requirements()
         report = gate.evaluate(req, [gate.EvidenceBundle.read(output)], lock["requirements_sha256"], survey)
-        self.assertEqual(report["integrity_checked_receipts"], 1)
+        self.assertEqual(len(report["verified_evidence_slots"]), 1)
         pending = [slot for slot in report["pending_evidence_slots"] if slot["case"] == watch.FORWARD.case]
         self.assertEqual([slot["published_release"] for slot in pending], [gate.published_target().version])
         self.assertIn(watch.REVERSE.case, report["pending_cases"])
         self.assertIn("startup.service-activation:case:1", report["pending_cases"])
         self.assertIn("registry:STATISTICS_WATCH", report["unknown_contracts"])
-        with self.assertRaises(gate.Invalid):
-            gate.require_release(report)
+        self.assertFalse(report["release_ready"])
+
+    def test_ci_assembles_one_receipt_and_verifies_original_watch_capture(self):
+        build = self.assembly_inputs()
+        results = self.root / "results"
+        results.mkdir()
+        (results / gate.LOCAL_INPUT_ROOT).write_text(str(self.root.resolve()))
+        name = gate.local_result_name(self.profile.case, self.profile.profile, self.profile.direction, "pinned")
+        with patch.object(gate, "local_result_enabled", return_value=True):
+            self.assertEqual(self.assemble(build, results / name), results / name)
+        self.assertEqual({path.name for path in results.iterdir()}, {gate.LOCAL_INPUT_ROOT, name})
+        result, = gate.local_results(results, reference_source_checked=True)
+        report = gate.evaluate(Baseline.req, [result], Baseline.lock["requirements_sha256"], Baseline.survey)
+        self.assertEqual([slot["case"] for slot in report["verified_evidence_slots"]], [self.profile.case])
 
     @contextmanager
     def publication_fixture(self):
@@ -1175,15 +1243,14 @@ DISABLE_SOCKET_FORWARDING = YES
         catalog_path = data / gate.REVIEW_CATALOG_NAME
         catalog_path.write_text(json.dumps(catalog))
         slots = {key: replace(slot, published_reference=release.identity()) for key, slot in self.slots.items()}
-        with patch.object(gate, "REVIEW_CATALOG_SHA256", gate.sha(catalog_path)), \
-                patch.object(gate, "published_target", return_value=release), \
+        with patch.object(gate, "published_target", return_value=release), \
                 patch.object(watch_receipt.published_source, "published_target", return_value=release), \
                 patch.object(self, "slots", slots):
             yield (release, source, inputs), data
 
     def evaluate_bundle(self, index, data=gate.DATA):
-        req, survey, _, lock = gate.read_requirements()
-        bundle = gate.EvidenceBundle.read(index.parent, index)
+        req, survey, lock = gate.read_requirements()
+        bundle = gate.EvidenceBundle.read(index.parent)
         return gate.evaluate(req, [bundle], lock["requirements_sha256"], survey, data)
 
     def test_two_rust_builds_cover_four_independent_reference_slots(self):
@@ -1197,8 +1264,11 @@ DISABLE_SOCKET_FORWARDING = YES
                 self.prepare_run(watch.PROFILES[git_capture.direction], "published")
                 captures.append(self.capture(self.assembly_inputs(publication=publication, rust_build=git_capture.rust_build)))
             index = self.assemble_captures(output, captures)
-            report = self.evaluate_bundle(index, data)
-        self.assertEqual(report["integrity_checked_receipts"], 4)
+            archive_tree = watch_receipt.published_source.archive_tree
+            with patch.object(watch_receipt.published_source, "archive_tree", wraps=archive_tree) as walk:
+                report = self.evaluate_bundle(index, data)
+            walk.assert_called_once()
+        self.assertEqual(len(report["verified_evidence_slots"]), 4)
         self.assertNotIn(watch.FORWARD.case, report["pending_cases"])
         self.assertNotIn(watch.REVERSE.case, report["pending_cases"])
         self.assertFalse(report["release_ready"])
@@ -1211,16 +1281,15 @@ DISABLE_SOCKET_FORWARDING = YES
             index = self.assemble_captures(output, [capture], git=False)
             report = self.evaluate_bundle(index, data)
             pending = [slot for slot in report["pending_evidence_slots"] if slot["case"] == watch.FORWARD.case]
-            self.assertEqual(report["integrity_checked_receipts"], 1)
+            self.assertEqual(len(report["verified_evidence_slots"]), 1)
             self.assertTrue(len(pending) == 1 and "published_release" not in pending[0])
             manifest = gate.load_json(index)
             record = output / manifest["records"][0]["path"]
             receipt = gate.load_json(record)
             receipt.pop("published_reference")
-            review = output / "relabeled-review.json"
-            review.write_text(json.dumps(self.slot.binding()))
-            receipt.update(schema=1, reference_revision=gate.REVISION, reference_inputs=self.slot.reference_inputs,
-                           review=watch_receipt.regular_ref(review, output))
+            receipt.update(schema=gate.GIT_RECEIPT_SCHEMA, reference_revision=gate.REVISION,
+                           reference_inputs_sha256=gate.canonical_digest(self.slot.reference_inputs),
+                           slot_binding_sha256=self.slot.binding_digest())
             record.write_text(json.dumps(receipt))
             manifest["records"] = [watch_receipt.regular_ref(record, output)]
             index.write_text(json.dumps(manifest))
@@ -1286,7 +1355,7 @@ DISABLE_SOCKET_FORWARDING = YES
 class StatisticsPersistenceControls(StatisticsReceiptFixture, unittest.TestCase):
     def setUp(self):
         super().setUp()
-        self.slots = persistence_receipt.ReviewedPersistence.load_slots()
+        self.slots = persistence_receipt.reviewed_slots()
 
     def prepare(self, direction="C-to-Rust"):
         self.slot = self.slots[direction]
@@ -1385,7 +1454,8 @@ DISABLE_SOCKET_FORWARDING = YES
 
     def slots_build_sources(self, inputs):
         sources = self.slots["C-to-Rust"].profile["implementation_inputs"]
-        watch_sources = watch_receipt.ReviewedWatch.load("C-to-Rust").profile["implementation_inputs"]
+        watch_slot = watch_receipt.reviewed_slots(("C-to-Rust",))["C-to-Rust"]
+        watch_sources = watch_slot.profile["implementation_inputs"]
         self.assertEqual(set(sources["files"]) - persistence.CAPTURE_INPUTS, set(watch_sources["files"]))
         self.assertEqual(sources["directories"], watch_sources["directories"])
         return persistence.build_sources(inputs)
@@ -1393,19 +1463,19 @@ DISABLE_SOCKET_FORWARDING = YES
     def assemble(self, build, output):
         self.retain("result.json", json.dumps(self.run).encode())
         with patch.object(gate, "tracked_inputs", return_value=self.slot.reference_inputs), \
-                patch.object(persistence_receipt.ReviewedPersistence, "load_slots", return_value=self.slots):
+                patch.object(persistence_receipt, "reviewed_slots", return_value=self.slots):
             return persistence_receipt.assemble(self.root, self.root / "official-source", build,
                                                 [self.directory / "result.json"], output)
 
     def test_each_direction_resolves_only_its_observed_git_slot(self):
-        req, survey, _, lock = gate.read_requirements()
+        req, survey, lock = gate.read_requirements()
         for direction in self.slots:
             with self.subTest(direction=direction):
                 build = self.prepare(direction)
                 output = self.root / ("bundle-" + direction)
                 self.assemble(build, output)
                 result = gate.evaluate(req, [gate.EvidenceBundle.read(output)], lock["requirements_sha256"], survey)
-                self.assertEqual(result["integrity_checked_receipts"], 1)
+                self.assertEqual(len(result["verified_evidence_slots"]), 1)
                 pending = [slot for slot in result["pending_evidence_slots"] if slot["profile"] == persistence.PROFILE]
                 expected = {(name, origin) for name in self.slots for origin in (None, gate.published_target().version)}
                 self.assertEqual({(item["direction"], item.get("published_release")) for item in pending},
@@ -1418,6 +1488,14 @@ DISABLE_SOCKET_FORWARDING = YES
         original["artifact"] = self.run["persistent_dumps"][1] = changed
         with self.assertRaisesRegex(ValueError, "not the writer's graceful-shutdown SET dump"):
             self.assemble(build, self.root / "bundle")
+
+    def test_ci_receipt_requires_complete_images_even_when_storage_passed(self):
+        build = self.prepare()
+        for status in ("not-requested", "incomplete"):
+            self.run["linux_image_capture"] = {"status": status}
+            with (self.subTest(status=status), patch.dict(os.environ, {gate.LOCAL_RESULT_ENV: "1"}),
+                  self.assertRaisesRegex(ValueError, "missing live persistence daemon images")):
+                self.assemble(build, self.root / "result.json")
 
     def test_wrong_wire_peer_or_values_are_rejected(self):
         build = self.prepare()

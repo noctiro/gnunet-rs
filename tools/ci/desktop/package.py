@@ -18,25 +18,24 @@ import tarfile
 from tempfile import TemporaryDirectory
 
 import foreground_evidence
-from package_layout import ARCHIVE_ROOT, archive_programs
+from package_layout import ARCHIVE_ROOT, archive_programs, extract_tar
 from service_evidence import validate_service_log
 
 
 WINDOWS = os.name == "nt"
-EVIDENCE_SCHEMA = 11
-PACKAGE_PROBE = "desktop-archive-package-probe"
-SERVICE_PROBE = "desktop-archive-service-probe"
+EVIDENCE_SCHEMA = 12
 DEPLOYMENT_PROBE = "desktop-archive-deployment-probe"
 SERVICE_LOG = "service.log"
 DEPLOYMENT_RECEIPT = "deployment.json"
-PACKAGE_RECEIPT = "package.json"
-SERVICE_RECEIPT = "service.json"
 FOREGROUND = "foreground"
 CANDIDATE_MANIFEST = "desktop-candidate.json"
 PROFILES = Path(__file__).with_name("profiles.json")
-DESKTOP_SYSTEMS = {
-    "unknown-linux-gnu": "Linux", "apple-darwin": "Darwin",
-    "pc-windows-msvc": "Windows", "unknown-freebsd": "FreeBSD",
+DESKTOP_ARCHITECTURES = ("x86_64", "aarch64")
+DESKTOP_TARGETS = {
+    "unknown-linux-gnu": ("Linux", DESKTOP_ARCHITECTURES),
+    "apple-darwin": ("Darwin", DESKTOP_ARCHITECTURES),
+    "pc-windows-msvc": ("Windows", DESKTOP_ARCHITECTURES),
+    "unknown-freebsd": ("FreeBSD", ("x86_64",)),
 }
 ROOT = Path(__file__).resolve().parents[3]
 REVISION = re.compile(r"[0-9a-f]{40}")
@@ -59,8 +58,16 @@ def checkout_revision(root=ROOT):
     return revision
 
 
-def evidence_directory(archive):
-    return archive.with_name(archive.name + ".evidence")
+def diagnostics_directory(archive):
+    return archive.with_name(archive.name + ".logs")
+
+
+def profile_result_path(archive):
+    return archive.with_name(archive.name + ".profile.json")
+
+
+def foreground_result_path(archive):
+    return archive.with_name(archive.name + ".foreground.json")
 
 
 def archive_identity(archive):
@@ -73,17 +80,18 @@ def desktop_profiles(path=PROFILES):
     rows = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(rows, list) or not rows:
         raise ValueError("expected a nonempty desktop profile matrix")
+    target_systems = {f"{machine}-{suffix}": system for suffix, (system, machines) in DESKTOP_TARGETS.items()
+                      for machine in machines}
     profiles = []
     names = set()
     for row in rows:
         if not isinstance(row, dict) or not all(isinstance(row.get(k), str) for k in ("target", "runner")):
             raise ValueError(f"expected a desktop target and runner: {row!r}")
         name = row["target"]
-        machine, _, suffix = name.partition("-")
-        system = DESKTOP_SYSTEMS.get(suffix)
-        if (not system or machine not in {"x86_64", "aarch64"}
-                or not re.fullmatch(r"[a-zA-Z0-9_.-]+", row["runner"])):
+        system = target_systems.get(name)
+        if system is None or not re.fullmatch(r"[a-zA-Z0-9_.-]+", row["runner"]):
             raise ValueError(f"unsupported desktop target or runner: {row!r}")
+        machine = name.partition("-")[0]
         freebsd = system == "FreeBSD"
         fields = {"runner", "target", "release"} if freebsd else {"runner", "target"}
         if row.keys() != fields:
@@ -101,9 +109,9 @@ def desktop_profiles(path=PROFILES):
         base = "target/ci/freebsd/desktop" if freebsd else "target/ci/desktop"
         profiles.append({**row, "system": system, "machine": machine, "name": name,
                          "archive": archive, "path": f"{base}/{archive}"})
-    missing = set(DESKTOP_SYSTEMS.values()) - {p["system"] for p in profiles}
+    missing = target_systems.keys() - {profile["target"] for profile in profiles}
     if missing:
-        raise ValueError(f"missing required desktop systems: {sorted(missing)}")
+        raise ValueError("missing required desktop targets: " + ", ".join(sorted(missing)))
     return profiles
 
 
@@ -112,6 +120,13 @@ def archive_profile(archive):
         if archive.name == profile["archive"]:
             return profile
     raise ValueError(f"unknown desktop profile archive: {archive.name}")
+
+
+def desktop_profile(name):
+    for profile in desktop_profiles():
+        if profile["name"] == name:
+            return profile
+    raise ValueError(f"unknown desktop profile: {name}")
 
 
 def regular_mode(path, kind):
@@ -161,11 +176,6 @@ def read_verified_receipt(path, sha256, subject):
     return raw
 
 
-def read_passed(path, kind, revision, target):
-    raw = read_receipt(path)
-    return passed_receipt(raw, path, kind, revision, target), hashlib.sha256(raw).hexdigest()
-
-
 def passed_receipt(raw, path, kind, revision, target):
     report = json.loads(raw)
     if (not isinstance(report, dict) or type(report.get("schema")) is not int
@@ -178,10 +188,10 @@ def passed_receipt(raw, path, kind, revision, target):
     return report
 
 
-def expect_archive(observed, expected, path):
-    if (not isinstance(observed, dict) or type(observed.get("bytes")) is not int
-            or observed != expected):
-        raise ValueError(f"{path}: receipt does not identify the supplied archive")
+def require_archive(archive, expected):
+    require_file(archive)
+    if archive_identity(archive) != expected:
+        raise ValueError(f"{archive}: the archive does not match its qualified identity")
 
 
 def host_identity():
@@ -207,14 +217,16 @@ def check_foreground(directory, profile, archive=None):
 
 
 def check_foreground_logs(directory, system, runtime_programs):
+    observed = validate_foreground(directory, system, runtime_programs)
+    digests = {name: archive_identity(directory / name)["sha256"] for name in sorted(foreground_evidence.LOGS)}
+    return {"logs_sha256": digests, "observed": observed}
+
+
+def validate_foreground(directory, system, runtime_programs):
     same_entries(directory, foreground_evidence.LOGS)
-    digests = {}
-    for name in sorted(foreground_evidence.LOGS):
-        path = directory / name
-        require_file(path, nonempty=name in foreground_evidence.OBSERVATIONS)
-        digests[name] = archive_identity(path)["sha256"]
-    return {"logs_sha256": digests,
-            "observed": foreground_evidence.validate(directory, system, runtime_programs=runtime_programs)}
+    for name in foreground_evidence.LOGS:
+        require_file(directory / name, nonempty=name in foreground_evidence.OBSERVATIONS)
+    return foreground_evidence.validate(directory, system, runtime_programs=runtime_programs)
 
 
 def check_service_log(log):
@@ -222,65 +234,43 @@ def check_service_log(log):
     return {"log_sha256": archive_identity(log)["sha256"], "observed": validate_service_log(log)}
 
 
-def read_package(evidence, archive, identity, revision, profile):
-    path = evidence / PACKAGE_RECEIPT
-    report, digest = read_passed(path, PACKAGE_PROBE, revision, profile["target"])
-    require_host(profile, report.get("host"))
-    expect_archive(report.get("archive"), identity, path)
-    system = profile["system"]
-    runtime_programs = archive_programs(archive, system)
-    if report.get("foreground") != check_foreground_logs(evidence / FOREGROUND, system, runtime_programs):
-        raise ValueError(f"{path}: foreground evidence does not match the package receipt")
-    return report, digest, runtime_programs
-
-
 @dataclass(frozen=True)
 class VerifiedProfile:
+    archive: Path
     system: str
     manifest_entry: dict
-    runtime_programs: frozenset[str] | None
 
 
-def check_profile(archive, directory, revision, profile):
-    require_file(archive)
-    actual = archive_identity(archive)
-    target = profile["target"]
-    same_entries(directory, {PACKAGE_RECEIPT, SERVICE_RECEIPT, SERVICE_LOG, FOREGROUND})
-    package, package_sha256, runtime_programs = read_package(directory, archive, actual, revision, profile)
-    service_path = directory / SERVICE_RECEIPT
-    service, service_sha256 = read_passed(service_path, SERVICE_PROBE, revision, target)
-    require_host(profile, service.get("host"))
-    if service.get("package_receipt_sha256") != package_sha256:
-        raise ValueError(f"{service_path}: service probe did not use the supplied package receipt")
-    if type(service.get("exit_code")) is not int or service["exit_code"] != 0:
-        raise ValueError(f"{service_path}: service probe did not exit successfully")
-    if service.get("service") != check_service_log(directory / SERVICE_LOG):
-        raise ValueError(f"{service_path}: service evidence does not match the service receipt")
-    for field in ("archive_before", "archive_after"):
-        expect_archive(service.get(field), actual, service_path)
-    entry = {"profile": profile["name"], "host": package["host"], "archive": actual,
-             "receipts": {PACKAGE_RECEIPT: package_sha256, SERVICE_RECEIPT: service_sha256}}
-    return VerifiedProfile(profile["system"], entry, runtime_programs)
-
-
-def verify_candidate(archives, evidence, revision):
-    if not REVISION.fullmatch(revision):
-        raise ValueError("expected a full lowercase Git commit ID")
-    profiles = desktop_profiles()
-    same_entries(archives, {p["archive"] for p in profiles})
-    same_entries(evidence, {f"desktop-evidence-{p['name']}" for p in profiles})
-    return tuple(check_profile(archives / profile["archive"],
-                               evidence / f"desktop-evidence-{profile['name']}", revision, profile)
-                 for profile in profiles)
-
-
-def candidate_report(profiles, revision):
+def candidate_report(entries, revision):
     return {"schema": EVIDENCE_SCHEMA, "kind": "desktop-candidate", "status": "passed",
-            "source_revision": revision, "profiles": [profile.manifest_entry for profile in profiles]}
+            "source_revision": revision, "profiles": list(entries)}
 
 
-def candidate_manifest(archives, evidence, revision):
-    return manifest_bytes(candidate_report(verify_candidate(archives, evidence, revision), revision))
+def read_profile_result(path, profile, revision):
+    result = json.loads(read_receipt(path))
+    if not isinstance(result, dict) or result.pop("source_revision", None) != revision:
+        raise ValueError(f"{path}: profile result does not match candidate revision {revision}")
+    return profile_entry(result, profile, path)
+
+
+def profile_entry(result, profile, path):
+    if (not isinstance(result, dict) or result.keys() != {"profile", "host", "archive"}
+            or result["profile"] != profile["name"]):
+        raise ValueError(f"{path}: expected result for profile {profile['name']}")
+    require_host(profile, result["host"])
+    archive = result["archive"]
+    if (not isinstance(archive, dict) or archive.keys() != {"name", "bytes", "sha256"}
+            or archive["name"] != profile["archive"] or type(archive["bytes"]) is not int or archive["bytes"] <= 0):
+        raise ValueError(f"{path}: invalid archive identity for profile {profile['name']}")
+    require_digest(archive["sha256"], "archive")
+    return result
+
+
+def assemble_candidate(directory, revision):
+    targets = [(profile_result_path(directory / profile["archive"]), profile) for profile in desktop_profiles()]
+    same_entries(directory, {path.name for path, _ in targets})
+    entries = (read_profile_result(path, profile, revision) for path, profile in targets)
+    return manifest_bytes(candidate_report(entries, revision))
 
 
 def manifest_bytes(report):
@@ -290,8 +280,8 @@ def manifest_bytes(report):
 @dataclass(frozen=True)
 class CandidateManifest:
     root: Path
-    raw: bytes
     sha256: str
+    profiles: dict
 
     @property
     def path(self):
@@ -301,45 +291,46 @@ class CandidateManifest:
         return {"manifest_sha256": self.sha256, "profile": profile.manifest_entry}
 
 
-def read_candidate(root, manifest_sha256):
+def read_candidate(root, manifest_sha256, revision):
     require_directory(root)
-    raw = read_verified_receipt(root / CANDIDATE_MANIFEST, manifest_sha256, "candidate manifest")
-    return CandidateManifest(root, raw, manifest_sha256)
+    path = root / CANDIDATE_MANIFEST
+    report = passed_receipt(
+        read_verified_receipt(path, manifest_sha256, "candidate manifest"), path, "desktop-candidate", revision, None,
+    )
+    profiles = desktop_profiles()
+    rows = report.get("profiles")
+    if (report.keys() != {"schema", "kind", "status", "source_revision", "profiles"}
+            or not isinstance(rows, list) or len(rows) != len(profiles)):
+        raise ValueError(f"{path}: candidate profile matrix differs from the source")
+    return CandidateManifest(
+        root, manifest_sha256,
+        {profile["name"]: profile_entry(row, profile, path) for row, profile in zip(rows, profiles, strict=True)},
+    )
 
 
-def check_candidate_inputs(manifest, revision):
-    profiles = verify_candidate(manifest.root / "archives", manifest.root / "evidence", revision)
-    if manifest.raw != manifest_bytes(candidate_report(profiles, revision)):
-        raise ValueError(f"{manifest.path}: frozen manifest does not match the supplied archives and receipts")
-    return profiles
+def candidate_archives(manifest):
+    directory = manifest.root / "archives"
+    same_entries(directory, {row["archive"]["name"] for row in manifest.profiles.values()})
+    return directory
 
 
 def check_candidate(root, manifest_sha256):
     revision = checkout_revision()
-    check_candidate_inputs(read_candidate(root, manifest_sha256), revision)
+    manifest = read_candidate(root, manifest_sha256, revision)
+    archives = candidate_archives(manifest)
+    for row in manifest.profiles.values():
+        archive = row["archive"]
+        require_archive(archives / archive["name"], archive)
     if checkout_revision() != revision:
         raise ValueError("source revision changed during candidate intake")
     return revision
 
 
-def verify_deployment_inputs(manifest, archive, profile, revision):
-    report = json.loads(manifest.raw)
-    if (not isinstance(report, dict) or type(report.get("schema")) is not int
-            or report["schema"] != EVIDENCE_SCHEMA
-            or report.get("kind") != "desktop-candidate" or report.get("status") != "passed"
-            or report.get("source_revision") != revision or not isinstance(report.get("profiles"), list)):
-        raise ValueError(f"{manifest.path}: expected the frozen candidate manifest for {revision}")
-    rows = report["profiles"]
-    if ([row.get("profile") if isinstance(row, dict) else None for row in rows]
-            != [entry["name"] for entry in desktop_profiles()]):
-        raise ValueError(f"{manifest.path}: candidate profile matrix differs from the source")
-    evidence = manifest.root / "evidence"
-    require_directory(evidence)
-    directory = evidence / f"desktop-evidence-{profile['name']}"
-    selected = check_profile(archive, directory, revision, profile)
-    if selected.manifest_entry not in rows:
-        raise ValueError(f"{manifest.path}: selected profile does not match its archive and CI receipts")
-    return selected
+def verify_deployment_inputs(manifest, archive, profile):
+    entry = manifest.profiles[profile["name"]]
+    require_archive(archive, entry["archive"])
+    system = profile["system"]
+    return VerifiedProfile(archive, system, entry)
 
 
 def native_host(profile):
@@ -436,16 +427,14 @@ def windows_tar():
     return Path(os.environ["SystemRoot"]) / "System32/tar.exe"
 
 
-def verify_archive(archive, work, evidence, *, env=None):
+def verify_archive(archive, work, evidence, system, *, env=None):
     extracted = work / "extracted"
     extracted.mkdir(mode=0o700)
     if WINDOWS:
+        programs = archive_programs(archive, system)
         subprocess.run([windows_tar(), "-xf", archive, "-C", extracted], env=env, check=True)
     else:
-        if not hasattr(tarfile, "data_filter"):
-            raise RuntimeError("desktop archive extraction requires Python with tarfile.data_filter (3.11.4 or newer)")
-        with tarfile.open(archive, "r:gz") as bundle:
-            bundle.extractall(extracted, filter="data")
+        programs = extract_tar(archive, extracted, system)
     # Windows console events reach only the node's group in this private console.
     run_logged(
         [sys.executable, "-I", "-B", Path(__file__).resolve().parent, "probe-foreground",
@@ -453,29 +442,32 @@ def verify_archive(archive, work, evidence, *, env=None):
         evidence / foreground_evidence.CONSOLE, env=env,
         creationflags=subprocess.CREATE_NEW_CONSOLE if WINDOWS else 0,
     ).check_returncode()
+    return programs
 
 
-def package(output):
+def package(output, *, defer_service=False):
     profile = archive_profile(output)
-    target = profile["target"]
+    system = profile["system"]
+    if defer_service and system != "FreeBSD":
+        raise ValueError("only the FreeBSD guest splits foreground and service qualification")
     output = output.absolute()
     output.parent.mkdir(parents=True, exist_ok=True)
-    if os.path.lexists(output):
-        raise FileExistsError(output)
-    evidence = evidence_directory(output)
-    evidence.mkdir()
-    logs = evidence / FOREGROUND
-    logs.mkdir(mode=0o700)
-    with qualification(evidence / PACKAGE_RECEIPT, PACKAGE_PROBE) as report, \
-            TemporaryDirectory(prefix="package-", dir=output.parent) as temporary:
-        revision = checkout_revision()
-        report.update(target=target, source_revision=revision, host=native_host(profile))
+    result = foreground_result_path(output) if defer_service else profile_result_path(output)
+    for path in (output, result):
+        if os.path.lexists(path):
+            raise FileExistsError(path)
+    diagnostics = diagnostics_directory(output)
+    logs = diagnostics / FOREGROUND
+    logs.mkdir(mode=0o700, parents=True)
+    revision = checkout_revision()
+    host = native_host(profile)
+    with TemporaryDirectory(prefix="package-", dir=output.parent) as temporary:
         work = Path(temporary)
         prefix = work / ARCHIVE_ROOT
         archive = work / output.name
         subprocess.run(
             ["cargo", "xtask", "stage-node", "--output", prefix,
-             "--target", target, "--jobs", os.environ.get("CARGO_BUILD_JOBS", "1")],
+             "--target", profile["target"], "--jobs", os.environ.get("CARGO_BUILD_JOBS", "1")],
             cwd=ROOT, check=True,
         )
         if WINDOWS:
@@ -483,16 +475,24 @@ def package(output):
         else:
             with tarfile.open(archive, "w:gz", compresslevel=6) as bundle:
                 bundle.add(prefix, arcname=prefix.name, filter=archive_owner)
-        report["archive"] = archive_identity(archive)
+        identity = archive_identity(archive)
         shutil.rmtree(prefix)
-        verify_archive(archive, work, logs)
-        if archive_identity(archive) != report["archive"]:
-            raise ValueError("desktop archive changed during foreground qualification")
-        report["foreground"] = check_foreground(logs, profile, archive)
+        programs = verify_archive(archive, work, logs, system)
+        validate_foreground(logs, system, programs)
+        require_archive(archive, identity)
+        if not defer_service:
+            exercise_service(archive, diagnostics / SERVICE_LOG)
+            require_archive(archive, identity)
         if checkout_revision() != revision:
             raise ValueError("source revision changed during archive qualification")
         os.link(archive, output)
-    print(f"Verified desktop archive: {output}", flush=True)
+    write_profile_result(result, revision, {"profile": profile["name"], "host": host, "archive": identity})
+    print(f"{'Foreground verified' if defer_service else 'Verified'} desktop archive: {output}", flush=True)
+
+
+def write_profile_result(path, revision, entry):
+    with path.open("xb") as result:
+        result.write(manifest_bytes({"source_revision": revision, **entry}))
 
 
 def service_command(archive):
@@ -514,34 +514,34 @@ def run_logged(command, log, *, env=None, creationflags=0):
     return child
 
 
+def exercise_service(archive, log, *, env=None):
+    run_logged(service_command(archive), log, env=env).check_returncode()
+    return validate_service_log(log)
+
+
 def qualify_service(archive):
+    """Finish qualification in the FreeBSD guest's separate root process."""
     archive = archive.absolute()
     profile = archive_profile(archive)
-    evidence = evidence_directory(archive)
-    log = evidence / SERVICE_LOG
-    with qualification(evidence / SERVICE_RECEIPT, SERVICE_PROBE) as report:
-        revision = checkout_revision()
-        report.update(target=profile["target"], source_revision=revision, host=native_host(profile))
-        report["archive_before"] = archive_identity(archive)
-        _, package_sha256, _ = read_package(evidence, archive, report["archive_before"], revision, profile)
-        command = service_command(archive)
-        report.update(package_receipt_sha256=package_sha256, argv=[str(arg) for arg in command])
-        child = run_logged(command, log)
-        report["exit_code"] = child.returncode
-        report["archive_after"] = archive_identity(archive)
-        child.check_returncode()
-        report["service"] = check_service_log(log)
-        if report["archive_before"] != report["archive_after"]:
-            raise RuntimeError("desktop archive changed during service qualification")
-        if checkout_revision() != revision:
-            raise ValueError("source revision changed during service qualification")
+    revision = checkout_revision()
+    host = native_host(profile)
+    foreground = foreground_result_path(archive)
+    entry = read_profile_result(foreground, profile, revision)
+    if entry["host"] != host:
+        raise ValueError(f"{foreground}: the build and service checks must use the same native host")
+    identity = entry["archive"]
+    require_archive(archive, identity)
+    exercise_service(archive, diagnostics_directory(archive) / SERVICE_LOG)
+    require_archive(archive, identity)
+    if checkout_revision() != revision:
+        raise ValueError("source revision changed during service qualification")
+    write_profile_result(profile_result_path(archive), revision, entry)
+    foreground.unlink()
+    print(f"Verified desktop archive: {archive}", flush=True)
 
 
 def deployment_profile(profile_name, image_id):
-    profiles = {profile["name"]: profile for profile in desktop_profiles()}
-    if profile_name not in profiles:
-        raise ValueError(f"unknown desktop profile: {profile_name}")
-    profile = profiles[profile_name]
+    profile = desktop_profile(profile_name)
     require_image_id(image_id)
     return profile
 
@@ -579,7 +579,8 @@ def read_deployment(evidence, profile, image_id, receipt_sha256, revision):
 def check_deployment_evidence(evidence, report, manifest, verified):
     if report.get("candidate") != manifest.deployment_reference(verified):
         raise ValueError(f"{evidence}: deployment evidence does not match the frozen candidate inputs")
-    foreground = check_foreground_logs(evidence / FOREGROUND, verified.system, verified.runtime_programs)
+    programs = archive_programs(verified.archive, verified.system)
+    foreground = check_foreground_logs(evidence / FOREGROUND, verified.system, programs)
     if (report.get("foreground") != foreground
             or report.get("service") != check_service_log(evidence / SERVICE_LOG)):
         raise ValueError(f"{evidence / DEPLOYMENT_RECEIPT}: deployment evidence does not match the receipt")
@@ -588,10 +589,10 @@ def check_deployment_evidence(evidence, report, manifest, verified):
 def check_deployment(candidate, profile_name, image_id, evidence, receipt_sha256, manifest_sha256):
     profile = deployment_profile(profile_name, image_id)
     revision = checkout_revision()
-    manifest = read_candidate(candidate, manifest_sha256)
+    manifest = read_candidate(candidate, manifest_sha256, revision)
     report = read_deployment(evidence, profile, image_id, receipt_sha256, revision)
     archive = deployment_archive(candidate, profile)
-    verified = verify_deployment_inputs(manifest, archive, profile, revision)
+    verified = verify_deployment_inputs(manifest, archive, profile)
     check_deployment_evidence(evidence, report, manifest, verified)
     if checkout_revision() != revision:
         raise ValueError("source revision changed during deployment evidence intake")
@@ -621,13 +622,14 @@ def deployment_index(evidence, profiles, index_sha256):
 
 def check_deployments(candidate, evidence, manifest_sha256, index_sha256):
     revision = checkout_revision()
-    manifest = read_candidate(candidate, manifest_sha256)
+    manifest = read_candidate(candidate, manifest_sha256, revision)
     profiles = {profile["name"]: profile for profile in desktop_profiles()}
     indexed = deployment_index(evidence, profiles, index_sha256)
-    verified = check_candidate_inputs(manifest, revision)
+    archives = candidate_archives(manifest)
     checked = []
-    for selection in verified:
-        name = selection.manifest_entry["profile"]
+    for name, profile in profiles.items():
+        archive = archives / profile["archive"]
+        selection = verify_deployment_inputs(manifest, archive, profile)
         expected = indexed[name]
         directory = evidence / name
         receipt = read_deployment(directory, profiles[name], expected["image_id"], expected["receipt_sha256"], revision)
@@ -649,7 +651,7 @@ def qualify_deployment(candidate, profile_name, image_id, output, manifest_sha25
             or candidate.is_relative_to(output)):
         raise ValueError("deployment evidence requires a new directory under target/ outside the candidate")
     revision = checkout_revision()
-    manifest = read_candidate(candidate, manifest_sha256)
+    manifest = read_candidate(candidate, manifest_sha256, revision)
     host = native_host(profile)
     archive = deployment_archive(candidate, profile)
     output.mkdir(mode=0o700)
@@ -665,27 +667,24 @@ def qualify_deployment(candidate, profile_name, image_id, output, manifest_sha25
             work = Path(temporary).resolve(strict=True)
             runtime_archive = work / archive.name
             shutil.copyfile(archive, runtime_archive)
-            verified = verify_deployment_inputs(manifest, runtime_archive, profile, revision)
+            verified = verify_deployment_inputs(manifest, runtime_archive, profile)
             inputs = manifest.deployment_reference(verified)
             report["candidate"] = inputs
             if checkout_revision() != revision:
                 raise ValueError("source revision changed before deployment qualification")
-            verify_archive(runtime_archive, work, logs, env=env)
-            report["foreground"] = check_foreground_logs(logs, verified.system, verified.runtime_programs)
+            programs = verify_archive(verified.archive, work, logs, verified.system, env=env)
+            report["foreground"] = check_foreground_logs(logs, verified.system, programs)
             report["foreground_exit_code"] = 0
             # Do not run privileged service commands if the foreground run changed the package.
-            if archive_identity(runtime_archive) != inputs["profile"]["archive"]:
-                raise ValueError("desktop archive changed during foreground qualification")
+            identity = verified.manifest_entry["archive"]
+            require_archive(runtime_archive, identity)
             service_log = output / SERVICE_LOG
-            service = run_logged(service_command(runtime_archive), service_log, env=env)
-            report["service_exit_code"] = service.returncode
-            service.check_returncode()
-            report["service"] = check_service_log(service_log)
-            if archive_identity(runtime_archive) != inputs["profile"]["archive"]:
-                raise ValueError("desktop archive changed during service qualification")
-        current_manifest = read_candidate(candidate, manifest.sha256)
-        if verify_deployment_inputs(current_manifest, archive, profile, revision) != verified:
-            raise ValueError("frozen candidate inputs changed during deployment qualification")
+            observed = exercise_service(runtime_archive, service_log, env=env)
+            report["service_exit_code"] = 0
+            report["service"] = {"log_sha256": archive_identity(service_log)["sha256"], "observed": observed}
+            require_archive(runtime_archive, identity)
+        read_verified_receipt(manifest.path, manifest.sha256, "candidate manifest")
+        require_archive(archive, identity)
         if checkout_revision() != revision:
             raise ValueError("source revision changed during deployment qualification")
     checked_sha256 = archive_identity(receipt)["sha256"]
@@ -698,28 +697,29 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     build = commands.add_parser("package")
     build.add_argument("--output", type=Path, required=True, help="output path with the profile's archive filename")
-    service = commands.add_parser("qualify-service")
+    build.add_argument("--defer-service", action="store_true", help="hand off service qualification to the FreeBSD guest root")
+    service = commands.add_parser("qualify-service", help="finish a deferred service qualification")
     service.add_argument("archive", type=Path)
     foreground = commands.add_parser("probe-foreground", help="run the extracted desktop archive's foreground probe")
     foreground.add_argument("prefix", type=Path, help="extracted node installation")
-    foreground.add_argument("--logs", type=Path, required=True, help="private evidence directory")
+    foreground.add_argument("--logs", type=Path, required=True, help="private log directory")
     commands.add_parser("matrix")
-    candidate = commands.add_parser("verify-candidate")
-    candidate.add_argument("--revision", required=True)
-    candidate.add_argument("--archives", required=True, type=Path)
-    candidate.add_argument("--evidence", required=True, type=Path)
+    host = commands.add_parser("check-host", help="check the running host against a desktop profile")
+    host.add_argument("profile", help="profile name from the desktop matrix")
+    candidate = commands.add_parser("assemble-candidate", help="assemble the manifest from native profile results")
+    candidate.add_argument("profiles", type=Path, help="directory of qualified desktop profile results")
     intake = commands.add_parser("check-candidate", help="check a downloaded candidate against clean HEAD")
-    intake.add_argument("root", type=Path, help="directory with desktop-candidate.json, archives/ and evidence/")
+    intake.add_argument("root", type=Path, help="directory with desktop-candidate.json and archives/")
     deploy = commands.add_parser("qualify-deployment", help="test the exact archive on a disposable native image")
     check = commands.add_parser("check-deployment", help="verify frozen deployment evidence without running it")
     check_all = commands.add_parser("check-deployments", help="verify every required desktop image receipt")
-    check_all.add_argument("root", type=Path, help="downloaded candidate with all archives and CI receipts")
+    check_all.add_argument("root", type=Path, help="downloaded candidate with all archives")
     check_all.add_argument("--evidence", type=Path, required=True, help="deployment index and per-profile directories")
     check_all.add_argument("--index-sha256", required=True, help="SHA-256 recorded separately by the evidence collector")
     for command in (intake, deploy, check, check_all):
         command.add_argument("--manifest-sha256", required=True, help="SHA-256 from the original CI run summary")
     for command in (deploy, check):
-        command.add_argument("root", type=Path, help="downloaded candidate with the selected archive and CI receipts")
+        command.add_argument("root", type=Path, help="downloaded candidate with the selected archive")
         command.add_argument("--profile", required=True, help="profile name from profiles.json / matrix")
         command.add_argument("--image-id", required=True, help="owner's label for the exact disposable image under test")
     deploy.add_argument("--output", type=Path, required=True, help="new evidence directory under target/")
@@ -728,33 +728,35 @@ def main():
     options = parser.parse_args()
     if sys.version_info < (3, 11):
         parser.error("desktop archive tooling requires Python 3.11 or newer")
-    if options.command == "package":
-        package(options.output)
-    elif options.command == "qualify-service":
-        qualify_service(options.archive)
-    elif options.command == "probe-foreground":
-        from foreground_probe import exercise
+    try:
+        if options.command == "package":
+            package(options.output, defer_service=options.defer_service)
+        elif options.command == "qualify-service":
+            qualify_service(options.archive)
+        elif options.command == "probe-foreground":
+            from foreground_probe import exercise
 
-        exercise(options.prefix, options.logs)
-    elif options.command == "matrix":
-        print(json.dumps({"include": desktop_profiles()}, separators=(",", ":")))
-    else:
-        try:
-            if options.command == "verify-candidate":
-                sys.stdout.buffer.write(candidate_manifest(options.archives, options.evidence, options.revision))
-            elif options.command == "check-candidate":
-                revision = check_candidate(options.root, options.manifest_sha256)
-                print(f"Verified desktop candidate for {revision}")
-            elif options.command == "check-deployment":
-                revision = check_deployment(options.root, options.profile, options.image_id,
-                                            options.evidence, options.receipt_sha256, options.manifest_sha256)
-                print(f"Verified deployment evidence for {options.profile} on {options.image_id} at {revision}")
-            elif options.command == "check-deployments":
-                sys.stdout.buffer.write(manifest_bytes(check_deployments(options.root, options.evidence,
-                                                                        options.manifest_sha256,
-                                                                        options.index_sha256)))
-            else:
-                qualify_deployment(options.root, options.profile, options.image_id, options.output,
-                                   options.manifest_sha256)
-        except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as error:
-            parser.exit(1, f"Desktop candidate refused: {error}\n")
+            exercise(options.prefix, options.logs)
+        elif options.command == "matrix":
+            print(json.dumps({"include": desktop_profiles()}, separators=(",", ":")))
+        elif options.command == "check-host":
+            observed = native_host(desktop_profile(options.profile))
+            print(f"Native {options.profile}: {observed['system']} {observed['machine']} {observed['release']}")
+        elif options.command == "assemble-candidate":
+            sys.stdout.buffer.write(assemble_candidate(options.profiles, checkout_revision()))
+        elif options.command == "check-candidate":
+            revision = check_candidate(options.root, options.manifest_sha256)
+            print(f"Verified desktop candidate for {revision}")
+        elif options.command == "check-deployment":
+            revision = check_deployment(options.root, options.profile, options.image_id,
+                                        options.evidence, options.receipt_sha256, options.manifest_sha256)
+            print(f"Verified deployment evidence for {options.profile} on {options.image_id} at {revision}")
+        elif options.command == "check-deployments":
+            sys.stdout.buffer.write(manifest_bytes(check_deployments(options.root, options.evidence,
+                                                                    options.manifest_sha256,
+                                                                    options.index_sha256)))
+        else:
+            qualify_deployment(options.root, options.profile, options.image_id, options.output,
+                               options.manifest_sha256)
+    except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as error:
+        parser.exit(1, f"{options.command}: {error}\n")

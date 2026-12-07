@@ -1,10 +1,13 @@
 """Replay a downloaded CI matrix without native SDKs or simulator processes."""
 
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import shlex
+from subprocess import CompletedProcess, run
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -12,6 +15,7 @@ from unittest.mock import patch
 from artifacts import LOG_BYTES, METADATA_BYTES
 from receipt import consumer_receipt, receipt_bytes
 from replay import ARTIFACT_PREFIX, verify_downloads
+from run_simulator import PROBE_STATE, Probe, launch
 from test_lifecycle import listening_inventory
 
 
@@ -56,35 +60,39 @@ def simulator_records(output, platform, family, https):
     report = {"schema": 1, "platform": platform, "family": family, "device_type": device_type, "runtime": runtime}
     report.update({"operation": "gns-https"} if https else {"peer": PEER})
     (output / "device.json").write_text(json.dumps(report))
-    transcript = []
+    transcript = io.StringIO()
+    simctl = ("xcrun", "simctl", "--set", DEVICES)
 
-    def simctl(*args):
-        transcript.append("$ " + shlex.join(("xcrun", "simctl", "--set", DEVICES, *args)))
+    def log_command(*args):
+        print("$ " + shlex.join((*simctl, *args)), file=transcript)
 
-    simctl("create", f"GNUnet {family}", device_type, runtime)
-    transcript.append(INSTANCE)
-    simctl("bootstatus", INSTANCE, "-b")
-    simctl("install", INSTANCE, "/private/tmp/GNUnet Consumer.app")
-    simctl("get_app_container", INSTANCE, BUNDLE, "data")
-    container = "/private/tmp/container"
-    transcript.append(container)
-    if https:
-        simctl("keychain", INSTANCE, "add-root-cert", "/private/tmp/test root.pem")
-    for stage in range(1, 2 if https else 3):
-        kind = "https" if https else "lifecycle"
-        argument = "https://127.0.0.1:14759" if https else "/private/tmp/gnunet"
-        token = str(stage) * 32
-        simctl("launch", "--console", INSTANCE, BUNDLE, f"--gnunet-{kind}-probe", token,
-               f"{container}/Library/Caches/gnunet-probe-state", argument)
+    def subprocess_run(args, **kwargs):
+        if args[4] == "launch":
+            token = args[-3]
+            launch_record(state / f"gnunet-{mode.value}-{token}.json", token, https=https)
+            if https:
+                for name, status in (("record", 200), ("empty", 200), ("missing", 404)):
+                    print(f'GNS HTTPS: "GET /gns/{name}.gnu?record_type=A HTTP/1.1" {status} -', file=transcript)
+        return CompletedProcess(args, 0, "")
+
+    log_command("create", f"GNUnet {family}", device_type, runtime)
+    print(INSTANCE, file=transcript)
+    log_command("bootstatus", INSTANCE, "-b")
+    log_command("install", INSTANCE, "/private/tmp/GNUnet Consumer.app")
+    log_command("get_app_container", INSTANCE, BUNDLE, "data")
+    with TemporaryDirectory() as container, patch("run_simulator.subprocess.run", side_effect=subprocess_run):
+        print(container, file=transcript)
+        state = Path(container).joinpath(*PROBE_STATE)
+        state.mkdir(parents=True)
         if https:
-            for name, status in (("record", 200), ("empty", 200), ("missing", 404)):
-                transcript.append(f'GNS HTTPS: "GET /gns/{name}.gnu?record_type=A HTTP/1.1" {status} -')
-        simctl("terminate", INSTANCE, BUNDLE)
-        launch_record(output / f"simulator-receipt-{stage}.json", token, https=https)
-        (output / f"simulator-app-{stage}.log").touch()
-    simctl("shutdown", INSTANCE)
-    simctl("delete", INSTANCE)
-    (output / "simulator.log").write_text("\n".join(transcript) + "\n")
+            log_command("keychain", INSTANCE, "add-root-cert", "/private/tmp/test root.pem")
+        mode = Probe.HTTPS if https else Probe.LIFECYCLE
+        argument = "https://127.0.0.1:14759" if https else "/private/tmp/gnunet"
+        for stage in range(1, 2 if https else 3):
+            launch(transcript, output, simctl, INSTANCE, BUNDLE, state, mode, argument, stage)
+    log_command("shutdown", INSTANCE)
+    log_command("delete", INSTANCE)
+    (output / "simulator.log").write_text(transcript.getvalue())
 
 
 class Replay(unittest.TestCase):
@@ -105,12 +113,10 @@ class Replay(unittest.TestCase):
             rows = []
             for profile, arch in keys:
                 rows.append(f"{profile}\t{profile}\t{arch}\t\t26.3\t23E100\t12.0\t-\t\n")
-                (links / f"{profile}-{arch}.log").write_text("link complete\n")
             (links / "profiles.tsv").write_text("".join(rows))
             if job in SIMULATOR:
                 platform, families = SIMULATOR[job]
                 (root / "simulator").mkdir()
-                (root / "simulator/setup.log").write_text("runtime setup complete\n")
                 for family in families:
                     output = root / "simulator" / family.lower()
                     output.mkdir()
@@ -125,7 +131,6 @@ class Replay(unittest.TestCase):
                     }))
                     for stage in (1, 2):
                         launch_record(output / f"receipt-{stage}.json", str(stage) * 32, outbound=stage == 2)
-                        (output / f"app-{stage}.log").touch()
             self.stamp(job)
 
     def bundle(self, job):
@@ -147,6 +152,23 @@ class Replay(unittest.TestCase):
     def test_replays_original_matrix_without_local_simulator_overrides(self):
         with patch.dict(os.environ, {"GNUNET_IOS_SIM_DEVICE_TYPE": "broken local override"}):
             self.assertEqual(self.replay(), {file.name: digest(file.read_bytes()) for file in (self.node, self.watch)})
+
+    def test_live_check_requires_runtime_results_without_exporting_a_receipt(self):
+        job = "mac-arm64"
+        root = self.bundle(job)
+        receipt = root / "consumer.json"
+        receipt.unlink()
+        (root / "xcode.txt").unlink()
+        args = [sys.executable, "-B", Path(__file__).with_name("receipt.py"), root, "--native-arch", "arm64"]
+        for key in LINKS[job]:
+            args.extend(("--expect-link", "/".join(key)))
+        run(args, check=True, capture_output=True)
+        self.assertFalse(receipt.exists())
+
+        (root / "native/maccatalyst/receipt-2.json").unlink()
+        failed = run(args, capture_output=True, text=True)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("receipt-2.json", failed.stderr)
 
     def test_rejects_missing_duplicate_and_unknown_jobs(self):
         with self.assertRaisesRegex(ValueError, "Missing original CI summary SHA-256 for: ios"):
@@ -191,7 +213,7 @@ class Replay(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ios: .*original CI summary SHA-256"):
             self.replay()
         original.write_bytes(text)
-        log = root / "links/iphoneos-arm64.log"
+        log = root / "simulator/iphone/simulator.log"
         initial_log = log.read_bytes()
         log.write_bytes(b"changed")
         with self.assertRaisesRegex(ValueError, "ios: .*retained evidence"):
@@ -210,7 +232,7 @@ class Replay(unittest.TestCase):
                 self.replay()
 
     def test_rejects_indirect_artifacts_and_data_over_limits(self):
-        log = self.bundle("ios") / "links/iphoneos-arm64.log"
+        log = self.bundle("ios") / "simulator/iphone/simulator.log"
         log.unlink()
         log.symlink_to(self.node)
         with self.assertRaisesRegex(ValueError, "ios: Expected a regular Apple SDK artifact"):
@@ -236,10 +258,12 @@ class Replay(unittest.TestCase):
     def test_digest_bound_simulator_transcript_requires_original_launch_and_cleanup(self):
         trace = self.bundle("ios") / "simulator/iphone/simulator.log"
         original = trace.read_text()
+        token = json.loads(trace.with_name("simulator-receipt-1.json").read_bytes())["token"]
         for changed, expected in (
+            (original.replace("--stdout=", "--console="), "original simulator application and probe"),
             (original.replace("/Library/Caches/gnunet-probe-state", "/another-state"),
              "original app state directory"),
-            (original.replace("1" * 32, "f" * 32), "missing or unexpected token"),
+            (original.replace(token, "f" * 32), "missing or unexpected token"),
             ("\n".join(line for line in original.splitlines() if " delete " not in line),
              "Expected simulator delete"),
         ):

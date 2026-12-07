@@ -3,14 +3,32 @@
 import hashlib
 import os
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from receipt import consumer_receipt, verify_link_coverage, verify_run_coverage
+from receipt import consumer_receipt, main, verify_link_coverage, verify_run_coverage
 
 
 class Evidence(unittest.TestCase):
+    def test_dirty_checkout_cannot_publish_replay_but_can_verify(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            links = root / "links"
+            links.mkdir()
+            (links / "profiles.tsv").write_text("macosx\tmacosx\tarm64\t\t15.5\t24F74\t12.0\t-\tpacket-tunnel\n")
+            (root / "xcode.txt").write_text("Xcode 16.4\n")
+            argv = ["receipt.py", directory, "--expect-link", "macosx/arm64"]
+            with patch("receipt.checkout_state", return_value=("a" * 40, False)) as checkout:
+                with patch.object(sys, "argv", argv):
+                    main()
+                    checkout.assert_not_called()
+                with patch.object(sys, "argv", [*argv, "--replay-archive", "GNUnetNode.zip", "b" * 64]):
+                    with self.assertRaisesRegex(SystemExit, "requires a clean source checkout"):
+                        main()
+                self.assertFalse((root / "consumer.json").exists())
+
     def test_link_and_simulator_receipts_bind_the_exported_files(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -25,23 +43,16 @@ class Evidence(unittest.TestCase):
                 "macosx\tmacosx\tx86_64\t\t15.5\t24F74\t12.0\t-\tpacket-tunnel\n"
                 "watchos\twatchos\tarm64_32\t4\t27.2\t24S52\t9.0\t-\t\n"
             )
-            (root / "links/xrsimulator-arm64.log").write_bytes(b"link complete")
-            (root / "links/maccatalyst-arm64.log").write_bytes(b"Catalyst link complete")
-            (root / "links/macosx-x86_64.log").write_bytes(b"Native macOS link complete")
-            (root / "links/watchos-arm64_32.log").write_bytes(b"Apple Watch link complete")
             device = root / "simulator/visionos"
             device.mkdir(parents=True)
             (device / "device.json").write_text('{"platform":"visionOS"}\n')
             (device / "simulator.log").write_text("both launches completed\n")
             for stage in (1, 2):
-                (device / f"simulator-app-{stage}.log").touch()
                 (device / f"simulator-receipt-{stage}.json").write_text(f'{{"stage":{stage}}}\n')
-            (root / "simulator/setup-visionos.log").write_text("prepare\n")
             watch_run = root / "simulator/watchos"
             watch_run.mkdir()
             (watch_run / "device.json").write_text('{"platform":"watchOS","operation":"gns-https"}\n')
             (watch_run / "simulator.log").write_text("HTTPS checks passed\n")
-            (watch_run / "simulator-app-1.log").touch()
             (watch_run / "simulator-receipt-1.json").write_text('{"ok":true}\n')
             for profile, platform in (("macosx", "macOS"), ("maccatalyst", "Mac Catalyst")):
                 host = root / "native" / profile
@@ -50,7 +61,6 @@ class Evidence(unittest.TestCase):
                     f'{{"profile":"{profile}","platform":"{platform}","arch":"x86_64"}}\n'
                 )
                 for stage in (1, 2):
-                    (host / f"app-{stage}.log").touch()
                     (host / f"receipt-{stage}.json").write_text(f'{{"stage":{stage}}}\n')
 
             report = consumer_receipt(root, archive, digest, "a" * 40, True)
@@ -76,11 +86,10 @@ class Evidence(unittest.TestCase):
             self.assertEqual([app["host"]["profile"] for app in native], ["maccatalyst", "macosx"])
             self.assertEqual([app["host"]["platform"] for app in native], ["Mac Catalyst", "macOS"])
             artifacts = [
-                *(profile["log"] for profile in report["link_profiles"]), *report["simulator_setup_logs"],
                 *(case[key] for case in cases for key in ("record", "command_log")),
-                *(artifact for case in cases for launch in case["launches"] for artifact in launch.values()),
+                *(launch for case in cases for launch in case["launches"]),
                 *(app["record"] for app in native),
-                *(artifact for app in native for launch in app["launches"] for artifact in launch.values()),
+                *(launch for app in native for launch in app["launches"]),
             ]
             for artifact in artifacts:
                 self.assertEqual(

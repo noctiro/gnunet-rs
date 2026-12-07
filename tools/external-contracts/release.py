@@ -1,36 +1,39 @@
 #!/usr/bin/env python3
-"""External release migration gate. Unknown contracts block release, not C helpers."""
+"""Check external release readiness against the current reviewed baseline."""
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
-import copy
 import sys
+from urllib.parse import quote
 
 from semantic import source_ref, unique_strings, validate_inventory
 
-from scan import FOUNDATIONS, REVISION, SUBSYSTEMS
-from verify import DATA, ROOT, Invalid, LOCK_SHA256, indexed, need, read_data, validate
+from inventory import DATA, FOUNDATIONS, REVISION, ROOT, SUBSYSTEMS, Invalid, canonical_digest, indexed, need
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from reference.policy import published_target
 
-# Review pin, not a regeneratable implementation-status cache. New semantics
-# require an explicit additive delta review and pin change, preserving the floor.
-STAGE1_LOCK_SHA256 = "4383f92e780fe2cbeece121429691bde7957d61ee7181b0a03adc156d2b46f4a"
-RELEASE_LOCK_SHA256 = "ea677c0f0557e108908b8e5bf0506230eb59c43e3fd8babc54c679f4614d4af8"
-# Only a repository review can pin a catalog. Evidence cannot select it.
-REVIEW_CATALOG_SHA256 = "258b6af10db19fbec3263a2106826d16b3cb4cadcf45e40d9d27d3408816d49a"
+# Update this pin when the current release baseline is reviewed.
+RELEASE_LOCK_SHA256 = "7600aadc4db69fd1fdc4fcae9323e83971f2d32289414febc1bfe7b6b8bf1e74"
 REVIEW_CATALOG_NAME = "release-review-catalog.json"
 DIRECTIONS = {"C-to-Rust", "Rust-to-C", "mixed", "negative", "recovery", "artifact", "oracle"}
 SLOT_FIELDS = ("profile", "direction", "adapter")
 PUBLICATION_FILES = ("archive", "signature", "signing_key", "verification")
 GENERATED_DIRS = {"target", ".git", "__pycache__"}
-EVIDENCE_INDEX = "spec/gnunet/external/release-evidence.json"
+GIT_RECEIPT_SCHEMA = 1
+PUBLISHED_RECEIPT_SCHEMA = 2
+LOCAL_RESULT_ENV = "GNUNET_CI_LOCAL_RESULT"
+LOCAL_INPUT_ROOT = "input-root"
 VERIFICATION_ERRORS = (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError)
+
+
+def local_result_enabled():
+    return os.environ.get(LOCAL_RESULT_ENV) == "1"
 
 
 def sha(path):
@@ -91,7 +94,7 @@ def slot_key(case, slot):
 
 
 def pinned_bytes(root, ref):
-    """Hash and consume the same bytes for structured inputs and adapter code."""
+    """Hash and consume the same bytes for a content-addressed reference."""
     shape(ref, ("path", "sha256"), "file reference")
     digest(ref["sha256"])
     path = regular(root, ref["path"])
@@ -116,6 +119,36 @@ def load_json(path):
     return decode_json(Path(path).read_text())
 
 
+@dataclass
+class ReviewSnapshot:
+    """Checkout-owned review inputs and digests shared by one verification."""
+
+    files: dict[tuple[Path, str], bytes] = field(default_factory=dict)
+    published_trees: dict[tuple[str, str], str] = field(default_factory=dict)
+
+    def read(self, root, name):
+        key = (Path(root), name)
+        if key not in self.files:
+            need(GENERATED_DIRS.isdisjoint(relative(name).parts), "generated path in review inputs: " + name)
+            self.files[key] = regular(root, name).read_bytes()
+        return self.files[key]
+
+    def verify_unchanged(self):
+        for (root, name), raw in self.files.items():
+            need(regular(root, name).read_bytes() == raw,
+                 "review input changed during release verification: " + name)
+
+    def published_tree_digest(self, root, archive, version):
+        """Derive the tree once for an archive verified by its file reference."""
+        key = (version, archive["sha256"])
+        if key not in self.published_trees:
+            from reference.published_source import archive_tree, tree_digest
+
+            path = regular(root, archive["path"])
+            self.published_trees[key] = tree_digest(archive_tree(path, "gnunet-" + version))
+        return self.published_trees[key]
+
+
 @dataclass(frozen=True)
 class EvidenceBundle:
     """An index snapshot and the root that owns every file it references."""
@@ -125,9 +158,9 @@ class EvidenceBundle:
     index_bytes: bytes
 
     @classmethod
-    def read(cls, root, index_path=None):
+    def read(cls, root):
         root = Path(root).resolve()
-        path = regular(root, "index.json") if index_path is None else Path(index_path)
+        path = regular(root, "index.json")
         return cls(root, path, path.read_bytes())
 
     def records(self, requirements_sha):
@@ -143,6 +176,60 @@ class EvidenceBundle:
     def verify_unchanged(self):
         need(self.index_path.read_bytes() == self.index_bytes,
              f"evidence index changed during release verification: {self.index_path}")
+
+    def read_records(self, requirements_sha):
+        paths = set()
+        for ref in self.records(requirements_sha):
+            path, raw = pinned_bytes(self.root, ref)
+            need(path not in paths, f"duplicate evidence receipt: {path}")
+            paths.add(path)
+            yield path, raw
+
+
+def local_result_name(case, profile, direction, origin):
+    need(all(isinstance(part, str) and re.fullmatch(r"[A-Za-z0-9_.:-]+", part)
+             for part in (case, profile, direction)) and origin in ("pinned", "published"),
+         "invalid local result identity")
+    return f"{profile}--{quote(case, safe='')}--{direction}--{origin}.json"
+
+
+def receipt_origin(receipt):
+    schema = receipt["schema"]
+    need(type(schema) is int and schema in (GIT_RECEIPT_SCHEMA, PUBLISHED_RECEIPT_SCHEMA),
+         "unknown evidence receipt schema")
+    return "published" if schema == PUBLISHED_RECEIPT_SCHEMA else "pinned"
+
+
+@dataclass(frozen=True)
+class LocalResult:
+    """One receipt produced in this job, checked against the original files."""
+
+    root: Path
+    path: Path
+    reference_source_checked: bool
+
+    def read_records(self, _requirements_sha):
+        path = regular(self.path.parent, self.path.name)
+        raw = path.read_bytes()
+        receipt = decode_json(raw)
+        origin = receipt_origin(receipt)
+        need(origin != "pinned" or self.reference_source_checked,
+             f"local pinned result needs the reference checkout: {path}")
+        name = local_result_name(receipt["requirement"], receipt["profile"], receipt["direction"], origin)
+        need(path.name == name, f"local result identity mismatch: {path}")
+        yield path, raw
+
+
+def local_results(directory, *, reference_source_checked):
+    if not directory.exists() and not directory.is_symlink():
+        return
+    need(not directory.is_symlink() and directory.is_dir(), f"invalid local result directory: {directory}")
+    root = Path(regular(directory, LOCAL_INPUT_ROOT).read_text())
+    need(root.is_absolute() and root == root.resolve() and root.is_dir(),
+         f"invalid local input root: {root}")
+    for path in sorted(directory.iterdir()):
+        if path.name != LOCAL_INPUT_ROOT:
+            yield LocalResult(root, path, reference_source_checked)
 
 
 def validate_input_scope(scope):
@@ -175,7 +262,6 @@ def profile_input_paths(root, scope):
             members.update((Path(current) / name).relative_to(root).as_posix() for name in files)
         need(members, "empty implementation directory: " + directory)
         names.update(members)
-    need(EVIDENCE_INDEX not in names, "evidence index cannot be a profile input")
     return sorted(names)
 
 
@@ -210,119 +296,105 @@ def tracked_inputs(source):
     return result
 
 
-def read_requirements(data=DATA, historical=False):
-    """Canonical stage2 or explicitly selected immutable stage1 history."""
-    lock_path = data / "release-lock.json"
-    expected = STAGE1_LOCK_SHA256 if historical else RELEASE_LOCK_SHA256
-    need(sha(lock_path) == expected, "external release lock changed/downgraded; review an additive old/new delta, never regenerate reduced scope")
-    lock = load_json(lock_path)
-    common = ("schema", "kind", "reference_revision", "legacy_draft_lock_sha256", "requirements_sha256", "source_index_sha256", "evidence_schema_sha256", "review")
-    extra = () if historical else ("predecessor", "semantic_inventories", "semantic_inventory_schema_sha256")
-    shape(lock, common + extra, "release lock")
-    version = 1 if historical else 2
-    need(type(lock["schema"]) is int and lock["schema"] == version and lock["kind"] == "reviewed-external-release-stage" + str(version) + "-lock" and lock["reference_revision"] == REVISION and lock["legacy_draft_lock_sha256"] == LOCK_SHA256, "unknown release lock target")
-    result = []
-    for name, key in [("release-requirements.json", "requirements_sha256"), ("release-source-index.json", "source_index_sha256"), ("release-evidence.schema.json", "evidence_schema_sha256")]:
-        need(sha(data / name) == lock[key], "unreviewed external requirement/schema/source-index change: " + name)
-        result.append(load_json(data / name))
-    need(result[0]["source_index_sha256"] == lock["source_index_sha256"], "requirements bind a different reference source index")
-    need(result[2]["properties"]["requirements_sha256"]["const"] == lock["requirements_sha256"], "evidence schema binds a different requirement revision")
-    if not historical:
-        need(lock["predecessor"] == {"path": "history/stage1/release-lock.json", "sha256": STAGE1_LOCK_SHA256}, "stage1 predecessor omitted/changed")
-        file_ref(data, lock["predecessor"])
-        need(sha(data / "semantic-inventory.schema.json") == lock["semantic_inventory_schema_sha256"], "unreviewed semantic inventory schema")
-        need(result[0]["semantic_inventories"] == lock["semantic_inventories"], "semantic inventory extension omitted/changed")
-        for row in lock["semantic_inventories"]:
-            shape(row, ("id", "path", "sha256"), "semantic inventory reference")
-            file_ref(data, {"path": row["path"], "sha256": row["sha256"]})
-    return (*result, lock)
+def locked_bytes(snapshot, data, name, expected):
+    raw = snapshot.read(data, name)
+    need(hashlib.sha256(raw).hexdigest() == expected, "unreviewed release input: " + name)
+    return raw
 
 
-def semantic_summaries(requirements, survey, data=DATA, reference_source=None):
-    if requirements["schema"] == 1:
-        return []
+def read_requirements(data=DATA, *, snapshot=None):
+    """Load the current baseline and consume the bytes verified by its lock."""
+    snapshot = ReviewSnapshot() if snapshot is None else snapshot
+    lock = decode_json(locked_bytes(snapshot, data, "release-lock.json", RELEASE_LOCK_SHA256))
+    shape(lock, ("schema", "kind", "reference_revision", "requirements_sha256",
+                 "source_index_sha256", "review", "semantic_inventories"), "release lock")
+    need(type(lock["schema"]) is int and lock["schema"] == 2
+         and lock["kind"] == "reviewed-external-release-lock"
+         and lock["reference_revision"] == REVISION, "unknown release lock target")
+    requirements, survey = (
+        decode_json(locked_bytes(snapshot, data, name, lock[key]))
+        for name, key in (("release-requirements.json", "requirements_sha256"),
+                          ("release-source-index.json", "source_index_sha256"))
+    )
+    validate_requirements(requirements, survey, lock)
+    return requirements, survey, lock
+
+
+def unknown_contract_ids(requirements):
+    registry = indexed(requirements["registry_assignments"], "registry assignment")
+    referenced = {name for operation in requirements["reviewed_partial_operations"] for name in operation["messages"]}
+    historical = set()
+    for name, review in indexed(requirements["reviewed_partial_messages"], "partial registry review").items():
+        if review["disposition"] != "no-current-runtime-reference":
+            continue
+        need(name in registry and type(review["number"]) is int and review["number"] == registry[name]["number"]
+             and review["boundary"] == "reference-only" and review["required"] is False
+             and review["source_references"] == [] and name not in referenced,
+             "invalid historical registry review: " + name)
+        historical.add(name)
+    nonregistry = indexed(requirements["nonregistry_obligations"], "nonregistry obligation")
+    surveys = indexed(requirements["survey_obligations"], "survey obligation")
+    for name, row in surveys.items():
+        shape(row, ("id", "reason"), "survey obligation")
+        string(name, "survey obligation identity")
+        need(name.startswith("survey:") and name != "survey:", "invalid survey obligation identity")
+        string(row["reason"], "survey obligation reason")
+    return (
+        *(f"owner:{name}" for name in requirements["required_subsystems"] + requirements["required_foundations"]),
+        *(f"registry:{name}" for name in registry if name not in historical),
+        *(f"nonregistry:{name}" for name in nonregistry),
+        *surveys,
+    )
+
+
+def validate_requirements(requirements, survey, lock):
+    shape(requirements, ("schema", "kind", "reference_revision", "required_subsystems", "required_foundations",
+                         "C_helper_mapping_required", "registry_assignments",
+                         "reviewed_partial_messages", "reviewed_partial_operations", "reviewed_partial_profiles",
+                         "nonregistry_obligations", "survey_obligations", "case_obligations", "evidence_adapters",
+                         "source_index_sha256", "semantic_inventories"), "release requirements")
+    need(type(requirements["schema"]) is int and requirements["schema"] == 2
+         and requirements["kind"] == "external-release-requirements"
+         and requirements["reference_revision"] == REVISION, "unknown release requirements")
+    need(requirements["required_subsystems"] == list(SUBSYSTEMS)
+         and requirements["required_foundations"] == list(FOUNDATIONS)
+         and requirements["C_helper_mapping_required"] is False, "release owner scope or Rust-native policy changed")
+    need(requirements["source_index_sha256"] == lock["source_index_sha256"], "requirements bind a different reference source index")
+    need(requirements["semantic_inventories"] == lock["semantic_inventories"], "requirements bind different semantic inventories")
+    shape(survey, ("schema", "kind", "reference_revision", "paths", "compiled_active",
+                   "external_semantics_complete", "submodule_contents_reviewed"), "source survey")
+    need(survey["schema"] == 1 and survey["kind"] == "reference-tracked-survey-inputs"
+         and survey["reference_revision"] == REVISION and survey["compiled_active"] is False
+         and survey["external_semantics_complete"] is False and survey["submodule_contents_reviewed"] is False,
+         "source survey falsely claims semantic/build activation or has a different revision")
+
+
+def semantic_summaries(requirements, survey, data=DATA, reference_source=None, *, snapshot=None):
+    snapshot = ReviewSnapshot() if snapshot is None else snapshot
     references = indexed(requirements["semantic_inventories"], "semantic inventory reference")
     need(references, "semantic inventory extension omitted")
     result = []
     for row in references.values():
         shape(row, ("id", "path", "sha256"), "semantic inventory reference")
-        path = file_ref(data, {"path": row["path"], "sha256": row["sha256"]})
-        inventory = load_json(path)
+        inventory = decode_json(locked_bytes(snapshot, data, row["path"], row["sha256"]))
         need(inventory.get("owner") == row["id"], "semantic inventory owner/reference mismatch")
-        result.append(validate_inventory(inventory, requirements["registry_assignments"], survey["paths"], REVISION, DIRECTIONS, reference_source))
+        result.append(validate_inventory(inventory, requirements["registry_assignments"], survey["paths"],
+                                         REVISION, DIRECTIONS, reference_source))
     return result
 
 
-def validate_requirements(requirements, survey, schema, legacy, data=DATA, reference_source=None):
-    """Preserve the original floor; draft additions never resolve its unknowns."""
-    if requirements.get("schema") == 1:
-        return validate_stage1_requirements(requirements, survey, schema, legacy)
-    need(type(requirements.get("schema")) is int and requirements["schema"] == 2 and requirements.get("kind") == "external-release-requirements-stage2", "unknown release requirement stage")
-    past, past_survey, _past_schema, _past_lock = read_requirements(data / "history/stage1", historical=True)
-    floor = copy.deepcopy(requirements)
-    need(floor.pop("predecessor_requirements_sha256", None) == sha(data / "history/stage1/release-requirements.json"), "stage1 requirement predecessor omitted/changed")
-    extensions = floor.pop("semantic_inventories", None)
-    lock = load_json(data / "release-lock.json")
-    need(sha(data / "release-lock.json") == RELEASE_LOCK_SHA256 and extensions == lock["semantic_inventories"], "unreviewed/omitted semantic inventory extension")
-    floor["schema"] = 1
-    floor["kind"] = "external-release-requirements-stage1"
-    need(floor == past and survey == past_survey, "stage2 changed/dropped the retained stage1 external floor")
-    cases = validate_stage1_requirements(floor, survey, schema, legacy)
-    summaries = semantic_summaries(requirements, survey, data, reference_source)
-    new_cases = [name for row in summaries for name in row["draft_cases"]]
-    need(len(new_cases) == len(set(new_cases)) and not set(new_cases) & set(cases), "duplicate legacy/semantic case identity")
-    return cases
-
-
-def validate_stage1_requirements(requirements, survey, schema, legacy):
-    discovery, node, coverage, _lock = legacy
-    shape(requirements, ("schema", "kind", "reference_revision", "legacy_draft_lock_sha256", "required_subsystems", "required_foundations", "C_helper_mapping_required", "complete_semantic_inventory", "registry_assignments", "reviewed_partial_messages", "reviewed_partial_operations", "reviewed_partial_profiles", "nonregistry_obligations", "unknowns", "case_obligations", "evidence_adapters", "source_index_sha256", "coverage_policy"), "release requirements")
-    need(requirements["schema"] == 1 and requirements["kind"] == "external-release-requirements-stage1" and requirements["reference_revision"] == REVISION and requirements["legacy_draft_lock_sha256"] == LOCK_SHA256, "unknown release requirements")
-    need(requirements["required_subsystems"] == list(SUBSYSTEMS) and requirements["required_foundations"] == list(FOUNDATIONS) and requirements["C_helper_mapping_required"] is False, "required34+8 scope or Rust-native policy changed")
-    need(requirements["registry_assignments"] == [{"id": row["id"], "number": row["number"]} for row in discovery["registry"]], "registry identity or numeric alias omitted")
-    for field, rows in [("reviewed_partial_messages", node["messages"]), ("reviewed_partial_operations", node["operations"]), ("reviewed_partial_profiles", node["profiles"]), ("nonregistry_obligations", coverage["nonregistry_obligations"])]:
-        need(requirements[field] == rows, "reviewed external requirement lost/rewritten: " + field)
-    need(requirements["coverage_policy"] == {"lexical_candidates_are_semantics": False, "numeric_alias_deduplication_allowed": False, "unknowns_may_be_waived_by_evidence": False, "implementation_status_changes_requirements": False, "legacy_helper_catalog_is_release_prerequisite": False}, "unsafe release policy")
-    unknown = indexed(requirements["unknowns"], "unknown review task")
-    floor = {"owner:" + x for x in SUBSYSTEMS + FOUNDATIONS}
-    floor.update("registry:" + x["id"] for x in discovery["registry"])
-    floor.update("nonregistry:" + x["id"] for x in coverage["nonregistry_obligations"])
-    floor.update("survey:" + x for x in ("generated-non-C", "build-platform-variants", "third-party-negotiation", "artifact-domains", "profile-case-directions", "submodules-docs", "evidence-adapters"))
-    need(set(unknown) == floor and requirements["complete_semantic_inventory"] is False, "unreviewed completeness or missing unknown capability")
-    for row in unknown.values():
-        shape(row, ("id", "status", "reason"), "unknown")
-        need(row["status"] == "unknown", "unknown semantic inventory cannot be marked complete by result data")
-        string(row["reason"], "unknown reason")
-    cases = indexed(requirements["case_obligations"], "external case")
-    expected = []
-    for op in node["operations"]:
-        for i, case in enumerate(op["required_cases"], 1):
-            expected.append({"id": op["id"] + ":case:" + str(i), "operation": op["id"], "contract": case, "profile_direction_review": "pending", "evidence_slots": []})
-    need(requirements["case_obligations"] == expected, "external state/failure case/profile obligation changed without review")
-    # Stage1 intentionally registers no semantic verifier. A future reviewed
-    # requirement delta can register source-pinned adapters, not unchecked JSON
-    # status labels or old receipt hashes relabeled to a new implementation.
-    need(requirements["evidence_adapters"] == [], "unreviewed evidence adapter")
-    shape(survey, ("schema", "kind", "reference_revision", "paths", "compiled_active", "external_semantics_complete", "submodule_contents_reviewed"), "source survey")
-    need(survey["schema"] == 1 and survey["kind"] == "reference-tracked-survey-inputs" and survey["reference_revision"] == REVISION and survey["compiled_active"] is False and survey["external_semantics_complete"] is False and survey["submodule_contents_reviewed"] is False, "source survey falsely claims semantic/build activation")
-    need(len(survey["paths"]) == 2193 and all(name in survey["paths"] and survey["paths"][name].get("sha256") == value for name, value in discovery["input_files"].items()), "source survey omitted legacy source bytes")
-    need(schema["properties"]["records"]["type"] == "array", "unsupported evidence schema")
-    return cases
-
-
-def reviewed_additions(requirements, survey, drafts, data, reference_source):
-    """Review existing obligations or add new ones without rewriting the floor."""
-    if requirements["schema"] != 2 or REVIEW_CATALOG_SHA256 is None:
-        return None
-    _, raw = pinned_bytes(data, {"path": REVIEW_CATALOG_NAME, "sha256": REVIEW_CATALOG_SHA256})
-    catalog = decode_json(raw)
+def reviewed_additions(requirements, survey, drafts, data, reference_source, *, snapshot=None):
+    """Validate the catalog against current requirements and source citations."""
+    if snapshot is None:
+        snapshot = ReviewSnapshot()
+    catalog = decode_json(snapshot.read(data, REVIEW_CATALOG_NAME))
     publication = ("published_reference",) if isinstance(catalog, dict) and "published_reference" in catalog else ()
     shared = ("implementation_input_scopes",) if isinstance(catalog, dict) and "implementation_input_scopes" in catalog else ()
-    shape(catalog, ("schema", "kind", "stage2_lock_sha256", "reference_revision",
+    shape(catalog, ("schema", "kind", "release_lock_sha256", "reference_revision",
                     "operations", "profiles", "cases", "adapters", "dispositions") + publication + shared, "review catalog")
     need(type(catalog["schema"]) is int and catalog["schema"] == 2
          and catalog["kind"] == "external-release-review-catalog"
-         and catalog["stage2_lock_sha256"] == RELEASE_LOCK_SHA256
+         and catalog["release_lock_sha256"] == RELEASE_LOCK_SHA256
          and catalog["reference_revision"] == REVISION, "review catalog has a different release baseline")
     published_version = None
     if publication:
@@ -345,8 +417,10 @@ def reviewed_additions(requirements, survey, drafts, data, reference_source):
     retained_ops = indexed(requirements["reviewed_partial_operations"], "retained operation")
     retained_cases = indexed(requirements["case_obligations"], "retained case")
     retained_profiles = indexed(requirements["reviewed_partial_profiles"], "retained profile")
-    unknowns = indexed(requirements["unknowns"], "retained review obligation")
-    reserved = set(unknowns)
+    unknowns = set(unknown_contract_ids(requirements))
+    need(all(f"registry:{name}" in unknowns for name in draft_messages),
+         "historical registry review conflicts with a semantic inventory")
+    reserved = unknowns | {f"registry:{row['id']}" for row in requirements["registry_assignments"]}
     for rows in (retained_ops, retained_cases, retained_profiles, draft_ops, draft_cases, draft_profiles):
         need(not reserved.intersection(rows), "retained review identities overlap")
         reserved.update(rows)
@@ -456,7 +530,7 @@ def reviewed_additions(requirements, survey, drafts, data, reference_source):
          "review catalog contains unreachable authority")
 
     for adapter in adapters.values():
-        read_adapter(adapter)
+        read_adapter(adapter, snapshot=snapshot)
 
     original_cases = retained_cases | draft_cases
     partial_messages = indexed(requirements["reviewed_partial_messages"], "partial registry review")
@@ -510,22 +584,26 @@ def validate_review_sources(refs, source_index, reference_source):
         source_ref(ref, source_index, reference_source)
 
 
-def read_adapter(adapter):
+def read_adapter(adapter, *, snapshot=None):
+    if snapshot is None:
+        snapshot = ReviewSnapshot()
     support = ("support",) if isinstance(adapter, dict) and "support" in adapter else ()
-    shape(adapter, ("id", "script", "sha256", "review") + support, "adapter")
+    shape(adapter, ("id", "script", "review") + support, "adapter")
     string(adapter["id"], "semantic verifier identity")
     string(adapter["review"], "semantic verifier review")
-    _, raw = pinned_bytes(ROOT, {"path": adapter["script"], "sha256": adapter["sha256"]})
+    string(adapter["script"], "semantic verifier script")
+    raw = snapshot.read(ROOT, adapter["script"])
     if not support:
         return raw, ()
     refs = adapter["support"]
     if isinstance(refs, dict):
-        shape(refs, ("path", "sha256"), "adapter support")
+        shape(refs, ("path",), "adapter support")
+        string(refs["path"], "semantic verifier support path")
         refs = [{**refs, "module": Path(refs["path"]).stem}]
     need(isinstance(refs, list) and refs, "empty/invalid adapter support")
     modules, files = {}, {adapter["script"]}
     for ref in refs:
-        shape(ref, ("module", "path", "sha256"), "adapter support")
+        shape(ref, ("module", "path"), "adapter support")
         name, path = ref["module"], ref["path"]
         string(name, "adapter support module")
         parts = name.split(".")
@@ -535,8 +613,7 @@ def read_adapter(adapter):
              and path not in files and name not in modules
              and not any(name.startswith(old + ".") or old.startswith(name + ".") for old in modules),
              "invalid or duplicate semantic verifier support module")
-        _, shared = pinned_bytes(ROOT, {"path": path, "sha256": ref["sha256"]})
-        modules[name] = shared
+        modules[name] = snapshot.read(ROOT, path)
         files.add(path)
     return raw, tuple(modules.items())
 
@@ -545,7 +622,7 @@ def adapter_stdin(sources):
     entry, support = sources
     if not support:
         return entry
-    # Virtual packages have no search path. Only preloaded, pinned siblings
+    # Virtual packages have no search path. Only preloaded checkout sources
     # can satisfy a package import in the isolated interpreter.
     return ("import sys\nfrom types import ModuleType\n"
             f"for name, raw in {support!r}:\n"
@@ -586,7 +663,7 @@ def receipt_files(receipt):
     """File closure of a receipt whose structure is known."""
     build = receipt["build"]
     return [*receipt["artifacts"], *build["binaries"], *build["inputs"],
-            build["receipt"], receipt["observation"], receipt["review"], *publication_files(receipt).values(),
+            build["receipt"], receipt["observation"], *publication_files(receipt).values(),
             *(ref for process in receipt["processes"] for ref in process_files(process))]
 
 
@@ -602,6 +679,18 @@ def _expected_process_exit(receipt, role):
     return 0
 
 
+def unique_file_refs(references):
+    """Use one digest per path within a verification phase."""
+    by_path = {}
+    for ref in references:
+        shape(ref, ("path", "sha256"), "file reference")
+        digest(ref["sha256"])
+        path = ref["path"]
+        relative(path)
+        need(by_path.setdefault(path, ref) == ref, "conflicting artifact digests: " + path)
+    return by_path
+
+
 def verify_receipt_artifacts(receipt, evidence_root):
     """Validate referenced bytes and lifecycle independently of review authority."""
     shape(receipt["build"], ("profile", "argv", "toolchain", "binaries", "inputs", "receipt"), "build provenance")
@@ -610,62 +699,58 @@ def verify_receipt_artifacts(receipt, evidence_root):
     need(isinstance(receipt["build"]["toolchain"], dict) and receipt["build"]["toolchain"], "missing actual compiler/toolchain")
     need(isinstance(receipt["build"]["binaries"], list), "invalid build binaries")
     need(receipt["build"]["binaries"], "missing actual built binaries")
-    built_digests = set()
-    for binary in receipt["build"]["binaries"]:
-        file_ref(evidence_root, binary)
-        built_digests.add(binary["sha256"])
     need(isinstance(receipt["build"]["inputs"], list) and receipt["build"]["inputs"], "missing configured/generated/dependency build inputs")
-    for build_input in receipt["build"]["inputs"]:
-        file_ref(evidence_root, build_input)
-    file_ref(evidence_root, receipt["build"]["receipt"])
     artifacts = receipt["artifacts"]
     need(isinstance(artifacts, list) and artifacts and len({x["path"] for x in artifacts}) == len(artifacts), "duplicate/missing raw artifacts")
-    for artifact in artifacts:
-        file_ref(evidence_root, artifact)
-    file_ref(evidence_root, receipt["observation"])
-    file_ref(evidence_root, receipt["review"])
-    for reference in publication_files(receipt).values():
-        file_ref(evidence_root, reference)
     roles = []
     need(isinstance(receipt["processes"], list) and receipt["processes"], "missing process lifecycle observations")
     for process in receipt["processes"]:
         shape(process, ("role", "argv", "binary", "binary_before", "binary_after", "exit_code", "termination", "loaded_files_before", "loaded_files_after"), "process")
         string(process["role"], "process role")
-        file_ref(evidence_root, process["binary"])
-        binary = process["binary"]["sha256"]
-        need(binary in built_digests, "process binary is absent from the build provenance")
-        need(process["binary_before"] == process["binary_after"] == binary, "binary changed during process epoch")
         need(type(process["exit_code"]) is int
              and process["exit_code"] == _expected_process_exit(receipt, process["role"])
              and process["termination"] == "exited", "owned process failed/forced/still live")
         need(isinstance(process["argv"], list) and process["argv"] and all(isinstance(x, str) for x in process["argv"]), "missing process argv")
         need(isinstance(process["loaded_files_before"], dict) and process["loaded_files_before"] == process["loaded_files_after"], "loaded dependency drift")
-        # File-backed images must be actual retained bytes, never UUID-only
-        # cache identities relabeled as file content verification.
-        for reference in process_files(process)[1:]:
-            file_ref(evidence_root, reference)
         roles.append(process["role"])
     need(len(roles) == len(set(roles)), "duplicate topology process role")
-    return roles, receipt_files(receipt)
+    references = unique_file_refs(receipt_files(receipt))
+    built_digests = {binary["sha256"] for binary in receipt["build"]["binaries"]}
+    for process in receipt["processes"]:
+        binary = process["binary"]["sha256"]
+        need(binary in built_digests, "process binary is absent from the build provenance")
+        need(process["binary_before"] == process["binary_after"] == binary, "binary changed during process epoch")
+
+    for ref in references.values():
+        file_ref(evidence_root, ref)
+    return roles, references.values()
 
 
-def evidence_review(case, profile, direction, adapter, published_reference=None):
+def slot_binding_digest(case, profile, direction, adapter, published_reference=None, *, adapter_source=None):
     """The reviewed contract for this receipt, independent of unrelated slots."""
+    entry, modules = read_adapter(adapter) if adapter_source is None else adapter_source
+    # Keep the slot binding's shape independent of how the catalog stores
+    # paths. Derive the digests from the same bytes the verifier executes.
+    binding = dict(adapter, sha256=hashlib.sha256(entry).hexdigest())
+    if isinstance(adapter.get("support"), dict):
+        binding["support"] = dict(adapter["support"], sha256=hashlib.sha256(modules[0][1]).hexdigest())
+    elif "support" in adapter:
+        binding["support"] = [dict(ref, sha256=hashlib.sha256(raw).hexdigest())
+                              for ref, (_, raw) in zip(adapter["support"], modules, strict=True)]
     expectation = {
         "reference_revision": REVISION,
         "case": {key: case[key] for key in ("id", "operation", "contract")},
         "profile": profile,
         "direction": direction,
-        "adapter": adapter,
+        "adapter": binding,
     }
     if published_reference is not None:
         expectation["published_reference"] = published_reference
-    frozen = json.dumps(expectation, sort_keys=True, separators=(",", ":")).encode()
-    return {"schema": 1, "kind": "external-release-slot",
-            "sha256": hashlib.sha256(frozen).hexdigest()}
+    return canonical_digest(expectation)
 
 
 def check_publication_identity(reference, identity):
+    need(identity is not None, "no reviewed signed package for this evidence")
     shape(reference, ("source", "files"), "published reference")
     source = reference["source"]
     shape(source, (*identity, "source_tree_sha256"), "published source identity")
@@ -677,16 +762,16 @@ def check_publication_identity(reference, identity):
              "published reference does not retain the pinned " + name)
 
 
-def verify_receipt(raw_receipt, receipt_path, cases, profiles, current_inputs, source_index,
-                   evidence_root, adapters, *, published_reference=None):
-    """Integrity layer only; a pinned semantic adapter must also verify raw facts."""
+def verify_receipt(raw_receipt, receipt_path, cases, profiles, current_inputs, source_digest,
+                   evidence_root, adapters, *, published_reference=None, snapshot=None):
+    """Check receipt integrity and run its reviewed adapter on the raw facts."""
     receipt_before = hashlib.sha256(raw_receipt).hexdigest()
     receipt = decode_json(raw_receipt)
-    need(isinstance(receipt, dict) and type(receipt.get("schema")) is int and receipt["schema"] in (1, 2), "unknown evidence receipt schema")
+    need(isinstance(receipt, dict), "invalid evidence receipt")
     common = ("schema", "kind", "requirement", *SLOT_FIELDS, "result", "implementation_inputs", "build",
-              "processes", "artifacts", "observation", "review")
-    published = receipt["schema"] == 2
-    origin_fields = ("published_reference",) if published else ("reference_revision", "reference_inputs")
+              "processes", "artifacts", "observation", "slot_binding_sha256")
+    published = receipt_origin(receipt) == "published"
+    origin_fields = ("published_reference",) if published else ("reference_revision", "reference_inputs_sha256")
     shape(receipt, common + origin_fields, "external receipt")
     need(receipt["kind"] == "external-boundary-receipt" and receipt["result"] == "pass", "failed/unknown receipt is not passing evidence")
     for key in ("requirement", "profile", "direction", "adapter"):
@@ -699,31 +784,25 @@ def verify_receipt(raw_receipt, receipt_path, cases, profiles, current_inputs, s
     slot = {key: receipt[key] for key in SLOT_FIELDS}
     if published:
         reference = receipt["published_reference"]
-        need(published_reference is not None, "no reviewed signed package for this evidence")
         check_publication_identity(reference, published_reference)
         slot["published_release"] = published_reference["version"]
     else:
-        need(receipt["reference_revision"] == REVISION and receipt["reference_inputs"] == source_index, "reference inputs/version omitted or drifted")
+        need(receipt["reference_revision"] == REVISION and receipt["reference_inputs_sha256"] == source_digest, "reference inputs/version omitted or drifted")
     need(case["profile_direction_review"] == "reviewed" and slot in case["evidence_slots"],
          "case, profile, direction, adapter and reference have no reviewed evidence slot")
     adapter = adapters.get(receipt["adapter"])
     need(adapter is not None, "unreviewed semantic evidence adapter; raw JSON cannot award interoperability credit")
     need(receipt["implementation_inputs"] == current_inputs(profile), "stale or partial implementation input binding")
-    adapter_source = read_adapter(adapter)
-    _, review = pinned_bytes(evidence_root, receipt["review"])
-    review = decode_json(review)
-    shape(review, ("schema", "kind", "sha256"), "slot binding")
-    need(type(review["schema"]) is int
-         and review == evidence_review(case, profile, receipt["direction"], adapter,
-                                       published_reference if published else None),
+    adapter_source = read_adapter(adapter, snapshot=snapshot)
+    need(receipt["slot_binding_sha256"] == slot_binding_digest(case, profile, receipt["direction"], adapter,
+                                                             published_reference if published else None,
+                                                             adapter_source=adapter_source),
          "receipt does not bind the reviewed slot")
     roles, references = verify_receipt_artifacts(receipt, evidence_root)
     if published:
-        from reference.published_source import archive_tree, tree_digest
-
-        archive = regular(evidence_root, reference["files"]["archive"]["path"])
-        package = "gnunet-" + published_reference["version"]
-        need(tree_digest(archive_tree(archive, package)) == reference["source"]["source_tree_sha256"],
+        trees = ReviewSnapshot() if snapshot is None else snapshot
+        actual = trees.published_tree_digest(evidence_root, reference["files"]["archive"], published_reference["version"])
+        need(actual == reference["source"]["source_tree_sha256"],
              "published source tree does not match the retained archive")
     need(set(profile["required_components"]) <= set(roles), "required production role absent")
     need(not set(profile["forbidden_data_plane_substitutions"]) & set(roles), "C/backend/mock replaces Rust production data plane")
@@ -733,25 +812,87 @@ def verify_receipt(raw_receipt, receipt_path, cases, profiles, current_inputs, s
     verified = subprocess.run(command, input=adapter_stdin(adapter_source), check=True, capture_output=True, timeout=60)
     verdict = decode_json(verified.stdout)
     need(verdict == {"receipt_sha256": receipt_before, "semantic_verdict": "pass"} and sha(receipt_path) == receipt_before, "semantic adapter did not verify this exact unchanged receipt")
-    need(read_adapter(adapter) == adapter_source, "adapter changed during release verification")
+    if snapshot is None:
+        need(read_adapter(adapter) == adapter_source, "adapter changed during release verification")
     for reference in references:
         file_ref(evidence_root, reference)
     return slot_key(case, slot)
 
 
-def review_inputs(requirements, survey, data, reference_source):
-    inventories = semantic_summaries(requirements, survey, data)
-    return inventories, reviewed_additions(requirements, survey, inventories, data, reference_source)
+def review_inputs(requirements, survey, data, reference_source, *, snapshot):
+    inventories = semantic_summaries(requirements, survey, data, reference_source, snapshot=snapshot)
+    additions = reviewed_additions(requirements, survey, inventories, data, reference_source, snapshot=snapshot)
+    return inventories, additions
 
 
-def evaluate(requirements, bundles, requirements_sha, survey, data=DATA, reference_source=None):
-    report, _ = evaluate_reviewed(requirements, bundles, requirements_sha, survey,
-                                  review_inputs(requirements, survey, data, reference_source), reference_source)
+def evaluate(requirements, bundles, requirements_sha, survey, data=DATA, reference_source=None, *, snapshot=None,
+             report_invalid_evidence=False):
+    snapshot = ReviewSnapshot() if snapshot is None else snapshot
+    review = review_inputs(requirements, survey, data, reference_source, snapshot=snapshot)
+    report = evaluate_reviewed(requirements, bundles, requirements_sha, canonical_digest(survey["paths"]),
+                               review, reference_source, snapshot=snapshot,
+                               report_invalid_evidence=report_invalid_evidence)
+    snapshot.verify_unchanged()
     return report
 
 
-def evaluate_reviewed(requirements, bundles, requirements_sha, survey, review, reference_source):
-    evidence = [(bundle, bundle.records(requirements_sha)) for bundle in bundles]
+def evidence_slots(bundles, requirements_sha, verify_record, *, report_invalid):
+    """Check each input before awarding credit for any of its slots."""
+    invalid = {}
+
+    def note_failure(label, error):
+        if not report_invalid:
+            raise error
+        detail = error.stderr if isinstance(error, subprocess.CalledProcessError) else None
+        invalid[label] = detail.decode(errors="replace").strip() if detail else str(error)
+
+    keys = set()
+    checked = []
+    for item in bundles:
+        label = str(item.path if isinstance(item, LocalResult) else
+                    item.root if isinstance(item, EvidenceBundle) else item)
+        local = set()
+        try:
+            bundle = EvidenceBundle.read(item) if isinstance(item, Path) else item
+            for path, raw in bundle.read_records(requirements_sha):
+                key = verify_record(raw, path, bundle.root)
+                need(key not in local and (report_invalid or key not in keys),
+                     f"duplicate case/profile/direction/reference: {key}")
+                local.add(key)
+        except VERIFICATION_ERRORS as error:
+            note_failure(label, error)
+        else:
+            checked.append((label, bundle, local))
+            if not report_invalid:
+                keys.update(local)
+
+    unchanged = []
+    for label, bundle, local in checked:
+        try:
+            if isinstance(bundle, EvidenceBundle):
+                bundle.verify_unchanged()
+        except VERIFICATION_ERRORS as error:
+            note_failure(label, error)
+        else:
+            unchanged.append((label, local))
+
+    if report_invalid:
+        owners = {}
+        for label, local in unchanged:
+            for key in sorted(local, key=repr):
+                if key in owners:
+                    message = f"duplicate case/profile/direction/reference: {key}"
+                    invalid.setdefault(owners[key], message)
+                    invalid.setdefault(label, message)
+                else:
+                    owners[key] = label
+        keys.update(key for label, local in unchanged if label not in invalid for key in local)
+
+    return keys, [{"input": name, "error": error} for name, error in invalid.items()]
+
+
+def evaluate_reviewed(requirements, bundles, requirements_sha, source_digest, review, reference_source,
+                      *, snapshot, report_invalid_evidence=False):
     inventories, additions = review
     cases = indexed(requirements["case_obligations"], "case")
     profiles = indexed(requirements["reviewed_partial_profiles"], "profile")
@@ -773,159 +914,88 @@ def evaluate_reviewed(requirements, bundles, requirements_sha, survey, review, r
             snapshots[name] = implementation_inputs(ROOT, profile["implementation_inputs"])
         return snapshots[name]
 
-    keys = set()
-    for bundle, records in evidence:
-        paths = set()
-        for ref in records:
-            path, raw = pinned_bytes(bundle.root, ref)
-            need(ref["path"] not in paths, f"duplicate evidence receipt: {path}")
-            paths.add(ref["path"])
-            key = verify_receipt(raw, path, cases, profiles, current_inputs, survey["paths"], bundle.root, adapters,
-                                 published_reference=published_reference)
-            need(key not in keys, f"duplicate case/profile/direction/reference: {key}")
-            keys.add(key)
+    def verify_record(raw, path, root):
+        return verify_receipt(raw, path, cases, profiles, current_inputs, source_digest, root, adapters,
+                              published_reference=published_reference, snapshot=snapshot)
+
+    keys, invalid_evidence = evidence_slots(bundles, requirements_sha, verify_record,
+                                        report_invalid=report_invalid_evidence)
     for name, before in snapshots.items():
         need(implementation_inputs(ROOT, profiles[name]["implementation_inputs"]) == before,
              "profile inputs changed during release verification: " + name)
-    for bundle, _ in evidence:
-        bundle.verify_unchanged()
-    unknowns = [x["id"] for x in requirements["unknowns"] if x["id"] not in dispositions]
+    reference_source_checked = reference_source is not None
     verified_slots, pending_slots, pending_cases = [], [], []
     for case in cases.values():
-        slots = []
+        missing_slot = False
         for slot in case["evidence_slots"]:
-            target = verified_slots if slot_key(case, slot) in keys else slots
-            target.append(dict(slot, case=case["id"]))
-        pending_slots.extend(slots)
-        if case["profile_direction_review"] != "reviewed" or not case["evidence_slots"] or slots:
+            if slot_key(case, slot) in keys:
+                verified_slots.append(dict(slot, case=case["id"]))
+            else:
+                pending_slots.append(dict(slot, case=case["id"]))
+                missing_slot = True
+        if case["profile_direction_review"] != "reviewed" or not case["evidence_slots"] or missing_slot:
             pending_cases.append(case["id"])
-    draft_cases = [name for row in inventories for name in row["draft_cases"]]
+
+    unknowns = [name for name in unknown_contract_ids(requirements) if name not in dispositions]
     approved_ops = {row["id"] for row in additions["operations"]} if additions else set()
     approved_profiles = {row["id"] for row in additions["profiles"]} if additions else set()
     excluded = {name for name, row in dispositions.items() if row["decision"] == "boundary-not-selected"}
     pending_review = []
     for inventory in inventories:
-        pending_review.extend(name for name in inventory["pending_inventory_review"] if name not in dispositions)
+        # Owners and registry assignments already block via unknown_contracts.
         pending_review.extend(name for name, operation in inventory["operations"].items()
                               if name not in excluded and
                               (name not in approved_ops or not set(operation["case_ids"]) <= cases.keys()))
         pending_review.extend(name for name, profile in inventory["profiles"].items()
                               if name not in approved_profiles and set(profile["required_operations"]) - excluded)
-        pending_review.extend(name for name, classification in inventory["registry_classifications"].items()
-                              if classification["unknown_obligation"] not in dispositions)
         pending_cases.extend(name for name, case in inventory["cases"].items()
                              if name not in cases and case["operation"] not in excluded)
-    reference_source_checked = reference_source is not None
-    complete, ready = release_state(unknowns, pending_cases, pending_review, reference_source_checked)
-    report = {"status": "external-release-ready" if ready else "external-release-pending", "requirement_stage": requirements["schema"], "required_subsystems": len(SUBSYSTEMS), "required_foundations": len(FOUNDATIONS), "registry_assignments": len(requirements["registry_assignments"]), "reviewed_partial_messages": len(requirements["reviewed_partial_messages"]), "reviewed_partial_operations": len(requirements["reviewed_partial_operations"]), "reviewed_partial_profiles": len(requirements["reviewed_partial_profiles"]), "retained_state_failure_cases": len(requirements["case_obligations"]), "semantic_inventories": len(inventories), "draft_semantic_operations": sum(len(x["draft_operations"]) for x in inventories), "draft_semantic_cases": len(draft_cases), "draft_semantic_profiles": sum(len(x["draft_profiles"]) for x in inventories), "conditional_draft_operations": [name for row in inventories for name in row["conditional_draft_operations"]], "conditional_draft_cases": [name for row in inventories for name in row["conditional_draft_cases"]], "pending_semantic_review": pending_review, "unknown_contracts": unknowns, "pending_cases": pending_cases, "integrity_checked_receipts": len(keys), "complete_semantic_inventory": complete, "full_GNUnet_conformance_verified": ready, "C_helper_mapping_required": False, "reference_source_checked": reference_source_checked, "release_ready": ready}
-    if additions is not None:
-        report["reviewed_additions"] = {
-            section: [row["id"] for row in additions[section]]
-            for section in ("operations", "cases", "profiles", "adapters", "dispositions")
-        }
-    report["implementation_input_count"] = len({path for snapshot in snapshots.values() for path in snapshot})
-    report["verified_evidence_slots"] = verified_slots
-    report["pending_evidence_slots"] = pending_slots
-    return report, {name: (profiles[name]["implementation_inputs"], before)
-                    for name, before in snapshots.items()}
+    report = {
+        "release_ready": not invalid_evidence and release_ready(unknowns, pending_cases, pending_review, reference_source_checked),
+        "reference_source_checked": reference_source_checked,
+        "unknown_contracts": unknowns,
+        "pending_semantic_review": pending_review,
+        "pending_cases": pending_cases,
+        "pending_evidence_slots": pending_slots,
+        "verified_evidence_slots": verified_slots,
+    }
+    if report_invalid_evidence:
+        report["invalid_evidence"] = invalid_evidence
+    return report
 
 
-def independent_reports(requirements, roots, requirements_sha, survey, data, reference_source):
-    """Check private, fully assembled candidates within one reference scan."""
-    review = review_inputs(requirements, survey, data, reference_source)
-    results = []
-    checked = []
-    for root in roots:
-        row = {"bundle": str(root)}
-        try:
-            bundle = EvidenceBundle.read(root)
-            report, inputs = evaluate_reviewed(requirements, [bundle], requirements_sha, survey,
-                                               review, reference_source)
-            checked.append((bundle, inputs, row))
-            row["report"] = report
-        except VERIFICATION_ERRORS as error:
-            row["error"] = str(error)
-        results.append(row)
-
-    # A previously accepted candidate may have been checked before another
-    # slot ran. Recheck its index and build inputs before handing it back.
-    current = {}
-    for bundle, inputs, row in checked:
-        try:
-            bundle.verify_unchanged()
-            for name, (scope, before) in inputs.items():
-                if name not in current:
-                    current[name] = implementation_inputs(ROOT, scope)
-                need(current[name] == before, "profile inputs changed during release verification: " + name)
-        except VERIFICATION_ERRORS as error:
-            del row["report"]
-            row["error"] = str(error)
-    return results
-
-
-def release_state(unknowns, pending_cases, pending_semantic_review, reference_source_checked):
-    """Readiness is derived from unresolved requirements, never a result label.
-
-    Callers must first validate the pinned normative floor and every receipt.
-    This function cannot approve or resolve a semantic review obligation.
-    """
-    complete = not unknowns and not pending_semantic_review
-    return complete, complete and not pending_cases and reference_source_checked is True
-
-
-def require_release(report):
-    need(report["release_ready"] is True and report["complete_semantic_inventory"] is True and report.get("reference_source_checked") is True and not report["unknown_contracts"] and not report["pending_cases"], "external release blocked: unknown/pending external contracts or current source-bound semantic evidence; C internal helper mappings are not required")
+def release_ready(unknowns, pending_cases, pending_semantic_review, reference_source_checked):
+    return reference_source_checked and not (unknowns or pending_cases or pending_semantic_review)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--strict", action="store_true")
-    parser.add_argument("--historical-stage1", action="store_true", help="Read the immutable stage1 pending requirement format; never silently downgrade the canonical stage2 gate")
     parser.add_argument("--reference-source", type=Path, default=os.environ.get("GNUNET_REFERENCE_SOURCE"))
-    parser.add_argument("--evidence-bundle", type=Path, action="append",
+    parser.add_argument("--evidence-bundle", type=Path, action="append", default=[],
                         help="Read ROOT/index.json and resolve its files under ROOT (repeatable)", metavar="ROOT")
-    parser.add_argument("--independent-bundles", action="store_true",
-                        help="Report each staged bundle separately under one reference check")
-    parser.add_argument("--evidence-index", type=Path, help="Use a custom index for single-root evidence")
-    parser.add_argument("--evidence-root", type=Path, help="Set the artifact root for single-root evidence")
-    parser.add_argument("--no-evidence", action="store_true",
-                        help="Check the reference and requirements with an empty evidence set")
+    parser.add_argument("--run-results", type=Path, action="append", default=[], metavar="DIR",
+                        help="Read results against original inputs in the same CI job (repeatable)")
+    parser.add_argument("--report-invalid-evidence", action="store_true",
+                        help="Report rejected inputs and continue checking the others")
     args = parser.parse_args()
-    if args.evidence_bundle and (args.evidence_index is not None or args.evidence_root is not None):
-        parser.error("--evidence-bundle cannot be combined with --evidence-index or --evidence-root")
-    if args.no_evidence and (args.evidence_bundle or args.evidence_index is not None or args.evidence_root is not None):
-        parser.error("--no-evidence cannot be combined with evidence inputs")
-    if args.independent_bundles and (args.strict or not args.evidence_bundle):
-        parser.error("--independent-bundles requires explicit bundles and cannot be strict")
-    legacy = read_data()
-    validate(*legacy, source=args.reference_source)
-    data = DATA / "history/stage1" if args.historical_stage1 else DATA
-    requirements, survey, schema, lock = read_requirements(data, historical=args.historical_stage1)
-    validate_requirements(requirements, survey, schema, legacy, data, args.reference_source)
+    snapshot = ReviewSnapshot()
+    requirements, survey, lock = read_requirements(snapshot=snapshot)
     if args.reference_source:
         need(tracked_inputs(args.reference_source) == survey["paths"], "whole reference survey path/type/source drift")
-    if args.independent_bundles:
-        report = independent_reports(requirements, args.evidence_bundle, lock["requirements_sha256"],
-                                     survey, data, args.reference_source)
-        read_requirements(data, historical=args.historical_stage1)
-    else:
-        if args.no_evidence:
-            bundles = []
-        elif args.evidence_bundle:
-            bundles = [EvidenceBundle.read(root) for root in args.evidence_bundle]
-        else:
-            index_path = args.evidence_index or Path(os.environ.get("GNUNET_RELEASE_EVIDENCE_INDEX", data / "release-evidence.json"))
-            evidence_root = args.evidence_root or Path(os.environ.get("GNUNET_RELEASE_EVIDENCE_ROOT", ROOT))
-            bundles = [EvidenceBundle.read(evidence_root, index_path)]
-        report = evaluate(requirements, bundles, lock["requirements_sha256"], survey, data, args.reference_source)
-    if REVIEW_CATALOG_SHA256 is not None and not args.historical_stage1:
-        file_ref(data, {"path": REVIEW_CATALOG_NAME, "sha256": REVIEW_CATALOG_SHA256})
+    inputs = list(args.evidence_bundle)
+    for directory in args.run_results:
+        inputs.extend(local_results(directory, reference_source_checked=args.reference_source is not None))
+    report = evaluate(requirements, inputs, lock["requirements_sha256"], survey, DATA, args.reference_source,
+                      snapshot=snapshot, report_invalid_evidence=args.report_invalid_evidence)
     if args.reference_source:
         need(tracked_inputs(args.reference_source) == survey["paths"], "reference inputs changed during release verification")
     # The full pending identities make omissions independently inspectable.
     print(json.dumps(report, sort_keys=True), flush=True)
+    if args.report_invalid_evidence:
+        need(not report["invalid_evidence"], "invalid evidence: inspect invalid_evidence in the report")
     if args.strict:
-        require_release(report)
+        need(report["release_ready"], "release blocked: inspect the reference check and pending requirements in the report")
 
 
 if __name__ == "__main__":

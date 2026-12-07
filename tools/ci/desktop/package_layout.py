@@ -35,28 +35,38 @@ def _zip_programs(archive):
     return frozenset(names)
 
 
-def _tar_programs(archive):
+def _inspect_tar_members(archive, members, programs):
     directories = {PurePosixPath(ARCHIVE_ROOT, directory) for directory in EXECUTABLE_DIRECTORIES}
     ancestors = directories | {ancestor for directory in directories for ancestor in directory.parents}
-    names = set()
-    with tarfile.open(archive, "r|gz") as bundle:
-        for member in bundle:
-            path = PurePosixPath(member.name)
-            if not path.is_relative_to(ARCHIVE_ROOT) or ".." in path.parts or path.as_posix() != member.name:
-                raise ValueError(f"{archive}: noncanonical package path: {member.name!r}")
-            if path in ancestors and not member.isdir():
-                raise ValueError(f"{archive}: expected a real directory: {member.name}")
-            if path.parent not in directories:
-                if any(directory in path.parents for directory in directories):
-                    raise ValueError(f"{archive}: unexpected nested executable path: {member.name}")
-                continue
+    for member in members:
+        path = PurePosixPath(member.name)
+        if not path.is_relative_to(ARCHIVE_ROOT) or ".." in path.parts or path.as_posix() != member.name:
+            raise ValueError(f"{archive}: noncanonical package path: {member.name!r}")
+        if path in ancestors and not member.isdir():
+            raise ValueError(f"{archive}: expected a real directory: {member.name}")
+        if path.parent in directories:
             if not member.isfile() or not member.size or not member.mode & 0o100:
                 raise ValueError(f"{archive}: expected a regular executable: {member.name}")
             relative = path.relative_to(ARCHIVE_ROOT).as_posix()
-            if relative in names:
+            if relative in programs:
                 raise ValueError(f"{archive}: duplicate executable path: {relative}")
-            names.add(relative)
-    return frozenset(names)
+            programs.add(relative)
+        elif any(directory in path.parents for directory in directories):
+            raise ValueError(f"{archive}: unexpected nested executable path: {member.name}")
+        yield member
+
+
+def extract_tar(archive, destination, system):
+    """Extract the archive and collect its ELF program paths in the same pass."""
+    if not hasattr(tarfile, "data_filter"):
+        raise RuntimeError("desktop archive extraction requires Python with tarfile.data_filter (3.11.4 or newer)")
+    with tarfile.open(archive, "r:gz") as bundle:
+        if system not in ELF_RUNTIME_SYSTEMS:
+            bundle.extractall(destination, filter="data")
+            return None
+        programs = set()
+        bundle.extractall(destination, members=_inspect_tar_members(archive, bundle, programs), filter="data")
+        return frozenset(programs)
 
 
 def archive_programs(archive, system):
@@ -65,4 +75,10 @@ def archive_programs(archive, system):
         return None
     if archive is None:
         raise ValueError(f"{system} foreground evidence requires the exact archive")
-    return _zip_programs(archive) if system == "Windows" else _tar_programs(archive)
+    if system == "Windows":
+        return _zip_programs(archive)
+    programs = set()
+    with tarfile.open(archive, "r|gz") as bundle:
+        for _ in _inspect_tar_members(archive, bundle, programs):
+            pass
+    return frozenset(programs)

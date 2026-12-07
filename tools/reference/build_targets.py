@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
-from reference.layout import FS_LIBRARY, LIBEXEC, PUBLIC_CONFIG_HEADER, UTIL_LIBRARY
+from reference.layout import FS_LIBRARY, HELLO_LIBRARY, LIBEXEC, PUBLIC_CONFIG_HEADER, UTIL_LIBRARY
 
 
 @dataclass(frozen=True)
@@ -29,7 +29,7 @@ STATISTICS_LIBRARIES = (UTIL_LIBRARY, ("src/service/statistics", "libgnunetstati
 STATISTICS_CONFIGS = (UTIL_CONFIG, "src/service/statistics/statistics.conf")
 PILS_SERVICE = Executable("src/service/pils/gnunet-service-pils", LIBEXEC)
 PILS_CLI = Executable("src/cli/pils/gnunet-pils", "bin")
-PILS_LIBRARIES = (("src/service/pils", "libgnunetpils"), ("src/lib/hello", "libgnunethello"))
+PILS_LIBRARIES = (("src/service/pils", "libgnunetpils"), HELLO_LIBRARY)
 PILS_CONFIG = "src/service/pils/pils.conf"
 CADET_LIBRARY = ("src/service/cadet", "libgnunetcadet")
 CORE_LIBRARY = ("src/service/core", "libgnunetcore")
@@ -136,7 +136,7 @@ OPTIONAL_ACTORS = {
         ("src/plugin/datastore/gnunet_plugin_datastore_sqlite",)),
     "peerstore": OptionalActors({
         "service": Executable("src/service/peerstore/gnunet-service-peerstore", LIBEXEC),
-    }, (PEERSTORE_LIBRARY, ("src/lib/hello", "libgnunethello"), SQ_LIBRARY),
+    }, (PEERSTORE_LIBRARY, HELLO_LIBRARY, SQ_LIBRARY),
         ("src/service/peerstore/peerstore.conf", PUBLIC_CONFIG_HEADER),
         ("src/plugin/peerstore/gnunet_plugin_peerstore_sqlite",)),
     "namecache": OptionalActors({
@@ -273,8 +273,11 @@ BUILD_TYPES = (DEFAULT_BUILD_TYPE, "release")
 QUIC_PROFILE = "peer_quic"
 
 
-def build_commands(meson, build, source, prefix, jobs, executables, *, plugins=(), compile_targets=(), published=False,
-                   build_type=DEFAULT_BUILD_TYPE, experimental=False):
+def meson_compile(meson, build, jobs, targets):
+    return [str(meson), "compile", "-C", str(build), "-j", str(jobs), *targets]
+
+
+def meson_setup(meson, build, source, prefix, *, published, build_type, experimental):
     if build_type not in BUILD_TYPES:
         raise ValueError(f"unsupported C reference build type: {build_type}")
     setup = [str(meson), "setup", str(build), str(source), "--prefix=" + str(prefix), "--libdir=lib",
@@ -282,6 +285,25 @@ def build_commands(meson, build, source, prefix, jobs, executables, *, plugins=(
              "-Dinstall-rpath=true", "-Dtestbed=false", f"-Dexperimental={str(experimental).lower()}"]
     if published:
         setup.append("--wrap-mode=nodownload")
-    targets = dict.fromkeys((*(PurePosixPath(executable.build_path).name for executable in executables),
-                             *(PurePosixPath(plugin).name for plugin in plugins), *compile_targets))
-    return (("meson-setup", setup), ("meson-build", [str(meson), "compile", "-C", str(build), "-j", str(jobs), *targets]))
+    return setup
+
+
+def meson_targets(executables, plugins, compile_targets):
+    return tuple(dict.fromkeys((*(PurePosixPath(executable.build_path).name for executable in executables),
+                                *(PurePosixPath(plugin).name for plugin in plugins), *compile_targets)))
+
+
+def profile_targets(profiles):
+    actors = [OPTIONAL_ACTORS[name] for name in profiles]
+    return meson_targets(
+        (*STATISTICS_TARGETS.values(), *(program for profile in actors for program in profile.executables.values())),
+        (plugin for profile in actors for plugin in profile.plugins),
+        (target for profile in actors for target in profile.compile_targets),
+    )
+
+
+def build_commands(meson, build, source, prefix, jobs, executables, *, plugins=(), compile_targets=(), published=False,
+                   build_type=DEFAULT_BUILD_TYPE, experimental=False):
+    setup = meson_setup(meson, build, source, prefix, published=published, build_type=build_type, experimental=experimental)
+    targets = meson_targets(executables, plugins, compile_targets)
+    return (("meson-setup", setup), ("meson-build", meson_compile(meson, build, jobs, targets)))

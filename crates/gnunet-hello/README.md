@@ -67,10 +67,10 @@ python3 crates/gnunet-hello/tests/normal_c_oracle.py \
   --output /path/to/new/proof-directory
 ```
 
-CI can pass the normal [build receipt](../../tools/reference/README.md) with
-`--reference-receipt`. The oracle compares address, signature, expiry and
-serialization behavior in both profiles. See [upstream mapping](UPSTREAM.md)
-for the individual C contracts.
+With an existing pinned PILS [build receipt](../../tools/reference/README.md),
+pass `--reference-receipt` in place of `--source` and `--build`. The oracle
+compares address, signature, expiry and serialization behavior in both profiles.
+See [upstream mapping](UPSTREAM.md) for the individual C contracts.
 
 Rust accepts URI schemes such as `http3` under
 [RFC 3986 §3.1](https://www.rfc-editor.org/rfc/rfc3986#section-3.1).

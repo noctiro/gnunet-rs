@@ -73,7 +73,6 @@ use can hide unrelated violations. Scope unsafe exceptions to the code that uses
 them and document each operation's safety. Match exceptions to the item's
 target, feature and test conditions and run
 [Clippy on those profiles](tests/README.md#verification-commands).
-Replace deprecated APIs at their owner.
 
 For size warnings, count reserved rows and concurrent operations. A rare large
 variant can inflate an entire queue; boxing a refused value can allocate under
@@ -181,16 +180,3 @@ A service disconnect retires its requests, while outstanding native callbacks
 and injections remain with their original owners through completion or rundown.
 See [DNS interception backends](adapters/dns-service-std/NATIVE_BACKENDS.md) and
 [VPN providers](adapters/vpn-std/COORDINATOR.md#application-providers).
-
-## Domain contracts
-
-| Area | Contract |
-| --- | --- |
-| Process startup and framing | [Service startup](adapters/service-startup/README.md), [PROGRAM](adapters/program-std/NATIVE-CONTRACT.md), [binary I/O](adapters/program-std/BINARY_IO.md) |
-| Native files, processes and devices | [Native adapter](adapters/native-std/README.md), [TUN](adapters/tun-std/README.md), [recovery](adapters/tun-std/RECOVERY.md) |
-| Peer communication | [TRANSPORT](crates/gnunet-transport/README.md), [TCP](adapters/tcp-communicator-runtime-std/README.md), [UDP](adapters/udp-communicator-std/README.md), [QUIC/HTTP3](adapters/quic-communicator-std/README.md) |
-| Encrypted channels and calls | [CADET](adapters/cadet-std/README.md), [Conversation](crates/gnunet-conversation/README.md), [Messenger](adapters/messenger-std/README.md) |
-| Durable files and publication | [Snapshots](adapters/snapshot-std/README.md), [DATASTORE](adapters/datastore-std/README.md), [FS](adapters/fs-std/README.md) |
-| Multi-party rounds | [SET](crates/gnunet-set/README.md), [CONSENSUS](crates/gnunet-consensus/README.md), [SECRETSHARING](crates/gnunet-secretsharing/README.md) |
-| Naming and publication | [GNS](adapters/gns-service-std/README.md), [NAMESTORE](adapters/namestore-std/README.md), [ZONEMASTER](adapters/zonemaster-std/README.md) |
-| Test configuration and process trees | [TESTBED](adapters/testbed-std/README.md) |

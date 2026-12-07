@@ -1,6 +1,7 @@
 """Relay complete GNUnet MQ frames over a private Unix socket during tests."""
 
 import asyncio
+from contextlib import suppress
 from enum import Enum, auto
 from math import isfinite
 from os.path import samestat
@@ -143,10 +144,14 @@ class UnixFrameRelay:
     def _retire(self, task):
         del self._active[task]
         if not task.cancelled() and (error := task.exception()) is not None:
-            message = str(error) if isinstance(error, _RelayError) else (
+            self._record_connection_failure(error)
+            self._stop.set()
+
+    def _record_connection_failure(self, error):
+        if self._failure is None:
+            self._failure = str(error) if isinstance(error, _RelayError) else (
                 f"Unix frame relay connection failed ({type(error).__name__})"
             )
-            self._fail(message)
 
     def _fail(self, message):
         if self._failure is None:
@@ -173,10 +178,15 @@ class UnixFrameRelay:
             )
             completed, _ = await asyncio.wait(pipes, return_when=asyncio.FIRST_COMPLETED)
             for pipe in completed:
-                pipe.result()
+                with suppress(BrokenPipeError, ConnectionResetError):
+                    pipe.result()
         except (BrokenPipeError, ConnectionResetError):
             # GNUnet MQ retires the connection when either side disconnects.
             pass
+        except Exception as error:
+            # The caller can exit the relay scope as soon as the socket closes.
+            self._record_connection_failure(error)
+            raise
         finally:
             for pipe in pipes:
                 pipe.cancel()

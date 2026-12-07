@@ -15,7 +15,8 @@ import sys
 import release as gate
 import resolver_forward_hosts as resolver
 from resolver_reverse_ptr_evidence import PTR_CAPTURE
-from reviewed_slot import ReviewedSlot
+from reviewed_slot import ReviewedCatalog
+from statistics_watch_initial import native_actor_argv, native_actor_path
 from statistics_watch_receipt import (
     actor_from_run, check_elf, export, original_ref, published_version, reference_fields,
     regular_ref, run_ref, write_new,
@@ -26,34 +27,23 @@ sys.path.insert(0, str(gate.ROOT / "tools" / "reference"))
 from daemon_compare.inputs import source_revision
 
 CAPTURES = {capture.name: capture for capture in (resolver.HOSTS_CAPTURE, PTR_CAPTURE)}
+RECEIPT_ERRORS = (OSError, ValueError, KeyError, TypeError, IndexError, subprocess.SubprocessError)
 
 
-@dataclass(frozen=True)
-class ReviewedResolver(ReviewedSlot):
-    selected: resolver.Profile
-    capture: resolver.Capture
-
-    @classmethod
-    def load(cls, source=None, capture=resolver.HOSTS_CAPTURE):
-        requirements, survey, _, lock = gate.read_requirements()
-        catalog = gate.reviewed_additions(requirements, survey, gate.semantic_summaries(requirements, survey),
-                                          gate.DATA, source)
-        resolver.require(catalog is not None, "Resolver needs a pinned release review")
-        cases = gate.indexed(catalog["cases"], "reviewed case")
-        profiles = gate.indexed(catalog["profiles"], "reviewed profile")
-        profile = profiles[capture.profile]
-        resolver.require(all(profiles[mode.profile]["implementation_inputs"] == profile["implementation_inputs"]
-                             for mode in CAPTURES.values()), "shared Resolver builds require the same implementation inputs")
-        adapter = gate.indexed(catalog["adapters"], "reviewed adapter")[capture.adapter]
-        return {direction: cls(cases[selected.case], profile, adapter, direction, survey["paths"],
-                               lock["requirements_sha256"], catalog["published_reference"], selected, capture)
-                for direction, selected in capture.directions.items()}
+def reviewed_slots(source=None, capture=resolver.HOSTS_CAPTURE):
+    catalog = ReviewedCatalog.load(source)
+    scope = catalog.profiles[capture.profile]["implementation_inputs"]
+    resolver.require(all(catalog.profiles[mode.profile]["implementation_inputs"] == scope for mode in CAPTURES.values()),
+                     "shared Resolver builds require the same implementation inputs")
+    return {direction: catalog.slot(profile.case, capture.profile, capture.adapter, direction)
+            for direction, profile in capture.directions.items()}
 
 
 @dataclass(frozen=True)
 class ResolverRun:
     evidence_root: Path
     directory: Path
+    capture: resolver.Capture
     observation: dict
     report: dict
     reference_record: dict
@@ -68,12 +58,12 @@ class ResolverRun:
         directory = root / Path(observation["path"]).parent
         record = run_ref(root, directory, {"path": "reference-build.json", "sha256": report["reference_receipt_sha256"]})
         reference = resolver.decode(gate.pinned_bytes(root, record)[1])
-        return cls(root, directory, observation, report, record, reference, directions)
+        return cls(root, directory, capture, observation, report, record, reference, directions)
 
     def receipt(self, rust_build, slot, provenance, inputs):
-        root, profile = self.evidence_root, slot.selected
-        direction = profile.direction
-        capture = slot.capture
+        root, capture = self.evidence_root, self.capture
+        direction = slot.direction
+        profile = capture.directions[direction]
         row = self.report["directions"][direction]["profiles"][capture.name]
         processes, files = observed_processes(root, self.directory / direction / capture.name, row)
         files.append(self.reference_record)
@@ -89,16 +79,48 @@ class ResolverRun:
             "build": build_provenance(root, rust_build, self.reference, profile, capture),
             "processes": processes, "artifacts": list(artifacts.values()), "observation": self.observation,
         }
-        resolver.verify_capture(root, receipt, capture)
+        if not gate.local_result_enabled():
+            resolver.verify_capture(root, receipt, capture)
         return receipt
 
 
-def record_build(output, direction):
+def cargo_actor(messages, profile):
+    return CargoArtifacts(messages).isolated_executable(
+        "bin", profile.program, gate.ROOT / "apps" / profile.program / "Cargo.toml",
+    )
+
+
+def load_actor(root, profile, *, release_record=True):
+    """Resolve the program from Cargo, with provenance checks for release captures."""
+    root = root.resolve()
+    log = gate.regular(root, f"{profile.direction}/cargo.jsonl")
+    messages = resolver.bounded(log)
+    binary = cargo_actor(messages, profile)
+    resolver.require(binary == native_actor_path(root / "target", profile.program),
+                     f"Resolver executable is outside the native Cargo output: {binary}")
+    binary = gate.regular(root, binary.relative_to(root).as_posix())
+    if release_record:
+        receipt = gate.regular(root, f"{profile.direction}/build-result.json")
+        record = resolver.decode(resolver.bounded(receipt))
+        resolver.require(isinstance(record, dict) and record.get("kind") == resolver.BUILD_KIND
+                         and type(record.get("schema")) is int and record["schema"] == resolver.BUILD_SCHEMA
+                         and resolver.successful(record),
+                         f"expected a successful Resolver build: {receipt}")
+        resolver.require(record.get("cargo_log") == {"path": str(log), "sha256": resolver.sha(messages)},
+                         f"Resolver Cargo log differs from the original build: {log}")
+        resolver.require(record.get("binary") == regular_ref(binary),
+                         f"Resolver executable differs from the original build: {binary}")
+    return binary
+
+
+def record_build(output, direction, *, release_record=True):
     resolver.require(platform.system() == "Linux", "the Resolver build requires a Linux host")
-    slot = ReviewedResolver.load()[direction]
-    profile = slot.selected
-    revision, inputs = source_revision(), slot.implementation_inputs()
-    directory = output.resolve() / direction
+    profile = resolver.HOSTS_CAPTURE.directions[direction]
+    if release_record:
+        slot = reviewed_slots()[direction]
+        revision, inputs = source_revision(), slot.implementation_inputs()
+    build_root = output.resolve()
+    directory = build_root / direction
     directory.mkdir(parents=True, exist_ok=False)
     compiler, cargo, stderr = (directory / name for name in ("rustc-info.txt", "cargo.jsonl", "cargo.stderr"))
     env = {key: value for key, value in os.environ.items()
@@ -107,17 +129,15 @@ def record_build(output, direction):
     resolver.require(rustc is not None, "the installed Rust compiler was not found")
     env.update(RUSTC=rustc, RUSTC_WRAPPER="", RUSTC_WORKSPACE_WRAPPER="", CARGO_INCREMENTAL="0")
     info = subprocess.run([rustc, "-vV"], cwd=gate.ROOT, env=env, capture_output=True, check=True, timeout=15)
-    target = resolver.compiler_host(info.stdout)
-    compiler.write_bytes(info.stdout)
-    args = ["cargo", "build", "--locked", "--offline", "--jobs", "1", "--package", profile.package,
-            "--bin", profile.program, "--target", target, "--target-dir", str(directory / "target"),
-            "--message-format=json"]
+    resolver.compiler_host(info.stdout)
+    args = native_actor_argv(profile.package, profile.program, build_root / "target")
     with cargo.open("xb") as stdout, stderr.open("xb") as errors:
         subprocess.run(args, cwd=gate.ROOT, env=env, stdin=subprocess.DEVNULL, stdout=stdout, stderr=errors, check=True)
-    binary = CargoArtifacts(resolver.bounded(cargo)).isolated_executable(
-        "bin", profile.program, gate.ROOT / "apps" / profile.program / "Cargo.toml",
-    )
+    binary = load_actor(build_root, profile, release_record=False)
     check_elf(binary)
+    if not release_record:
+        return binary
+    compiler.write_bytes(info.stdout)
     lock = regular_ref(gate.ROOT / "Cargo.lock")
     resolver.require(lock["sha256"] == inputs["Cargo.lock"] and source_revision() == revision
                      and slot.implementation_inputs() == inputs, "sources changed during the native build")
@@ -170,10 +190,10 @@ def observed_processes(root, run_root, row):
 
 def assemble(root, source, output, build, observations, capture=resolver.HOSTS_CAPTURE):
     root = root.resolve()
-    slots = ReviewedResolver.load(source, capture)
+    slots = reviewed_slots(source, capture)
     slot = next(iter(slots.values()))
     implementation = slot.implementation_inputs()
-    tracked = gate.tracked_inputs(source) if source is not None else None
+    tracked = slot.pinned_inputs(source)
     builds, receipts, seen = {}, [], set()
     for path in observations:
         run = ResolverRun.load(root, path, capture)
@@ -185,11 +205,10 @@ def assemble(root, source, output, build, observations, capture=resolver.HOSTS_C
             receipt = run.receipt(builds[direction], selected, provenance, implementation)
             key = direction, published_version(receipt)
             resolver.require(key not in seen, "duplicate Resolver direction and reference source")
-            selected.binding(key[1])
             seen.add(key)
             receipts.append((receipt, selected))
     resolver.require(receipts and slot.implementation_inputs() == implementation
-                     and (source is None or gate.tracked_inputs(source) == tracked),
+                     and slot.pinned_inputs(source) == tracked,
                      "missing capture or sources changed during receipt assembly")
     return export(root, output, receipts, record_prefix="resolver-" + capture.name)
 
@@ -198,8 +217,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="mode", required=True)
     build = modes.add_parser("build-rust")
-    build.add_argument("direction", choices=resolver.PROFILES)
+    build.add_argument("direction", nargs="?", choices=resolver.PROFILES, help="build both directions if omitted")
     build.add_argument("--output", type=Path, required=True)
+    build.add_argument("--live-only", action="store_true", help="build comparison actors without a release record")
     assembly = modes.add_parser("assemble")
     for name in ("evidence-root", "rust-build", "output"):
         assembly.add_argument("--" + name, type=Path, required=True)
@@ -208,14 +228,20 @@ def main():
     assembly.add_argument("--run", type=Path, action="append", required=True)
     args = parser.parse_args()
     if args.mode == "build-rust":
-        print(record_build(args.output, args.direction))
-    else:
-        print(assemble(args.evidence_root, args.reference_source, args.output, args.rust_build, args.run,
-                       CAPTURES[args.profile]))
+        failed = False
+        for direction in (args.direction,) if args.direction else resolver.PROFILES:
+            try:
+                print(record_build(args.output, direction, release_record=not args.live_only))
+            except RECEIPT_ERRORS as error:
+                print(f"Resolver {direction} build: {error}", file=sys.stderr)
+                failed = True
+        return int(failed)
+    print(assemble(args.evidence_root, args.reference_source, args.output, args.rust_build, args.run,
+                   CAPTURES[args.profile]))
 
 
 if __name__ == "__main__":
     try:
-        main()
-    except (OSError, ValueError, KeyError, TypeError, IndexError, gate.Invalid, subprocess.SubprocessError) as error:
+        raise SystemExit(main())
+    except RECEIPT_ERRORS as error:
         raise SystemExit(f"Resolver receipt refused: {error}")

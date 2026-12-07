@@ -1,4 +1,4 @@
-//! Repository input fingerprints. Python reference tools compute the same bytes independently.
+//! Repository input fingerprints for validating the reference catalog.
 use crate::{digest, worktree::index_paths};
 use std::{
     collections::HashSet,
@@ -7,18 +7,8 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-pub(crate) const FINGERPRINT_ALGORITHM: &str = "xtask-inputs-v2";
-
 pub(crate) fn fingerprint() -> Result<(String, String), Box<dyn Error>> {
     fingerprint_at(Path::new("."))
-}
-
-pub(crate) fn evidence_fingerprint() -> Result<(String, String), Box<dyn Error>> {
-    let root = Path::new(".");
-    if !index_paths(root, &["--others", "--exclude-standard"])?.is_empty() {
-        return Err("evidence requires every nonignored input to be tracked".into());
-    }
-    fingerprint_at(root)
 }
 
 fn fingerprint_at(root: &Path) -> Result<(String, String), Box<dyn Error>> {
@@ -74,14 +64,6 @@ fn tracked_source_files(root: &Path) -> Result<Vec<PathBuf>, Box<dyn Error>> {
         files.push(current);
     }
     Ok(files)
-}
-
-/// Exclude the ledger that embeds verification-report hashes; its requirement
-/// projection is bound separately to avoid a hash cycle.
-pub(crate) fn normative_fingerprint(root: &Path) -> Result<String, Box<dyn Error>> {
-    let mut files = specification_files(root)?;
-    files.retain(|path| path != &root.join("spec/gnunet/conformance.json"));
-    digest_files(root, files)
 }
 
 fn specification_files(root: &Path) -> Result<Vec<PathBuf>, Box<dyn Error>> {
@@ -188,23 +170,22 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn symbolic_normative_inputs_cannot_disappear_from_the_fingerprint()
-    -> Result<(), Box<dyn Error>> {
+    fn symbolic_spec_inputs_are_rejected() -> Result<(), Box<dyn Error>> {
         let root =
             std::env::temp_dir().join(format!("gnunet-normative-links-{}", std::process::id()));
         fs::create_dir(&root)?;
         fs::create_dir(root.join("spec"))?;
         fs::write(root.join("untracked-contract"), b"contract")?;
         std::os::unix::fs::symlink(root.join("untracked-contract"), root.join("spec/contract"))?;
-        let rejected = normative_fingerprint(&root).is_err();
+        let rejected = specification_files(&root).is_err();
         fs::remove_file(root.join("spec/contract"))?;
         fs::write(root.join("spec/contract"), b"first")?;
-        let first = normative_fingerprint(&root)?;
+        let first = digest_files(&root, specification_files(&root)?)?;
         fs::write(root.join("spec/contract"), b"changed")?;
-        let changed = normative_fingerprint(&root)?;
+        let changed = digest_files(&root, specification_files(&root)?)?;
         fs::remove_dir_all(&root)?;
         if !rejected || first == changed {
-            return Err("normative input escaped freshness checks".into());
+            return Err("specification input escaped freshness checks".into());
         }
         Ok(())
     }
@@ -221,9 +202,9 @@ mod tests {
         fs::write(&dot_file, b"a")?;
         fs::write(&nested_file, b"b")?;
         let actual = digest_files(&root, vec![nested_file, dot_file])?;
-        let normative = normative_fingerprint(&root)?;
+        let spec = digest_files(&root, specification_files(&root)?)?;
         fs::remove_dir_all(&root)?;
-        if actual != EXPECTED || normative != EXPECTED {
+        if actual != EXPECTED || spec != EXPECTED {
             return Err("fingerprint differs from the relative POSIX byte contract".into());
         }
         Ok(())

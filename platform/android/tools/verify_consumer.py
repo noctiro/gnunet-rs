@@ -1,5 +1,6 @@
 """Check the independent Android consumer built from the published Maven ZIP."""
 
+from dataclasses import dataclass
 import hashlib
 import json
 import re
@@ -8,6 +9,7 @@ import subprocess
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
+from typing import BinaryIO, TypedDict
 
 ROOT = Path(__file__).resolve().parents[3]
 FIXTURE = ROOT / "tools/ci/sdk-consumers/android"
@@ -19,12 +21,44 @@ CONSUMER_RECEIPT = "consumer.json"
 FLAT_AAR = "gnunet-node-android.aar"
 MAVEN_ZIP = "gnunet-node-android-maven.zip"
 MAVEN_MODULE = "io.github.noctiro:gnunet-node-android"
+MAX_ARTIFACT_BYTES = 1 << 30
 RUNTIME_CASE = f"{TEST_CLASS}.{TEST_NAME}"
 RUNTIME_FILES = ("test.apk", INSTALLED_APKS, "lifecycle.xml")
 
 
+class FileIdentity(TypedDict):
+    bytes: int
+    sha256: str
+
+
+class MavenMetadata(TypedDict):
+    artifact: str
+    coordinate: str
+    sha256: str
+
+
+@dataclass(frozen=True)
+class MavenPublication:
+    """The producer's verified package, with its archive open for the consumer."""
+
+    archive: BinaryIO
+    metadata: MavenMetadata
+    aar_sha256: str
+    native_libraries: dict[str, FileIdentity]
+
+
 def stream_sha256(stream):
     return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def copy_with_identity(source, target) -> FileIdentity:
+    digest = hashlib.sha256()
+    size = 0
+    while chunk := source.read(1 << 20):
+        digest.update(chunk)
+        target.write(chunk)
+        size += len(chunk)
+    return {"bytes": size, "sha256": digest.hexdigest()}
 
 
 def file_identity(path):
@@ -34,25 +68,28 @@ def file_identity(path):
         return {"bytes": size, "sha256": stream_sha256(stream)}
 
 
-def native_libraries(path, directory, targets, *, uncompressed=False):
+def native_entries(archive, directory, targets):
     expected = {f"{directory}/{abi}/{JNI_LIBRARY}": abi for abi in targets}
+    libraries = [entry for entry in archive.infolist()
+                 if entry.filename.startswith(f"{directory}/") and entry.filename.endswith(".so")]
+    names = sorted(entry.filename for entry in libraries)
+    if names != sorted(expected):
+        raise SystemExit(f"Unexpected {directory}/ native libraries: {names}")
+    return {expected[entry.filename]: entry for entry in libraries}
+
+
+def native_libraries(path, directory, targets, *, uncompressed=False):
     with zipfile.ZipFile(path) as archive:
-        libraries = [entry for entry in archive.infolist()
-                     if entry.filename.startswith(f"{directory}/") and entry.filename.endswith(".so")]
-        names = sorted(entry.filename for entry in libraries)
-        if names != sorted(expected):
-            raise SystemExit(f"Unexpected {path.suffix.upper()[1:]} native libraries: {names}")
+        libraries = native_entries(archive, directory, targets)
         # zipalign skips compressed entries; require direct mapping from the APK.
         if uncompressed:
-            compressed = sorted(entry.filename for entry in libraries if entry.compress_type != zipfile.ZIP_STORED)
+            compressed = sorted(entry.filename for entry in libraries.values() if entry.compress_type != zipfile.ZIP_STORED)
             if compressed:
                 raise SystemExit(f"Consumer APK native libraries must be uncompressed: {compressed}")
         observed = {}
-        for entry in libraries:
+        for abi, entry in libraries.items():
             with archive.open(entry) as stream:
-                observed[expected[entry.filename]] = {
-                    "bytes": entry.file_size, "sha256": stream_sha256(stream),
-                }
+                observed[abi] = {"bytes": entry.file_size, "sha256": stream_sha256(stream)}
         return observed
 
 
@@ -103,30 +140,41 @@ def verify_runtime_results(project):
     return verify_lifecycle_reports(reports.rglob("TEST-*.xml"))
 
 
-def installed_device(path, profile, libraries, app, instrumenter):
+def verify_device_profile(observed, profile, abis, *, expected_abi):
+    if not isinstance(observed, dict):
+        raise ValueError("Invalid managed-device installation observation")
+    abi, fingerprint = observed.get("abi"), observed.get("fingerprint")
+    if (type(observed.get("api")) is not int or observed["api"] != int(profile["consumerApi"])
+            or not isinstance(abi, str) or abi not in abis
+            or observed.get("process_64_bit") is not True
+            or not isinstance(fingerprint, str) or not fingerprint.strip()):
+        raise ValueError("Managed device did not run the expected Android API and ABI profile")
+    if expected_abi is not None and abi != expected_abi:
+        raise ValueError(f"Expected {expected_abi} for the Android CI managed device, got {abi}")
+    return {name: observed[name] for name in ("api", "abi", "process_64_bit", "fingerprint")}
+
+
+def installed_device(path, profile, libraries, app, instrumenter, *, expected_abi):
     try:
         observed = json.loads(path.read_bytes())
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise SystemExit("Invalid managed-device installation observation") from error
-    if not isinstance(observed, dict):
-        raise SystemExit("Invalid managed-device installation observation")
+    device = verify_device_profile(observed, profile, libraries, expected_abi=expected_abi)
     if (observed.get("app_sha256") != app["sha256"]
             or observed.get("test_sha256") != instrumenter["sha256"]):
-        raise SystemExit("Managed device did not run the retained consumer and test APKs")
-    abi, fingerprint = observed.get("abi"), observed.get("fingerprint")
-    if (type(observed.get("api")) is not int or observed["api"] != int(profile["consumerApi"])
-            or not isinstance(abi, str) or abi not in libraries
-            or observed.get("process_64_bit") is not True
-            or not isinstance(fingerprint, str) or not fingerprint.strip()):
-        raise SystemExit("Managed device did not run the expected Android API and ABI profile")
-    return {name: observed[name] for name in ("api", "abi", "process_64_bit", "fingerprint")}
+        raise SystemExit("Managed device did not run the verified consumer and test APKs")
+    return device
 
 
-def runtime_evidence(evidence, profile, libraries, app):
-    files = {name: file_identity(evidence / name) for name in RUNTIME_FILES}
-    verify_lifecycle_reports([evidence / "lifecycle.xml"])
-    device = installed_device(evidence / INSTALLED_APKS, profile, libraries, app, files["test.apk"])
-    return {"case": RUNTIME_CASE, "status": "passed", "device": device, **files}
+def verify_runtime_installation(files, profile, libraries, app, *, expected_abi, retain_replay):
+    test = file_identity(files["test.apk"])
+    device = installed_device(files[INSTALLED_APKS], profile, libraries, app, test, expected_abi=expected_abi)
+    if retain_replay:
+        return {
+            "case": RUNTIME_CASE, "status": "passed", "device": device, "test.apk": test,
+            INSTALLED_APKS: file_identity(files[INSTALLED_APKS]),
+            "lifecycle.xml": file_identity(files["lifecycle.xml"]),
+        }
 
 
 def one_file(directory, pattern, description):
@@ -136,21 +184,31 @@ def one_file(directory, pattern, description):
     return files[0]
 
 
-def write_consumer_evidence(project, sdk, profile, apk, mode):
+def verify_consumer_runtime(project, sdk, profile, apk, *, expected_abi, retain_replay):
+    report = verify_runtime_results(project)
+    observations = project / "build/outputs/managed_device_android_test_additional_output"
+    sources = {
+        "test.apk": one_file(project / "build/outputs/apk/androidTest/debug", "*.apk", "test APK"),
+        INSTALLED_APKS: one_file(observations, INSTALLED_APKS, "managed-device installation observation"),
+        "lifecycle.xml": report,
+    }
+    app = file_identity(apk)
+    runtime = verify_runtime_installation(sources, profile, sdk["native_libraries"], app,
+                                          expected_abi=expected_abi, retain_replay=retain_replay)
+    if runtime is None:
+        return None
+
+    revision = clean_checkout_revision()
+    if revision is None:
+        raise ValueError("Android SDK release replay requires a clean source checkout")
     evidence = project / "evidence"
     evidence.mkdir()
-
-    shutil.copyfile(apk, evidence / "app.apk")
-    app = file_identity(evidence / "app.apk")
-    receipt = {"schema": 2, "kind": "android-sdk-consumer", "mode": mode, **sdk, "app.apk": app}
-    if mode == "runtime":
-        report = verify_runtime_results(project)
-        observations = project / "build/outputs/managed_device_android_test_additional_output"
-        installed = one_file(observations, INSTALLED_APKS, "managed-device installation observation")
-        test_apk = one_file(project / "build/outputs/apk/androidTest/debug", "*.apk", "test APK")
-        for source, name in zip((test_apk, installed, report), RUNTIME_FILES, strict=True):
-            shutil.copyfile(source, evidence / name)
-        receipt["runtime"] = runtime_evidence(evidence, profile, sdk["native_libraries"], app)
+    for name, source in {"app.apk": apk, **sources}.items():
+        shutil.copyfile(source, evidence / name)
+    receipt = {
+        "schema": 2, "kind": "android-sdk-consumer", "mode": "runtime", **sdk,
+        "source_revision": revision, "app.apk": app, "runtime": runtime,
+    }
     path = evidence / CONSUMER_RECEIPT
     path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return path
@@ -182,52 +240,57 @@ def maven_aar_path(coordinate):
     return Path("maven", *segments, f"{name}-{version}.aar")
 
 
-def verify_maven_aar(archive, coordinate, expected_sha256, *, size=None):
+def maven_aar_entry(archive, coordinate):
     name = maven_aar_path(coordinate).as_posix()
     matches = [entry for entry in archive.infolist() if entry.filename == name]
-    if len(matches) != 1 or (size is not None and matches[0].file_size != size):
+    if len(matches) != 1:
         raise SystemExit("Android Maven ZIP does not contain exactly one verified release AAR")
-    with archive.open(matches[0]) as stream:
-        digest = stream_sha256(stream)
-    if digest != expected_sha256:
+    if not 0 < matches[0].file_size <= MAX_ARTIFACT_BYTES:
+        raise SystemExit(f"Android Maven AAR must contain between 1 and {MAX_ARTIFACT_BYTES} bytes")
+    return matches[0]
+
+
+def extract_maven_aar(archive, entry, expected_sha256, output):
+    with archive.open(entry) as stream, output.open("xb") as target:
+        identity = copy_with_identity(stream, target)
+    if identity["sha256"] != expected_sha256:
         raise SystemExit("Android Maven ZIP does not contain the verified release AAR")
-    return digest
 
 
-def stage_publication(receipt_path, targets, project):
-    receipt = json.loads(receipt_path.read_bytes())
-    publication = receipt["maven"]
-    with receipt_path.with_name(publication["artifact"]).open("rb") as artifact:
-        if stream_sha256(artifact) != publication["sha256"]:
-            raise SystemExit("Android Maven ZIP checksum mismatch")
-        artifact.seek(0)
-        with zipfile.ZipFile(artifact) as archive:
-            aar_digest = verify_maven_aar(archive, publication["coordinate"], receipt["sha256"])
-            shutil.copytree(FIXTURE, project)
-            archive.extractall(project / "publication")
-
-    aar = project / "publication" / maven_aar_path(publication["coordinate"])
-    return {"source_revision": clean_checkout_revision(), "maven": publication, "aar_sha256": aar_digest,
-            "native_libraries": native_libraries(aar, "jni", targets)}
+def stage_publication(publication: MavenPublication, project):
+    with zipfile.ZipFile(publication.archive) as archive:
+        entry = maven_aar_entry(archive, publication.metadata["coordinate"])
+        shutil.copytree(FIXTURE, project)
+        repository = project / "publication"
+        archive.extractall(repository, (member for member in archive.infolist() if member != entry))
+        aar = repository / entry.filename
+        aar.parent.mkdir(parents=True, exist_ok=True)
+        extract_maven_aar(archive, entry, publication.aar_sha256, aar)
 
 
-def build_consumer(receipt_path, profile, targets, project, gradle, build_tools, jobs, mode):
+def build_consumer(publication: MavenPublication, profile, project, gradle, build_tools, jobs, mode, *, retain_replay):
     project = Path(project)
-    sdk = stage_publication(receipt_path, targets, project)
+    run_runtime = mode in ("runtime", "ci-runtime")
+    stage_publication(publication, project)
     command = [
         gradle, "--no-daemon", "--console", "plain", "--max-workers", jobs, "-p", str(project),
-        f"-PgnunetNodeCoordinate={sdk['maven']['coordinate']}",
+        f"-PgnunetNodeCoordinate={publication.metadata['coordinate']}",
         f"-PsdkCompile={profile['compileSdk']}", f"-PsdkMin={profile['minSdk']}",
         f"-PsdkBuildTools={profile['buildTools']}", f"-PsdkNdk={profile['ndk']}",
         f"-PsdkConsumerApi={profile['consumerApi']}",
         "assembleDebug",
     ]
-    if mode == "runtime":
+    if run_runtime:
         command.extend([
             "--no-build-cache", "-Pandroid.testoptions.manageddevices.emulator.gpu=swiftshader_indirect",
             "nodeSmokeDebugAndroidTest",
         ])
     subprocess.run(command, check=True)
     apk = one_file(project / "build/outputs/apk/debug", "*.apk", "consumer debug APK")
-    verify_apk(apk, sdk["native_libraries"], Path(build_tools))
-    return write_consumer_evidence(project, sdk, profile, apk, mode)
+    verify_apk(apk, publication.native_libraries, Path(build_tools))
+    if run_runtime:
+        expected_abi = profile["consumerCiAbi"] if mode == "ci-runtime" else None
+        sdk = {"maven": publication.metadata, "aar_sha256": publication.aar_sha256,
+               "native_libraries": publication.native_libraries}
+        return verify_consumer_runtime(project, sdk, profile, apk,
+                                       expected_abi=expected_abi, retain_replay=retain_replay)

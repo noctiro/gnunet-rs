@@ -218,7 +218,7 @@ def _require_peer_tcp_case(directory, name, row, report, images):
                 or not all(command[channel] == f"{index:02d}-{proc}.{channel}" for channel in ("stdout", "stderr"))
                 or ("stdin" in command) != (proc == "dialer-hello-import")):
             raise ValueError(f"unbound original {PROFILE} process: {proc}")
-        if daemon or probe:
+        if images is not None and (daemon or probe):
             _snapshot(images, command, participant)
         raw = _log(directory, command, "stdout", MAX_DAEMON_LOG if daemon else HELLO_LIMIT)
         _log(directory, command, "stderr", MAX_DAEMON_LOG)
@@ -247,9 +247,20 @@ def _require_peer_tcp_case(directory, name, row, report, images):
     return frozenset(peer_names.values())
 
 
-def require_peer_tcp_case(directory, name, row, report, *, images):
-    """Require attributed listeners, original transcripts and a two-way CORE exchange."""
+def _checked_case(directory, name, row, report, images):
     try:
         return _require_peer_tcp_case(directory, name, row, report, images)
     except (AttributeError, IndexError, KeyError, TypeError) as error:
         raise ValueError(f"malformed original {PROFILE} evidence: {name}") from error
+
+
+def require_peer_tcp_case(directory, name, row, report, *, images):
+    """Verify the TCP exchange and its retained process images."""
+    if images is None:
+        raise ValueError(f"missing retained {PROFILE} process images")
+    return _checked_case(directory, name, row, report, images)
+
+
+def require_live_peer_tcp_case(directory, name, row, report):
+    """Verify listeners, the directed circuit and the original CORE transcripts."""
+    return _checked_case(directory, name, row, report, None)

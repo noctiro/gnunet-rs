@@ -135,9 +135,9 @@ impl BuildProfile {
         }
     }
 
-    const fn cli(features: &'static str) -> Self {
+    const fn binaries(package: &'static str, features: &'static str) -> Self {
         Self {
-            selection: PackageSelection::new(cli::PACKAGE, Features::Only(features)),
+            selection: PackageSelection::new(package, Features::Only(features)),
             target: Target::Binaries,
         }
     }
@@ -148,7 +148,7 @@ impl BuildProfile {
             Target::Binary(binary) => [Some("--bin"), Some(binary)],
             Target::Binaries => [Some("--bins"), None],
         };
-        ["check", "--locked"]
+        ["check", "--locked", "--keep-going"]
             .into_iter()
             .chain(self.selection.args())
             .chain(target.into_iter().flatten())
@@ -203,8 +203,7 @@ const PROFILES: &[BuildProfile] = &[
         "gnunet-service-datastore",
         "sqlite",
     ),
-    BuildProfile::binary("gnunet-dht-command", "gnunet-dht-put", ""),
-    BuildProfile::binary("gnunet-dht-command", "gnunet-dht-monitor", ""),
+    BuildProfile::binaries("gnunet-dht-command", ""),
     BuildProfile::binary("gnunet-dht-get", "gnunet-dht-get", ""),
     BuildProfile::binary("gnunet-dht-hello", "gnunet-dht-hello", ""),
     BuildProfile::binary("gnunet-service-namecache", "gnunet-service-namecache", ""),
@@ -287,13 +286,9 @@ pub(crate) fn commands() -> Vec<Vec<&'static str>> {
                 .map(move |feature| BuildProfile::library(name, feature).command())
         }))
         .chain(
-            std::iter::once(BuildProfile::cli(""))
-                .chain(
-                    cli::GROUPS
-                        .iter()
-                        .map(|group| BuildProfile::cli(group.feature)),
-                )
-                .map(|profile| profile.command()),
+            std::iter::once("")
+                .chain(cli::GROUPS.iter().map(|group| group.feature))
+                .map(|feature| BuildProfile::binaries(cli::PACKAGE, feature).command()),
         )
         .collect()
 }

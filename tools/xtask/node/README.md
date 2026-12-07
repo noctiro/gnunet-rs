@@ -22,24 +22,21 @@ executable modes when distributing a prefix assembled on Windows.
 ## Desktop archives
 
 Run [Desktop node packages](../../../.github/workflows/desktop-packages.yml)
-to qualify the archives for a candidate revision. Each runner builds and tests
-the extracted archive on its native host. See the
+to qualify the archives for a candidate revision. Each runner builds its archive
+and runs both qualification probes on its native host. See the
 [release criteria](../../../spec/gnunet/external/RELEASE.md#native-and-sdk-qualification)
-and [probe guide](../../ci/desktop/README.md). The `desktop-evidence-*` artifacts
-contain `package.json`, `service.json` and available logs, including on failure.
+and [probe guide](../../ci/desktop/README.md). CI uploads logs when a profile fails.
 
-The workflow publishes `desktop-candidate.json` after matching every required
-archive to both passing native receipts from the candidate commit. The manifest
-records the SHA-256 of each archive and receipt. Before signing or distributing
-the archives, use a clean checkout of the release commit and download all three
-inputs from the same trusted workflow run:
+The workflow assembles `desktop-candidate.json` from the results for every
+required profile at the candidate commit. Before signing or distributing the
+archives, use a clean checkout of the release commit and download these inputs
+from the same successful, trusted workflow run:
 
 - Place the original `desktop-candidate.json` in `target/desktop-candidate/`.
-- Place the archive files directly in `target/desktop-candidate/archives/`.
-- Unpack each evidence artifact into
-  `target/desktop-candidate/evidence/desktop-evidence-<profile>/`.
+- Place each `gnunet-node-*` Actions artifact as downloaded in
+  `target/desktop-candidate/archives/`.
 
-Set `manifest_sha256` to the digest printed in that run's **Verify desktop
+Set `manifest_sha256` to the digest printed in that run's **Assemble desktop
 release candidate** job summary. Obtain it separately from the downloaded
 files; hashing the downloaded manifest cannot authenticate its origin. Run
 from the repository root with Python 3.11 or newer:
@@ -69,9 +66,8 @@ in the handler's configuration. See [URI handler configuration](../../../apps/gn
 
 Use a clean checkout of the same release commit on each disposable, exclusive
 deployment image. On Unix, use Python with `tarfile.data_filter` (Python 3.11.4
-or newer). Copy the original manifest, selected archive and its CI
-evidence directory in the layout above; the other archives are not needed on
-this host. Use the manifest digest from the original CI job summary and the
+or newer). Copy the original manifest and selected archive in the layout
+above. Use the manifest digest from the original CI job summary and the
 recorded image build or snapshot ID.
 For example, on an x86-64 Linux image:
 

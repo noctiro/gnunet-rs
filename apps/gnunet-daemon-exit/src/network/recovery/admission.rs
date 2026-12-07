@@ -135,18 +135,11 @@ impl Controller {
         }
         let source = PacketSource::Native(prepared.source);
         let epoch = Some(source.epoch());
-        if let Err(mut refusal) = exit.replace_tun(source) {
+        if let Err(refusal) = exit.replace_tun(source) {
             let mut watch = prepared.verification.take_watch();
             let _retained = cancel_watch(&mut watch, &self.cleanup, &stop.reports);
-            #[cfg(target_os = "freebsd")]
-            if let PacketSource::Native(source) = &mut refusal.source {
-                source.defer_interface_cleanup();
-            }
-            observe(
-                Event::TunLost(refusal.source.close()),
-                &stop.reports,
-                &self.cleanup,
-            );
+            let PacketSource::Native(source) = refusal.source;
+            close_uninstalled(source, &self.cleanup, &stop.reports);
             #[cfg(windows)]
             retain_candidate_routes(&self.cleanup, epoch, prepared.routes);
             #[cfg(target_os = "freebsd")]

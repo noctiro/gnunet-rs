@@ -13,6 +13,9 @@ inputs:
   workload:
     description: The native, package, performance or native-reference workload
     required: true
+  workload-timeout-minutes:
+    description: Guest workload deadline before the host needs to copy back results
+    required: true
   archive:
     description: Output archive filename for the package workload
     default: ''
@@ -22,33 +25,26 @@ inputs:
   performance-suite:
     description: Benchmark suite assigned to this guest
     default: ''
+  performance-psutil:
+    description: Install psutil for benchmark process measurements
+    default: 'false'
   compare-published:
     description: Also run native interoperability workloads against the signed GNU release
     default: 'false'
 runs:
   using: composite
   steps:
-    - name: Plan benchmark guest dependencies
-      id: benchmark
-      if: inputs.workload == 'performance'
-      shell: bash
-      env:
-        WORKLOAD: ${{ inputs.performance-workload }}
-        SUITE: ${{ inputs.performance-suite }}
-      run: |
-        tools=$(python3 -B tools/ci/performance/matrix.py freebsd-plan "$WORKLOAD" "$SUITE" tools)
-        case " $tools " in
-          *' psutil '*) printf 'psutil=true\n' >> "$GITHUB_OUTPUT" ;;
-        esac
     - name: Run in the FreeBSD VM and transfer results
       uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b
       env:
         GNUNET_FREEBSD_WORKLOAD: ${{ inputs.workload }}
+        GNUNET_FREEBSD_WORKLOAD_TIMEOUT: ${{ inputs.workload-timeout-minutes }}
         GNUNET_FREEBSD_HOST: ${{ inputs.host }}
+        GNUNET_FREEBSD_RELEASE: ${{ inputs.release }}
         GNUNET_FREEBSD_ARCHIVE: ${{ inputs.archive }}
         GNUNET_FREEBSD_PERFORMANCE: ${{ inputs.performance-workload }}
         GNUNET_FREEBSD_PERFORMANCE_SUITE: ${{ inputs.performance-suite }}
-        GNUNET_FREEBSD_PERFORMANCE_PSUTIL: ${{ steps.benchmark.outputs.psutil }}
+        GNUNET_FREEBSD_PERFORMANCE_PSUTIL: ${{ inputs.performance-psutil }}
         GNUNET_FREEBSD_COMPARE_PUBLISHED: ${{ inputs.compare-published }}
       with:
         release: ${{ inputs.release }}
@@ -58,7 +54,10 @@ runs:
         cpu: 2
         sync: rsync
         copyback: true
-        envs: GNUNET_FREEBSD_WORKLOAD GNUNET_FREEBSD_HOST GNUNET_FREEBSD_ARCHIVE GNUNET_FREEBSD_PERFORMANCE GNUNET_FREEBSD_PERFORMANCE_SUITE GNUNET_FREEBSD_PERFORMANCE_PSUTIL GNUNET_FREEBSD_COMPARE_PUBLISHED
+        envs: >-
+          GNUNET_FREEBSD_WORKLOAD GNUNET_FREEBSD_WORKLOAD_TIMEOUT GNUNET_FREEBSD_HOST GNUNET_FREEBSD_RELEASE
+          GNUNET_FREEBSD_ARCHIVE GNUNET_FREEBSD_PERFORMANCE GNUNET_FREEBSD_PERFORMANCE_SUITE
+          GNUNET_FREEBSD_PERFORMANCE_PSUTIL GNUNET_FREEBSD_COMPARE_PUBLISHED
         prepare: |
           set -eu
           pkg install -y ca_root_nss git rustup-init
@@ -67,7 +66,6 @@ runs:
             if [ "${GNUNET_FREEBSD_PERFORMANCE_PSUTIL:-}" = true ]; then
               flavor=$(python3 -c 'import sys; print(f"py{sys.version_info.major}{sys.version_info.minor}")')
               pkg install -y "$flavor-psutil"
-              python3 -c 'import psutil'
             fi
             if [ "$GNUNET_FREEBSD_WORKLOAD" = native-reference ] && [ "$GNUNET_FREEBSD_COMPARE_PUBLISHED" = true ]; then
               pkg install -y gnupg
@@ -78,57 +76,7 @@ runs:
           fi
           kldload -n netlink
           pw useradd -n ci -m -s /bin/sh
-        run: |
-          set -eu
-          archive_name=${GNUNET_FREEBSD_ARCHIVE:-}
-          performance=${GNUNET_FREEBSD_PERFORMANCE:-}
-          suite=${GNUNET_FREEBSD_PERFORMANCE_SUITE:-}
-          case "$GNUNET_FREEBSD_WORKLOAD:$archive_name:$performance:$suite" in
-            native:::) argument='' ;;
-            native-reference:::)
-              case "$GNUNET_FREEBSD_COMPARE_PUBLISHED" in true|false) argument=$GNUNET_FREEBSD_COMPARE_PUBLISHED ;; *) exit 2 ;; esac
-              ;;
-            performance::*:*)
-              case "$performance" in ''|*[!a-z0-9-]*) exit 2 ;; esac
-              case "$suite" in ''|*[!a-z0-9-]*) exit 2 ;; esac
-              argument=$performance
-              ;;
-            package:gnunet-node-*.tar.gz::)
-              case "$archive_name" in *[!a-zA-Z0-9_.-]*) exit 2 ;; esac
-              argument="target/ci/desktop/$archive_name"
-              ;;
-            *) exit 2 ;;
-          esac
-          case "$GNUNET_FREEBSD_HOST" in
-            ''|*[!a-z0-9_-]*) exit 2 ;;
-          esac
-          source_directory=$PWD
-          if [ "$GNUNET_FREEBSD_WORKLOAD" = package ]; then
-            # The privileged probe checks the synced source, independently of the build user's copy.
-            chown -RP root:wheel "$source_directory"
-          fi
-          build_directory=$(mktemp -d /tmp/gnunet-ci.XXXXXX)
-          cp -R "$source_directory/." "$build_directory"
-          chown -R ci:ci "$build_directory"
-          status=0
-          su -l ci -c "cd '$build_directory' && sh tools/ci/freebsd.sh '$GNUNET_FREEBSD_WORKLOAD' '$GNUNET_FREEBSD_HOST' '$argument' '$suite'" || status=$?
-          if [ "$status" -eq 0 ] && [ "$GNUNET_FREEBSD_WORKLOAD" = package ]; then
-            python3 -I -B "$source_directory/tools/ci/desktop" qualify-service "$build_directory/$argument" || status=$?
-          fi
-          results="$source_directory/target/ci/freebsd"
-          mkdir -p "$results"
-          if [ -d "$build_directory/target/ci" ]; then
-            cp -R "$build_directory/target/ci/." "$results"
-          fi
-          if [ -d "$build_directory/target/tool-controls" ]; then
-            cp -R "$build_directory/target/tool-controls" "$results/tool-controls"
-          fi
-          if [ "$status" -ne 0 ]; then
-            { swapinfo -h; dmesg | tail -n 100; } > "$results/resources.log" 2>&1 || true
-          fi
-          # Keep the gate outside the transferred build user's diagnostics.
-          printf '%s\n' "$status" > "$source_directory/target/ci/freebsd-exit-code"
-          # Finish the transport step so the action copies back results on failure.
+        run: sh tools/ci/freebsd/guest.sh
     - name: Require a successful guest workload
       shell: bash
       run: |

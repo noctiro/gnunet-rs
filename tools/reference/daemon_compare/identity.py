@@ -6,13 +6,18 @@ import secrets
 from .base32 import GNUNET_BASE32, TO_RFC4648
 
 
+def unix_service_options(path):
+    # The official C client reads HOSTNAME even when port zero disables TCP.
+    return {"UNIXPATH": path, "PORT": 0, "HOSTNAME": "localhost", "START_ON_DEMAND": "NO",
+            "UNIX_MATCH_UID": "YES", "UNIX_MATCH_GID": "NO"}
+
+
 def write_peer_config(config, runtime, key, services, extra=None):
     """Configure a private peer with named Unix listeners and no TCP ports."""
     sections = {"PATHS": {"GNUNET_HOME": runtime, "GNUNET_USER_RUNTIME_DIR": runtime},
                 "PEER": {"PRIVATE_KEY": key}}
     for name in services:
-        sections[name] = {"UNIXPATH": runtime / (name + ".sock"), "PORT": 0,
-                          "START_ON_DEMAND": "NO", "UNIX_MATCH_UID": "YES", "UNIX_MATCH_GID": "NO"}
+        sections[name] = unix_service_options(runtime / (name + ".sock"))
     for name, values in (extra or {}).items():
         sections.setdefault(name, {}).update(values)
     with config.open("w", encoding="utf-8") as stream:

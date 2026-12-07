@@ -15,63 +15,17 @@ import sys
 
 import release as gate
 import statistics_watch_initial as watch
+from reviewed_slot import ReviewedCatalog
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from rust_build.artifacts import CargoArtifacts
 from reference import published_source
 
 
-@dataclass(frozen=True)
-class ReviewedWatch:
-    watch_profile: watch.WatchProfile
-    case: dict
-    profile: dict
-    adapter: dict
-    reference_inputs: dict
-    requirements_sha256: str
-    published_reference: dict | None
-
-    @classmethod
-    def load(cls, direction, source=None):
-        return cls.load_slots((direction,), source)[direction]
-
-    @classmethod
-    def load_slots(cls, directions, source=None):
-        requirements, survey, _, lock = gate.read_requirements()
-        drafts = gate.semantic_summaries(requirements, survey)
-        catalog = gate.reviewed_additions(requirements, survey, drafts, gate.DATA, source)
-        watch.require(catalog is not None, "the WATCH case needs a pinned release review")
-        cases = gate.indexed(catalog["cases"], "reviewed case")
-        profiles = gate.indexed(catalog["profiles"], "reviewed profile")
-        adapter = gate.indexed(catalog["adapters"], "reviewed adapter")[watch.ADAPTER]
-        slots = {}
-        for direction in directions:
-            selected = watch.PROFILES[direction]
-            case, profile = cases[selected.case], profiles[selected.profile]
-            slot = cls(selected, case, profile, adapter, survey["paths"], lock["requirements_sha256"],
-                       catalog.get("published_reference"))
-            watch.require(any(all(row[key] == value for key, value in slot.selection().items())
-                              for row in case["evidence_slots"]), "the selected WATCH topology is not reviewed")
-            slots[direction] = slot
-        return slots
-
-    def implementation_inputs(self):
-        return gate.implementation_inputs(gate.ROOT, self.profile["implementation_inputs"])
-
-    def selection(self):
-        return {"profile": self.watch_profile.profile, "direction": self.watch_profile.direction,
-                "adapter": watch.ADAPTER}
-
-    def binding(self, published_release=None):
-        selection = self.selection()
-        origin = None
-        if published_release is not None:
-            origin = self.published_reference
-            watch.require(origin is not None and published_release == origin["version"],
-                          "the WATCH signed package is not reviewed")
-            selection["published_release"] = published_release
-        watch.require(selection in self.case["evidence_slots"], "the selected WATCH evidence slot is not reviewed")
-        return gate.evidence_review(self.case, self.profile, self.watch_profile.direction, self.adapter, origin)
+def reviewed_slots(directions, source=None):
+    catalog = ReviewedCatalog.load(source)
+    return {profile.direction: catalog.slot(profile.case, profile.profile, watch.ADAPTER, profile.direction)
+            for profile in (watch.PROFILES[direction] for direction in directions)}
 
 
 @dataclass(frozen=True)
@@ -102,11 +56,12 @@ def check_elf(path):
         watch.require(stream.read(4) == b"\x7fELF", "WATCH actors require native Linux executable files")
 
 
-def record_build(output, direction):
+def record_build(output, direction, *, release_record=True):
     watch.require(platform.system() == "Linux", "the WATCH build requires a Linux host")
-    slot = ReviewedWatch.load(direction)
-    profile = slot.watch_profile
-    source = slot.implementation_inputs()
+    profile = watch.PROFILES[direction]
+    if release_record:
+        slot = reviewed_slots((direction,))[direction]
+        source = slot.implementation_inputs()
     build_root = output.resolve()
     output = build_root / direction
     output.mkdir(parents=True, exist_ok=False)
@@ -120,20 +75,21 @@ def record_build(output, direction):
     watch.require(rustc is not None, "the installed Rust compiler was not found")
     env.update(RUSTC=rustc, RUSTC_WRAPPER="", RUSTC_WORKSPACE_WRAPPER="")
     info = subprocess.run([rustc, "-vV"], cwd=gate.ROOT, env=env, capture_output=True, check=True, timeout=15)
-    target = watch.compiler_host(info.stdout)
-    toolchain.write_bytes(info.stdout)
+    watch.compiler_host(info.stdout)
     target_dir = build_root / "target"
-    cargo_argv = ["cargo", "build", "--locked", "--offline", "--jobs", "1",
-                  "--package", profile.package, "--bin", profile.program,
-                  "--target", target, "--target-dir", str(target_dir), "--message-format=json"]
-    if profile.feature:
-        cargo_argv.extend(("--no-default-features", "--features", profile.feature))
+    cargo_argv = watch.native_actor_argv(profile.package, profile.program, target_dir, feature=profile.feature)
     with cargo_log.open("wb") as stdout, cargo_stderr.open("wb") as stderr:
         subprocess.run(cargo_argv, cwd=gate.ROOT, env=env, stdin=subprocess.DEVNULL,
                        stdout=stdout, stderr=stderr, check=True)
-    binary = CargoArtifacts(cargo_log.read_bytes()).binary(
-        profile.program, gate.ROOT / "apps" / profile.package / "Cargo.toml")
+    binary = CargoArtifacts(watch.bounded(cargo_log)).isolated_executable(
+        "bin", profile.program, gate.ROOT / "apps" / profile.package / "Cargo.toml")
+    watch.require(binary == watch.native_actor_path(target_dir, profile.program),
+                  f"WATCH executable is outside the native Cargo output: {binary}")
+    binary = gate.regular(build_root, binary.relative_to(build_root).as_posix())
     check_elf(binary)
+    if not release_record:
+        return binary
+    toolchain.write_bytes(info.stdout)
     watch.require(source == slot.implementation_inputs(), "source changed during the Rust build")
     result = {"schema": watch.BUILD_SCHEMA, "kind": watch.BUILD_KIND, "exit_code": 0,
               "host": {"system": platform.system(), "machine": platform.machine()},
@@ -187,18 +143,17 @@ def reference_fields(root, c, source, slot, reference):
     if c["kind"] == watch.GIT_BUILD:
         watch.require(source is not None and Path(c["source"]).resolve() == source.resolve()
                       and reference == slot.reference_inputs, "official source checkout does not match the locked survey")
-        slot.binding()
-        return {"schema": 1, "reference_revision": gate.REVISION, "reference_inputs": reference}
+        return {"schema": gate.GIT_RECEIPT_SCHEMA, "reference_revision": gate.REVISION,
+                "reference_inputs_sha256": gate.canonical_digest(reference)}
     watch.require(c["kind"] == watch.PUBLISHED_BUILD, "unknown official C build source")
     upstream = c["upstream"]
-    slot.binding(upstream["version"])
     inputs = {name: original_ref(root, ref) for name, ref in c["published_inputs"].items()}
     publication = {"source": upstream, "files": inputs}
     gate.check_publication_identity(publication, slot.published_reference)
     extracted = gate.unaliased_path(root, Path(c["source"]).relative_to(root).as_posix())
     watch.require(published_source.source_state(extracted, c["published_inputs"]) == upstream,
                   "signed package source changed since the recorded C build")
-    return {"schema": 2, "published_reference": publication}
+    return {"schema": gate.PUBLISHED_RECEIPT_SCHEMA, "published_reference": publication}
 
 
 def build_provenance(root, rust_record, c, participants, implementation, *, rust_actor, c_artifact, profile):
@@ -244,7 +199,7 @@ def build_provenance(root, rust_record, c, participants, implementation, *, rust
 
 
 def capture_receipt(root, capture, source, slot, reference):
-    selected = slot.watch_profile
+    selected = watch.PROFILES[slot.direction]
     implementation = slot.implementation_inputs()
     observation = regular_ref(capture.run, root)
     run = watch.decode(gate.pinned_bytes(root, observation)[1])
@@ -272,20 +227,22 @@ def capture_receipt(root, capture, source, slot, reference):
         "result": "pass", "implementation_inputs": implementation, "build": build,
         "processes": processes, "artifacts": artifacts, "observation": observation,
     }
-    watch.verify(root, receipt)
+    if not gate.local_result_enabled():
+        watch.verify(root, receipt)
     return receipt
 
 
 def published_version(receipt):
-    return receipt["published_reference"]["source"]["version"] if receipt["schema"] == 2 else None
+    return receipt["published_reference"]["source"]["version"] if receipt["schema"] == gate.PUBLISHED_RECEIPT_SCHEMA else None
 
 
 def assemble(root, source, output, captures):
     root = root.resolve()
     directions = tuple(dict.fromkeys(item.direction for item in captures))
     watch.require(directions and set(directions) <= watch.PROFILES.keys(), "select reviewed WATCH directions")
-    slots = ReviewedWatch.load_slots(directions, source)
-    reference = gate.tracked_inputs(source) if source is not None else None
+    slots = reviewed_slots(directions, source)
+    checkout = slots[directions[0]]
+    reference = checkout.pinned_inputs(source)
     receipts = []
     seen = set()
     for capture in captures:
@@ -295,15 +252,20 @@ def assemble(root, source, output, captures):
         watch.require(key not in seen, "duplicate WATCH direction and reference source")
         seen.add(key)
         receipts.append((receipt, slot))
-    watch.require((source is None or gate.tracked_inputs(source) == reference)
+    watch.require(checkout.pinned_inputs(source) == reference
                   and all(slot.implementation_inputs() == receipt["implementation_inputs"]
                           for receipt, slot in receipts), "sources changed during receipt assembly")
     return export(root, output, receipts)
 
 
 def export(root, output, receipts, *, record_prefix="watch"):
-    """Retain only the frozen inputs needed by the offline verifier."""
+    """Write a local receipt or export a self-contained offline bundle."""
     output = output.resolve()
+    if gate.local_result_enabled():
+        (receipt, slot), = receipts
+        receipt["slot_binding_sha256"] = slot.binding_digest(published_version(receipt))
+        write_new(output, receipt)
+        return output
     output.mkdir(parents=True, exist_ok=False)
     try:
         records = []
@@ -312,11 +274,9 @@ def export(root, output, receipts, *, record_prefix="watch"):
             direction = receipt["direction"]
             version = published_version(receipt)
             name = direction if version is None else f"{direction}-gnu-{version}"
-            review = output / f"review-{name}.json"
-            write_new(review, slot.binding(version))
-            receipt["review"] = regular_ref(review, output)
+            receipt["slot_binding_sha256"] = slot.binding_digest(version)
             for ref in gate.receipt_files(receipt):
-                if ref == receipt["review"] or ref["path"] in seen:
+                if ref["path"] in seen:
                     continue
                 original = gate.regular(root, ref["path"])
                 target = output / gate.relative(ref["path"])
@@ -344,6 +304,7 @@ def main():
     build = modes.add_parser("build-rust")
     build.add_argument("direction", choices=watch.PROFILES)
     build.add_argument("--output", type=Path, required=True)
+    build.add_argument("--live-only", action="store_true", help="build comparison actors without a release record")
     assembly = modes.add_parser("assemble")
     for argument in ("evidence-root", "output"):
         assembly.add_argument("--" + argument, type=Path, required=True)
@@ -352,7 +313,7 @@ def main():
                           metavar=("DIRECTION", "RUN_REPORT", "RUST_BUILD_REPORT"))
     args = parser.parse_args()
     if args.mode == "build-rust":
-        print(record_build(args.output, args.direction))
+        print(record_build(args.output, args.direction, release_record=not args.live_only))
     else:
         captures = [Capture(direction, Path(run), Path(build)) for direction, run, build in args.capture]
         print(assemble(args.evidence_root, args.reference_source, args.output, captures))

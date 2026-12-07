@@ -67,12 +67,23 @@ def fixture(path, size, mode):
     return shapes if mode == "encode" else shapes[::-1]
 
 
+def discard_verified_stdout(output, rows, paths):
+    # The fixture witness and each command's digest already describe these bytes.
+    for row in rows:
+        path = output / row["stdout"]
+        if path in paths:
+            path.unlink()
+            del row["stdout"]
+
+
 def run(args):
     output = args.output.absolute()
     settings = {name: getattr(args, name) for name in ("mode", "bytes", "trials", "runs", "warmup", "timeout")}
     report = {"schema": 2, "profile": f"base32-{args.mode} ({args.bytes:,} bytes)",
               "settings": settings, "trials": []}
-    with recording(output, report) as bind:
+    verified_stdout = set()
+    with recording(output, report,
+                   on_success=lambda: discard_verified_stdout(output, report["commands"], verified_stdout)) as bind:
         actors = bind(args.reference, "base32",
                       targets={"rust_tool": ("bin", COMMAND, f"apps/{COMMAND}/Cargo.toml")},
                       receipts={"rust_tool": args.rust_tool_build},
@@ -93,7 +104,8 @@ def run(args):
                     report["trials"].append(measure(
                         harness, actors.programs["hyperfine"], pair, expected.matches, stdin=source,
                         output=output / f"trial-{trial}-hyperfine.json",
-                        runs=args.runs, warmup=args.warmup, timeout=args.timeout))
+                        runs=args.runs, warmup=args.warmup, timeout=args.timeout,
+                        on_verified_stdout=verified_stdout.add))
                 harness.check("fixture-unchanged", original.matches(source))
         report["comparison"] = command_work_comparison(report["trials"], args.bytes,
                                                        "verified_payload_bytes_per_second")

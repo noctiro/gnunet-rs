@@ -9,10 +9,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: security-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   secrets:
     name: Secret scanning
@@ -33,7 +29,7 @@ jobs:
           "$RUNNER_TEMP/gitleaks" git --no-banner --redact=100 --config .gitleaks.toml --log-opts=--all .
 
   audit:
-    name: Dependency audit
+    name: RustSec advisory audit
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -55,11 +51,4 @@ jobs:
         run: |
           database="$RUNNER_TEMP/advisory-db"
           git clone --depth 1 https://github.com/RustSec/advisory-db "$database"
-          sh tools/ci/cargo-locks.sh audit "$database" target/audit
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: dependency-audit-results
-          path: target/audit
-          if-no-files-found: error
-          retention-days: 7
+          sh tools/ci/cargo-locks.sh audit "$database"

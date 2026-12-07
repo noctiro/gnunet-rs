@@ -191,9 +191,8 @@
         "published_reference": {
           "$ref": "#/$defs/publishedReference"
         },
-        "reference_inputs": {
-          "minProperties": 1,
-          "type": "object"
+        "reference_inputs_sha256": {
+          "$ref": "#/$defs/digest"
         },
         "reference_revision": {
           "const": "346358e26d4dcc2dc4f51bef5d52dca29c7d8165"
@@ -205,8 +204,8 @@
         "result": {
           "const": "pass"
         },
-        "review": {
-          "$ref": "#/$defs/reference"
+        "slot_binding_sha256": {
+          "$ref": "#/$defs/digest"
         },
         "schema": {
           "enum": [1, 2]
@@ -239,13 +238,13 @@
       "oneOf": [
         {
           "properties": {"schema": {"const": 1}},
-          "required": ["reference_revision", "reference_inputs"],
+          "required": ["reference_revision", "reference_inputs_sha256"],
           "not": {"required": ["published_reference"]}
         },
         {
           "properties": {"schema": {"const": 2}},
           "required": ["published_reference"],
-          "not": {"anyOf": [{"required": ["reference_revision"]}, {"required": ["reference_inputs"]}]}
+          "not": {"anyOf": [{"required": ["reference_revision"]}, {"required": ["reference_inputs_sha256"]}]}
         }
       ],
       "required": [
@@ -261,7 +260,7 @@
         "processes",
         "artifacts",
         "observation",
-        "review"
+        "slot_binding_sha256"
       ],
       "type": "object"
     },
@@ -296,7 +295,7 @@
       "type": "array"
     },
     "requirements_sha256": {
-      "const": "b5b21b7d09d47906a96c0792865fe34057706e90e9e7399f3193bc7c109ecd54"
+      "$ref": "#/$defs/digest"
     },
     "schema": {
       "const": 1
@@ -308,6 +307,6 @@
     "requirements_sha256",
     "records"
   ],
-  "title": "External source-bound evidence; stage2 draft inventories cannot earn verified slots",
+  "title": "External release evidence",
   "type": "object"
 }

@@ -206,6 +206,23 @@ class DesktopProfiles(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unknown desktop profile"):
             package.archive_profile(Path("gnunet-node-x86_64-unknown-freebsd.tar.gz"))
 
+    def test_freebsd_host_needs_the_selected_kernel_and_userland(self):
+        profile = next(profile for profile in package.desktop_profiles() if profile["system"] == "FreeBSD")
+        selected = f"{profile['release']}-RELEASE"
+        wrong = f"{profile['release']}0-RELEASE"
+        machine = {"x86_64": "amd64", "aarch64": "arm64"}[profile["machine"]]
+        for kernel, userland in ((selected, selected + "-p1"), (wrong, selected), (selected, wrong)):
+            with (self.subTest(kernel=kernel, userland=userland),
+                  patch.object(package, "host_identity",
+                               return_value={"system": "FreeBSD", "machine": machine, "release": kernel}),
+                  patch.object(package.platform, "version", return_value="FreeBSD test kernel"),
+                  patch.object(package.subprocess, "check_output", return_value=userland)):
+                if kernel == wrong or userland == wrong:
+                    with self.assertRaisesRegex(ValueError, "wrong native host"):
+                        package.native_host(profile)
+                else:
+                    self.assertEqual(package.native_host(profile)["userland_release"], userland)
+
     def test_matrix_rejects_ambiguous_or_missing_platforms(self):
         rows = json.loads(package.PROFILES.read_text())
         for changed in ([*rows, rows[0]], [r for r in rows if "windows" not in r["target"]],
@@ -218,6 +235,27 @@ class DesktopProfiles(unittest.TestCase):
                 matrix.write_text(json.dumps(changed), encoding="utf-8")
                 with self.assertRaises(ValueError):
                     package.desktop_profiles(matrix)
+
+    def test_matrix_cannot_drop_one_architecture_from_a_required_platform(self):
+        rows = json.loads(package.PROFILES.read_text())
+        targets = {row["target"] for row in rows}
+        with tempfile.TemporaryDirectory() as tmp:
+            matrix = Path(tmp) / "profiles.json"
+            for target in sorted(targets):
+                with self.subTest(target=target):
+                    matrix.write_text(json.dumps([row for row in rows if row["target"] != target]), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, f"missing required desktop targets: {target}$"):
+                        package.desktop_profiles(matrix)
+
+    def test_matrix_rejects_an_architecture_supported_only_on_other_platforms(self):
+        rows = json.loads(package.PROFILES.read_text())
+        freebsd = next(row for row in rows if row["target"].endswith("-freebsd"))
+        extra = {**freebsd, "target": "aarch64-unknown-freebsd"}
+        with tempfile.TemporaryDirectory() as tmp:
+            matrix = Path(tmp) / "profiles.json"
+            matrix.write_text(json.dumps([*rows, extra]), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "unsupported desktop target or runner: .*aarch64-unknown-freebsd"):
+                package.desktop_profiles(matrix)
 
 
 class DesktopReceipt(unittest.TestCase):
@@ -240,50 +278,19 @@ class DesktopReceipt(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, reason):
                             publish.validate(path, system)
 
-    def test_candidate_checks_both_native_receipts_and_their_logs(self):
-        revision = "1" * 40
-        target = "x86_64-unknown-linux-gnu"
-        profile = {"name": target, "target": target, "system": "Linux", "machine": "x86_64"}
+    def test_foreground_requires_all_logs_and_preserves_peer_identity(self):
+        profile = {"system": "Linux"}
         with tempfile.TemporaryDirectory() as tmp:
-            directory = Path(tmp) / "evidence"
-            directory.mkdir()
             archive = Path(tmp) / "archive.tar.gz"
             fixture_archive(archive, profile["system"], b"test archive bytes")
-            identity = package.archive_identity(archive)
-            observations = directory / package.FOREGROUND
+            observations = Path(tmp) / package.FOREGROUND
             write_foreground(observations)
-            log = directory / package.SERVICE_LOG
-            log.write_bytes(MANAGER_LOG)
-            host = {"system": "Linux", "machine": "x86_64", "release": "6.8"}
-            base = {"schema": package.EVIDENCE_SCHEMA, "status": "passed", "target": target,
-                    "source_revision": revision}
-            receipt_path = directory / "package.json"
-            receipt_path.write_text(json.dumps({**base, "kind": package.PACKAGE_PROBE, "archive": identity,
-                                            "host": host,
-                                            "foreground": package.check_foreground(observations, profile, archive)}),
-                               encoding="utf-8")
-            service = {**base, "kind": package.SERVICE_PROBE, "exit_code": 0, "archive_before": identity,
-                       "archive_after": identity, "host": host,
-                       "service": package.check_service_log(log),
-                       "package_receipt_sha256": package.archive_identity(receipt_path)["sha256"]}
-            receipt = directory / "service.json"
-            receipt.write_text(json.dumps(service))
-            self.assertEqual(package.check_profile(archive, directory, revision, profile).manifest_entry["archive"],
-                             identity)
-            receipt.write_text(json.dumps({**service, "host": {**host, "system": "FreeBSD"}}))
-            with self.assertRaisesRegex(ValueError, "wrong native host"):
-                package.check_profile(archive, directory, revision, profile)
-            receipt.write_text(json.dumps(service))
-            log.write_bytes(MANAGER_LOG + b"replacement\n")
-            with self.assertRaisesRegex(ValueError, "service evidence"):
-                package.check_profile(archive, directory, revision, profile)
-            log.write_bytes(MANAGER_LOG)
             for name in foreground.LOGS:
                 evidence = observations / name
                 original = evidence.read_bytes()
                 evidence.unlink()
                 with self.subTest(log=name), self.assertRaisesRegex(ValueError, "missing"):
-                    package.check_profile(archive, directory, revision, profile)
+                    package.check_foreground(observations, profile, archive)
                 evidence.write_bytes(original)
             for node in foreground.NODE_PROFILES:
                 path = observations / node.artifact("restart", "stdout")
@@ -489,30 +496,36 @@ class DesktopReceipt(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, "do not cover the staged executable inventory"):
                             package.check_foreground(logs, profile, archive)
 
-    def test_service_receipt_producer_and_candidate_agree_for_all_profiles(self):
+    def test_native_profile_results_assemble_a_candidate_that_passes_offline_intake(self):
         revision = "a" * 40
-        def service_command(archive):
-            return [sys.executable, "-I", "-c", f"import sys; sys.stdout.buffer.write({MANAGER_LOG!r})"]
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        archives, results = (root / name for name in ("archives", "profiles"))
+        for directory in (archives, results):
+            directory.mkdir()
         for profile in package.desktop_profiles():
             host = {"system": profile["system"], "machine": profile["machine"],
                     "release": profile.get("release", "1.0") + "-RELEASE"}
-            with (self.subTest(profile=profile["name"]), tempfile.TemporaryDirectory() as tmp,
-                  patch.multiple(package, checkout_revision=lambda: revision,
-                             native_host=lambda _: host, service_command=service_command)):
-                archive = Path(tmp) / profile["archive"]
+            with self.subTest(profile=profile["name"]):
+                archive = archives / profile["archive"]
                 fixture_archive(archive, profile["system"], b"candidate")
-                directory = package.evidence_directory(archive)
-                directory.mkdir()
-                logs = directory / package.FOREGROUND
-                write_foreground(logs, profile["system"])
-                package_receipt = {"schema": package.EVIDENCE_SCHEMA, "kind": package.PACKAGE_PROBE, "status": "passed",
-                           "target": profile["target"], "source_revision": revision, "host": host,
-                           "archive": package.archive_identity(archive),
-                           "foreground": package.check_foreground(logs, profile, archive)}
-                (directory / "package.json").write_text(json.dumps(package_receipt))
-                package.qualify_service(archive)
-                self.assertEqual(package.check_profile(archive, directory, revision, profile).manifest_entry["host"],
-                                 host)
+                package.write_profile_result(package.profile_result_path(results / archive.name), revision, {
+                    "profile": profile["name"], "host": host, "archive": package.archive_identity(archive),
+                })
+
+        manifest = root / package.CANDIDATE_MANIFEST
+        manifest.write_bytes(package.assemble_candidate(results, revision))
+        with (patch.object(package, "checkout_revision", return_value=revision),
+              patch.object(package, "archive_programs", side_effect=AssertionError("unexpected archive scan"))):
+            self.assertEqual(package.check_candidate(root, package.archive_identity(manifest)["sha256"]), revision)
+
+        result = next(results.iterdir())
+        data = json.loads(result.read_bytes())
+        result.unlink()
+        with self.assertRaisesRegex(ValueError, "missing"):
+            package.assemble_candidate(results, revision)
+        result.write_text(json.dumps({**data, "source_revision": "b" * 40}))
+        with self.assertRaisesRegex(ValueError, "does not match candidate revision"):
+            package.assemble_candidate(results, revision)
 
     def test_wrong_freebsd_release_never_starts_service(self):
         revision = "1" * 40
@@ -523,15 +536,40 @@ class DesktopReceipt(unittest.TestCase):
             host_identity=lambda: {**host, "release": "0.0-RELEASE"},
         ):
             archive = Path(tmp) / profile["archive"]
-            directory = package.evidence_directory(archive)
-            directory.mkdir()
-            package_receipt = {"schema": package.EVIDENCE_SCHEMA, "kind": package.PACKAGE_PROBE, "status": "passed",
-                       "target": profile["target"], "source_revision": revision, "host": host}
-            (directory / "package.json").write_text(json.dumps(package_receipt))
             with self.assertRaisesRegex(ValueError, "wrong native host"):
                 package.qualify_service(archive)
-            self.assertEqual(json.loads((directory / "service.json").read_bytes())["status"], "failed")
-            self.assertFalse((directory / package.SERVICE_LOG).exists())
+            self.assertFalse((package.diagnostics_directory(archive) / package.SERVICE_LOG).exists())
+            self.assertFalse(package.profile_result_path(archive).exists())
+
+    def test_deferred_service_requires_the_original_foreground_archive(self):
+        revision = "a" * 40
+        profile = next(p for p in package.desktop_profiles() if p["system"] == "FreeBSD")
+        host = {"system": "FreeBSD", "machine": profile["machine"], "release": profile["release"] + "-RELEASE"}
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        archive = root / profile["archive"]
+        diagnostics = package.diagnostics_directory(archive)
+        diagnostics.mkdir()
+        original = b"original service archive"
+        archive.write_bytes(original)
+        handoff = package.foreground_result_path(archive)
+        package.write_profile_result(handoff, revision, {
+            "profile": profile["name"], "host": host, "archive": package.archive_identity(archive),
+        })
+        profile_result = package.profile_result_path(archive)
+        service = [sys.executable, "-I", "-c", f"import sys; sys.stdout.buffer.write({MANAGER_LOG!r})"]
+        with (patch.multiple(package, checkout_revision=lambda: revision,
+                             native_host=lambda _: host, service_command=lambda _: service),
+              patch.object(package, "archive_programs", side_effect=AssertionError("unexpected archive scan"))):
+            archive.write_bytes(b"different archive")
+            with self.assertRaisesRegex(ValueError, "qualified identity"):
+                package.qualify_service(archive)
+            self.assertFalse((diagnostics / package.SERVICE_LOG).exists())
+            self.assertFalse(profile_result.exists())
+            archive.write_bytes(original)
+            package.qualify_service(archive)
+        self.assertFalse(handoff.exists())
+        self.assertEqual(package.read_profile_result(profile_result, profile, revision)["archive"],
+                         package.archive_identity(archive))
 
 
 class DesktopDeployment(unittest.TestCase):
@@ -549,40 +587,31 @@ class DesktopDeployment(unittest.TestCase):
         self.archive = self.candidate / "archives" / self.profile["archive"]
         self.archive.parent.mkdir(parents=True)
         fixture_archive(self.archive, self.profile["system"], b"candidate archive")
-        self.ci = self.candidate / "evidence" / f"desktop-evidence-{self.name}"
-        self.ci.mkdir(parents=True)
         self.seed_candidate()
         (self.root / "target").mkdir()
         self.evidence = self.root / "target/target-deployment"
 
-    def seed_candidate_profile(self, archive_file, evidence, profile, host):
-        provision = {"schema": package.EVIDENCE_SCHEMA, "status": "passed", "target": profile["target"],
-                     "source_revision": self.revision, "host": host}
-        archive = package.archive_identity(archive_file)
-        logs = evidence / package.FOREGROUND
-        write_foreground(logs, profile["system"])
-        service = evidence / package.SERVICE_LOG
-        service.write_bytes(MANAGER_LOG)
-        package_receipt = evidence / package.PACKAGE_RECEIPT
-        package_receipt.write_text(json.dumps({**provision, "kind": package.PACKAGE_PROBE,
-                                              "archive": archive,
-                                              "foreground": package.check_foreground(logs, profile, archive_file)}))
-        (evidence / package.SERVICE_RECEIPT).write_text(json.dumps({**provision, "kind": package.SERVICE_PROBE,
-            "exit_code": 0, "archive_before": archive, "archive_after": archive,
-            "service": package.check_service_log(service), "package_receipt_sha256": self.digest(package_receipt)}))
+    @staticmethod
+    def candidate_profile(archive, profile, host):
+        return {"profile": profile["name"], "host": host, "archive": archive}
 
     def seed_candidate(self):
-        self.seed_candidate_profile(self.archive, self.ci, self.profile, self.host)
-        self.manifest = self.candidate / "desktop-candidate.json"
-        selected = package.check_profile(self.archive, self.ci, self.revision, self.profile).manifest_entry
-        self.manifest.write_text(json.dumps({"schema": package.EVIDENCE_SCHEMA, "kind": "desktop-candidate",
-            "status": "passed", "source_revision": self.revision,
-            "profiles": [selected if p["name"] == self.name else {"profile": p["name"]} for p in package.desktop_profiles()]}))
+        rows = []
+        for profile in package.desktop_profiles():
+            if profile["name"] == self.name:
+                host, archive = self.host, package.archive_identity(self.archive)
+            else:
+                host = {"system": profile["system"], "machine": profile["machine"],
+                        "release": profile.get("release", "1.0") + "-RELEASE"}
+                archive = {"name": profile["archive"], "bytes": 1, "sha256": "1" * 64}
+            rows.append(self.candidate_profile(archive, profile, host))
+        self.manifest = self.candidate / package.CANDIDATE_MANIFEST
+        self.manifest.write_bytes(package.manifest_bytes(package.candidate_report(rows, self.revision)))
         self.manifest_sha256 = self.digest(self.manifest)
 
     def seed_all_candidate_profiles(self, profiles):
-        archives, ci = self.candidate / "archives", self.candidate / "evidence"
-        hosts = {}
+        archives = self.candidate / "archives"
+        hosts, rows = {}, []
         for profile in profiles:
             name = profile["name"]
             system = profile["system"]
@@ -596,10 +625,9 @@ class DesktopDeployment(unittest.TestCase):
             hosts[name] = host
             archive = archives / profile["archive"]
             fixture_archive(archive, system, name.encode())
-            directory = ci / f"desktop-evidence-{name}"
-            directory.mkdir(exist_ok=True)
-            self.seed_candidate_profile(archive, directory, profile, host)
-        self.manifest.write_bytes(package.candidate_manifest(archives, ci, self.revision))
+            rows.append(self.candidate_profile(package.archive_identity(archive), profile, host))
+        report = package.candidate_report(rows, self.revision)
+        self.manifest.write_bytes(package.manifest_bytes(report))
         self.manifest_sha256 = self.digest(self.manifest)
         return hosts
 
@@ -608,12 +636,13 @@ class DesktopDeployment(unittest.TestCase):
         return package.archive_identity(path)["sha256"]
 
     def produce(self, *, incomplete=False):
-        def verify_archive(archive, _work, logs, *, env):
+        def verify_archive(archive, _work, logs, system, *, env):
             self.assertNotEqual(archive, self.archive)
             self.assertEqual(archive.read_bytes(), self.archive.read_bytes())
             write_foreground(logs)
             if incomplete:
                 (logs / resolver.LOG).unlink()
+            return package.archive_programs(archive, system)
 
         def service(command, log, *, env):
             log.write_bytes(MANAGER_LOG)
@@ -680,7 +709,7 @@ class DesktopDeployment(unittest.TestCase):
             try:
                 with self.subTest(replaced=archive.name):
                     fixture_archive(archive, profile["system"], b"replacement package bytes")
-                    with self.assertRaisesRegex(ValueError, "receipt does not identify the supplied archive"):
+                    with self.assertRaisesRegex(ValueError, "archive does not match its qualified identity"):
                         check_index(index_sha256)
                 if profile["system"] == "Darwin":
                     with self.subTest(missing=archive.name):
@@ -728,7 +757,7 @@ class DesktopDeployment(unittest.TestCase):
             (package.check_deployments, (self.candidate, self.evidence, wrong_digest, "1" * 64)),
             (package.qualify_deployment, (self.candidate, self.name, self.image, self.evidence, wrong_digest)),
         )
-        with (patch.object(package, "check_profile", side_effect=AssertionError("unexpected candidate artifacts")),
+        with (patch.object(package, "require_archive", side_effect=AssertionError("unexpected candidate artifacts")),
               patch.object(package, "native_host", side_effect=AssertionError("unexpected native query")),
               patch.object(package, "verify_archive", side_effect=AssertionError("unexpected actor"))):
             for operation, args in operations:
@@ -770,8 +799,7 @@ class DesktopDeployment(unittest.TestCase):
             self.check(digest, name=alternate["name"])
         with self.assertRaisesRegex(ValueError, "wrong desktop profile or deployment image"):
             self.check(digest, image="different-image")
-        paths = [self.archive, self.manifest, self.ci / package.FOREGROUND / resolver.LOG,
-                 self.evidence / package.FOREGROUND / foreground.CONSOLE]
+        paths = [self.archive, self.manifest, self.evidence / package.FOREGROUND / foreground.CONSOLE]
         for path in paths:
             with self.subTest(path=path):
                 stable = path.read_bytes()

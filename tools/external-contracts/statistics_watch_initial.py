@@ -92,6 +92,19 @@ def compiler_host(data):
     return host
 
 
+def native_actor_argv(package, program, target_dir, *, feature=None):
+    # Stay in Cargo's native mode so the daemon comparisons can reuse compiled dependencies.
+    argv = ["cargo", "build", "--locked", "--offline", "--jobs", "1", "--package", package,
+            "--bin", program, "--target-dir", str(target_dir), "--message-format=json"]
+    if feature is not None:
+        argv.extend(("--no-default-features", "--features", feature))
+    return argv
+
+
+def native_actor_path(target_dir, program):
+    return target_dir / "debug" / program
+
+
 class Artifacts:
     def __init__(self, root, receipt):
         self.root = root.resolve()
@@ -207,20 +220,13 @@ def check_build(artifacts, receipt, run, participants, profile):
             "Rust build did not bind its workspace lockfile")
     compiler = build_input(build, rust["compiler"])
     require(compiler == build["toolchain"]["rustc"], "wrong recorded Rust compiler")
-    target_host = compiler_host(artifacts.read(compiler))
-
-    argv = build["argv"]
-
-    def values(option):
-        return [value for flag, value in zip(argv, argv[1:]) if flag == option]
-
-    require(argv[:2] == ["cargo", "build"] and "--locked" in argv and "--offline" in argv
-            and values("--package") == [profile.package] and values("--bin") == [profile.program]
-            and values("--target") == [target_host]
-            and values("--features") == ([profile.feature] if profile.feature else [])
-            and ("--no-default-features" in argv) == (profile.feature is not None),
+    compiler_host(artifacts.read(compiler))
+    cargo_log = build_input(build, rust["cargo_log"])
+    target_dir = Path(rust["cargo_log"]["path"]).parent.parent / "target"
+    require(build["argv"] == native_actor_argv(profile.package, profile.program, target_dir, feature=profile.feature)
+            and rust_actor["original"] == str(native_actor_path(target_dir, profile.program)),
             "wrong Rust build command")
-    events = [decode(line) for line in artifacts.read(build_input(build, rust["cargo_log"])).splitlines()]
+    events = [decode(line) for line in artifacts.read(cargo_log).splitlines()]
     require(events and events[-1].get("reason") == "build-finished" and events[-1].get("success") is True,
             "missing Cargo build completion")
     compiled = [event for event in events if event.get("reason") == "compiler-artifact"]

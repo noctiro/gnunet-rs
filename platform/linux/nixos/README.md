@@ -82,22 +82,8 @@ and socket cleanup, and identity across a service restart. The isolated VM
 checks that the package contains the default HELLO and imports a private
 fixture through the bootstrap directory override. It also runs ARM as an
 ordinary user and checks on-demand STATISTICS activation and persistence.
-The x86-64 and ARM64 VM runs are required by the main CI gate. The package
-workflow can also be dispatched on its own.
-
-Download both `nixos-vm-*` artifacts into separate directories named like the
-artifacts. Record the receipt SHA-256 printed by each original job separately
-from the downloads. From a clean checkout of that candidate, use Python 3
-and Git to replay the retained evidence without Nix:
-
-```sh
-python3 -B platform/linux/nixos/qualification.py replay "$DOWNLOADS" \
-    --revision "$CANDIDATE_COMMIT" \
-    --receipt-sha256 "x86_64-linux=$X86_64_SHA256" \
-    --receipt-sha256 "aarch64-linux=$AARCH64_SHA256"
-```
-
-The receipts bind the VM log and guest restart observations to the candidate,
-the pinned build inputs, and the store identities recorded during the native
-run. Qualify privileged helpers and official peer interoperability separately
-on the intended deployment configuration.
+The x86-64 and ARM64 VM runs are required by the main CI gate. For release,
+keep the successful run link for the candidate commit. Each job logs the pinned
+inputs and the VM test results; the workflow can also be dispatched on its own.
+Qualify privileged helpers and official peer interoperability separately on the
+intended deployment configuration.

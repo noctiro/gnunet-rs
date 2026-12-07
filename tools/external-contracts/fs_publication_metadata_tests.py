@@ -245,8 +245,8 @@ class PublicationEvidenceTests(unittest.TestCase):
             ("statistics_watch_initial", "tools/external-contracts/statistics_watch_initial.py"),
             ("resolver_forward_hosts", "tools/external-contracts/resolver_forward_hosts.py"),
         ]
-        review = {"id": fs.ADAPTER, "script": script, "sha256": gate.sha(gate.ROOT / script), "review": "synthetic control",
-                  "support": [{"module": name, "path": path, "sha256": gate.sha(gate.ROOT / path)} for name, path in modules]}
+        review = {"id": fs.ADAPTER, "script": script, "review": "synthetic control",
+                  "support": [{"module": name, "path": path} for name, path in modules]}
         argv = [sys.executable, "-I", "-S", "-B", "-", "--receipt", str(case.root / receipt["path"]),
                 "--evidence-root", str(case.root)]
         run = subprocess.run(argv, input=gate.adapter_stdin(gate.read_adapter(review)), capture_output=True, timeout=10)

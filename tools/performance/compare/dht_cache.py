@@ -14,7 +14,7 @@ import time
 TOOLS = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(TOOLS / "reference"), str(TOOLS)]
 
-from build_dht_cache_traffic import build as build_driver
+from build_dht_cache_traffic import PROBE as DHT_DRIVER
 from daemon_compare.dht_contract import C_IPV4_PORT, RUST_TARGETS, CacheMode, configuration, put_arguments
 from daemon_compare.network import require_private_network
 from daemon_compare.processes import Harness, private_environment
@@ -194,7 +194,7 @@ def run(args):
         report["network"] = require_private_network()
         receipts = {"rust_service": args.rust_service_build, "rust_pils": args.rust_pils_build}
         inputs = bind(args.reference, "dht", targets={role: RUST_TARGETS[role] for role in receipts}, receipts=receipts,
-                      build_probe=(build_driver, "dht-cache-traffic"))
+                      build_probe=DHT_DRIVER, driver_build=args.c_driver_build)
         for trial in range(args.trials):
             key, payload = secrets.token_bytes(64), secrets.token_hex(PAYLOAD_BYTES // 2).encode("ascii")
             pressure = cache_pressure(args.cache)
@@ -211,6 +211,7 @@ def run(args):
 def arguments(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reference", type=Path, required=True, help="official --with-dht build receipt")
+    parser.add_argument("--c-driver-build", type=Path, help="reuse a DHT cache driver build receipt")
     parser.add_argument("--rust-service-build", type=Path, required=True, help="DHT build_actor.py receipt")
     parser.add_argument("--rust-pils-build", type=Path, required=True, help="PILS build_actor.py receipt")
     parser.add_argument("--output", type=Path, required=True, help="new result directory")

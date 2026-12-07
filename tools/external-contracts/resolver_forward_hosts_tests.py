@@ -10,6 +10,7 @@ from unittest.mock import patch
 import release as gate
 import resolver_forward_hosts as adapter
 import resolver_forward_hosts_receipt as producer
+from reviewed_slot import ReviewedSlot
 from resolver_ptr_contract_tests import IPV4, IPV6, fixture as ptr_fixture
 from resolver_reverse_ptr_evidence import PTR_CAPTURE, RESOLV, RESOLV_FILE, RESOLV_INPUT
 
@@ -76,7 +77,7 @@ class Control:
         binaries["rust_client"] = b"\x7fELFnative client"
         binaries["rust_service"] = b"\x7fELFnative service"
         participants[profile.rust_actor] = self.original(
-            f"target/{triple}/debug/{profile.program}", binaries[profile.rust_actor], "binaries",
+            f"rust/target/debug/{profile.program}", binaries[profile.rust_actor], "binaries",
         )
         self.binaries = binaries
         self.library_content = b"official library"
@@ -108,7 +109,7 @@ class Control:
         compiler = self.original("rust/rustc.txt", f"host: {triple}\nversion: 1.1\nrelease: 1.1\ncommit-hash: xxx\n".encode())
         build["toolchain"] = {"host": host, "rustc": compiler | {"path": "rust/rustc.txt"}}
         args = ["cargo", "build", "--locked", "--offline", "--jobs", "1", "--package", package, "--bin", program,
-                "--target", triple, "--target-dir", str(self.root / "target"), "--message-format=json"]
+                "--target-dir", str(self.root / "rust" / "target"), "--message-format=json"]
         build["argv"] = args
         binary = participants[profile.rust_actor]
         manifest = self.root / "workspace" / owner
@@ -125,7 +126,8 @@ class Control:
     def freeze_build(self):
         build = self.receipt["build"]
         build["inputs"][:] = [item for item in build["inputs"] if item["path"] != "rust/cargo.jsonl"]
-        self.rust["cargo_log"] = self.original("rust/cargo.jsonl", b"".join(self.encoded(event) for event in self.events))
+        self.rust["cargo_log"] = self.original(f"rust/{self.profile.direction}/cargo.jsonl",
+                                               b"".join(self.encoded(event) for event in self.events))
         build["receipt"] = self.write(f"rust/{self.profile.direction}/build-result.json", self.encoded(self.rust))
 
     @staticmethod
@@ -222,18 +224,40 @@ class ResolverForwardHostsTests(unittest.TestCase):
         for capture in producer.CAPTURES.values():
             self.verify_exports(capture)
 
+    def test_local_receipt_defers_semantics_to_the_pinned_gate_adapter(self):
+        capture, direction = adapter.HOSTS_CAPTURE, adapter.FORWARD.direction
+        slots = producer.reviewed_slots(capture=capture)
+        slot = slots[direction]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            control = Control(root, capture.directions[direction], capture)
+            control.verify()
+            run = root / control.receipt["observation"]["path"]
+            inputs = control.receipt["implementation_inputs"]
+            with (patch.object(gate, "local_result_enabled", return_value=True),
+                  patch.object(producer, "reviewed_slots", return_value=slots),
+                  patch.object(ReviewedSlot, "implementation_inputs", return_value=inputs),
+                  patch.object(adapter, "verify_capture") as replay):
+                receipt = producer.assemble(root, root / "official", root / "local.json", root / "rust", [run], capture)
+            replay.assert_not_called()
+            case = dict(slot.case, profile_direction_review="reviewed")
+            result = gate.verify_receipt(receipt.read_bytes(), receipt, {case["id"]: case},
+                                         {capture.profile: slot.profile}, lambda _profile: inputs,
+                                         gate.canonical_digest(slot.reference_inputs), root, {capture.adapter: slot.adapter})
+            self.assertEqual(result, (case["id"], capture.profile, direction, None))
+
     def verify_exports(self, capture):
-        slots = producer.ReviewedResolver.load(capture=capture)
+        slots = producer.reviewed_slots(capture=capture)
         for direction, slot in slots.items():
             with self.subTest(capture=capture.name, direction=direction), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary).resolve()
-                control = Control(root, slot.selected, capture)
+                control = Control(root, capture.directions[direction], capture)
                 control.verify()
                 run_file = root / control.receipt["observation"]["path"]
                 inputs = control.receipt["implementation_inputs"]
                 exported = root / "export"
-                with (patch.object(producer.ReviewedResolver, "load", return_value=slots),
-                      patch.object(producer.ReviewedResolver, "implementation_inputs", return_value=inputs),
+                with (patch.object(producer, "reviewed_slots", return_value=slots),
+                      patch.object(ReviewedSlot, "implementation_inputs", return_value=inputs),
                       patch.object(gate, "tracked_inputs", return_value=slot.reference_inputs)):
                     index = json.loads(producer.assemble(root, root / "official", exported, root / "rust",
                                                          [run_file], capture).read_bytes())
@@ -242,7 +266,8 @@ class ResolverForwardHostsTests(unittest.TestCase):
                 case = dict(slot.case, profile_direction_review="reviewed")
                 result = gate.verify_receipt(retained.read_bytes(), retained, {case["id"]: case},
                                              {capture.profile: slot.profile}, lambda _profile: inputs,
-                                             slot.reference_inputs, exported, {capture.adapter: slot.adapter})
+                                             gate.canonical_digest(slot.reference_inputs), exported,
+                                             {capture.adapter: slot.adapter})
                 expected_slot = {"profile": capture.profile, "direction": direction, "adapter": capture.adapter}
                 self.assertEqual(result, gate.slot_key(case, expected_slot))
 

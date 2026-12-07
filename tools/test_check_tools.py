@@ -39,7 +39,8 @@ class RunnerTests(unittest.TestCase):
             report = json.loads((output / "result.json").read_text())
             self.assertEqual(report["group"], "desktop")
             self.assertEqual(report["syntax"]["checked"], 4)
-            self.assertTrue(all(row["exit_code"] == 0 for row in report["suites"]))
+            self.assertEqual(report["suites_passed"], 2)
+            self.assertEqual(report["suites_failed"], [])
             (root / "tools/rust_build/test_artifacts.py").unlink()
             with self.assertRaisesRegex(ValueError, "no desktop tool tests discovered under tools/rust_build"):
                 check_tools.discover(root, "desktop")
@@ -57,16 +58,14 @@ class RunnerTests(unittest.TestCase):
             output = root / "before"
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(check_tools.run(root, sources, suites, 5, output, "all"), 0)
-            passing = json.loads((output / "result.json").read_text())
-            self.assertEqual(passing["status"], "passed")
-            self.assertEqual(passing["syntax"], {"checked": 3, "failures": []})
+            self.assertFalse(output.exists())
             (root / "platform/sdk_checker.py").write_text("def broken(:")
             output = root / "after"
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as errors:
                 self.assertEqual(check_tools.run(root, sources, suites, 5, output, "all"), 1)
             result = json.loads((output / "result.json").read_text())
-            self.assertEqual(result["status"], "failed")
-            self.assertEqual(result["suites"][0]["exit_code"], 0)
+            self.assertEqual(result["suites_passed"], 1)
+            self.assertEqual(result["suites_failed"], [])
             self.assertIn("platform/sdk_checker.py:1:", result["syntax"]["failures"][0])
             self.assertIn("platform/sdk_checker.py:1:", errors.getvalue())
             self.assertFalse((root / "platform/__pycache__").exists())
@@ -98,7 +97,7 @@ class Example(unittest.TestCase):
                 contextlib.redirect_stderr(io.StringIO()),
             ):
                 self.assertEqual(check_tools.run(root, sources, suites, 5, output, "all"), 1)
-            empty, failing = json.loads((output / "result.json").read_text())["suites"]
+            empty, failing = json.loads((output / "result.json").read_text())["suites_failed"]
             self.assertNotEqual(empty["exit_code"], 0)
             self.assertNotEqual(failing["exit_code"], 0)
             self.assertIn("No unittest cases discovered", (output / empty["log"]).read_text())
@@ -153,6 +152,8 @@ class Example(unittest.TestCase):
             self.assertIn("exit 7", errors.getvalue())
             self.assertIn("timeout after 1s", errors.getvalue())
             self.assertIn("1/3 passed", output.getvalue())
+            self.assertEqual({path.name for path in (root / "results").glob("*.log")},
+                             {"00-failed.log", "01-timeout.log"})
 
     def test_inherited_optimization_cannot_disable_control_assertions(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -171,9 +172,8 @@ class Example(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as errors:
                 self.assertEqual(check_tools.run(root, ["failed.py"], [("failed.py", "--self-test")], 5, output, "all"), 1)
             report = json.loads((output / "result.json").read_text())
-            self.assertEqual(report["status"], "failed")
             self.assertEqual(report["syntax"]["failures"], [])
-            result = report["suites"][0]
+            result = report["suites_failed"][0]
             self.assertEqual(result["exit_code"], 9)
             self.assertEqual(result["failure"], "exit 9")
             self.assertIn("child diagnostic", (output / result["log"]).read_text())

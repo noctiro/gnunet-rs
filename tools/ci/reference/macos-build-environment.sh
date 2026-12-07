@@ -20,5 +20,6 @@ for name in "${libraries[@]}"; do
     ldflags="${ldflags:+$ldflags }-L$prefix/lib"
 done
 printf '%s\n' "$(brew --prefix gettext)/bin" >> "$GITHUB_PATH"
-printf 'REFERENCE_PKG_CONFIG_PATH=%s\nREFERENCE_CPPFLAGS=%s\nREFERENCE_LDFLAGS=%s\n' \
-    "$pkg_config_path" "$cppflags" "$ldflags" >> "$GITHUB_ENV"
+# Keep Unix socket paths short without passing /tmp's symlink to the harness.
+printf '%s\n' 'TMPDIR=/private/tmp' "REFERENCE_PKG_CONFIG_PATH=$pkg_config_path" \
+    "REFERENCE_CPPFLAGS=$cppflags" "REFERENCE_LDFLAGS=$ldflags" >> "$GITHUB_ENV"

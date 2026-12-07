@@ -31,7 +31,7 @@ def assemble(root, source, rust_build, run, output, selection, replay):
     root = root.resolve()
     review = load_review(selection, source)
     inputs = review.implementation_inputs()
-    tracked = gate.tracked_inputs(source) if source is not None else None
+    tracked = review.pinned_inputs(source)
     receipt = {"kind": "external-boundary-receipt", **selection.identity, "result": "pass",
                "implementation_inputs": inputs, "observation": regular_ref(run, root), "artifacts": []}
     artifacts = peer.Artifacts(root, receipt)
@@ -47,7 +47,7 @@ def assemble(root, source, rust_build, run, output, selection, replay):
     receipt.update(processes=processes, build=build_provenance(root, rust_record, requirements),
                    artifacts=[{"path": name, "sha256": digest} for name, digest in sorted(artifacts.by_path.items())])
     peer.validate_build(artifacts, receipt, requirements)
-    peer.require(review.implementation_inputs() == inputs and (source is None or gate.tracked_inputs(source) == tracked),
+    peer.require(review.implementation_inputs() == inputs and review.pinned_inputs(source) == tracked,
                  "sources changed while assembling peer evidence")
     return export(root, output, [(receipt, review)], record_prefix=f"peer-{selection.transport}-ipv{selection.family}")
 

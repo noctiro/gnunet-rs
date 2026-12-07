@@ -115,9 +115,11 @@ def require_result(directory, direction, row, report, images):
             or type(uid) is not int or uid <= 0 or row["owned_runtime_removed"] is not True
             or participants.keys() != delegation.PARTICIPANTS
             or set(network) != {"parent_netns", "netns"} or network["parent_netns"] == network["netns"]
-            or any(type(value) is not int or value <= 0 for value in network.values())
-            or row["linux_image_capture"] != {"status": "matched", "matched": actors, "unobserved_one_shot": shots}):
+            or any(type(value) is not int or value <= 0 for value in network.values())):
         raise ValueError("wrong owned private GNS delegation runtime")
+    if images is not None and row.get("linux_image_capture") != {
+            "status": "matched", "matched": actors, "unobserved_one_shot": shots}:
+        raise ValueError("wrong private GNS delegation image capture")
     configs = row["configurations"]
     checks = {check["name"]: check for check in row["checks"]}
     if (len(checks) != len(row["checks"]) or not all(check["passed"] is True for check in checks.values())
@@ -185,10 +187,12 @@ def require_result(directory, direction, row, report, images):
                                                        "deferred_signals", "inherited_fds", "stdin"))):
             raise ValueError("invalid private GNS delegation process: " + name)
         if daemon:
-            before, after = (command[phase] for phase in local.IMAGE_PHASES)
-            if (checks[name + "-owns-listener"]["observation"] != {"pid": pids[name], "uid": uid}
-                    or before != after or before["argv"] != argv):
+            if checks[name + "-owns-listener"]["observation"] != {"pid": pids[name], "uid": uid}:
                 raise ValueError("changed private GNS delegation daemon: " + name)
-            images.require_snapshot(before, participant)
+            if images is not None:
+                before, after = (command[phase] for phase in local.IMAGE_PHASES)
+                if before != after or before["argv"] != argv:
+                    raise ValueError("changed private GNS delegation daemon image: " + name)
+                images.require_snapshot(before, participant)
         elif answer is not None and transcripts[name] != answer:
             raise ValueError("wrong exact private GNS delegation answer: " + name)

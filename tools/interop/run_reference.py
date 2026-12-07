@@ -291,7 +291,7 @@ def statistics_checks(path, binary_sha256):
         expected = 0 if case["case"] in {"get", "set"} else 1
         if case.get("passed") is not True or case.get("c_exit_code") != 0 or case.get("rust_exit_code") != expected or case.get("socket_removed") is not True or case.get("c_reference_validator_checks") != 4:
             raise ValueError("statistics component case lacks actual success/failure/cleanup evidence")
-    if report["rust"]["sha256"] != binary_sha256 or report["rust"].get("snapshot_unchanged") is not True or report["upstream"].get("inputs_unchanged") is not True or report["upstream"]["revision"] != REVISION:
+    if report["rust"]["sha256"] != binary_sha256 or report["rust"].get("input_unchanged") is not True or report["upstream"].get("inputs_unchanged") is not True or report["upstream"]["revision"] != REVISION:
         raise ValueError("statistics component inputs changed or are not bound to this run")
     return len(cases)
 

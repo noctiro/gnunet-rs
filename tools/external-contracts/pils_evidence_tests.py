@@ -1,6 +1,7 @@
 """Controls for PILS direction and frozen actor provenance."""
 
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 import tempfile
 import unittest
@@ -8,19 +9,31 @@ import unittest
 import release
 import pils_evidence as pils
 from reference.daemon_compare.identity import write_peer_config
-from reviewed_slot import ReviewedSlot
+from reviewed_slot import ReviewedCatalog, ReviewedSlot
 
 
 class PilsEvidence(unittest.TestCase):
     def test_catalog_requires_four_distinct_slots(self):
+        digests = set()
         for direction in pils.DIRECTIONS:
             slot = ReviewedSlot.load(pils.CASE, pils.PROFILE, pils.ADAPTER, direction)
-            pinned = slot.binding()
-            signed = slot.binding(slot.published_reference["version"])
-            self.assertNotEqual(pinned, signed)
+            pinned = slot.binding_digest()
+            signed = slot.binding_digest(slot.published_reference["version"])
+            digests.update((pinned, signed))
             self.assertIn("adapters/pils-std/examples/pils-client.rs", slot.implementation_inputs())
             with self.assertRaises(release.Invalid):
-                slot.binding("0.0.0")
+                slot.binding_digest("0.0.0")
+        self.assertEqual(len(digests), 4)
+
+    def test_package_only_review_cannot_bind_a_git_receipt(self):
+        catalog = ReviewedCatalog.load()
+        published = [row for row in catalog.cases[pils.CASE]["evidence_slots"] if "published_release" in row]
+        case = dict(catalog.cases[pils.CASE], evidence_slots=published)
+        catalog = replace(catalog, cases={pils.CASE: case})
+        slot = catalog.slot(pils.CASE, pils.PROFILE, pils.ADAPTER, "C-to-Rust")
+        release.digest(slot.binding_digest(catalog.published_reference["version"]))
+        with self.assertRaisesRegex(release.Invalid, "unreviewed evidence slot"):
+            slot.binding_digest()
 
     def test_private_unix_configuration_excludes_a_tcp_service(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -31,6 +44,8 @@ class PilsEvidence(unittest.TestCase):
             pils.check_configuration(raw, runtime)
             with self.assertRaisesRegex(ValueError, "private PILS configuration"):
                 pils.check_configuration(raw.replace(b"PORT = 0", b"PORT = 1234"), runtime)
+            with self.assertRaisesRegex(ValueError, "private PILS configuration"):
+                pils.check_configuration(raw.replace(b"HOSTNAME = localhost\n", b""), runtime)
 
     def test_mapped_c_library_is_not_a_rust_data_plane(self):
         stem = pils.UTIL_LIBRARY[1]

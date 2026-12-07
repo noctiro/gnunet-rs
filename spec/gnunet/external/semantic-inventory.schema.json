@@ -247,10 +247,6 @@
           },
           "review_state": {
             "const": "draft"
-          },
-          "unknown_obligation": {
-            "minLength": 1,
-            "type": "string"
           }
         },
         "required": [
@@ -258,8 +254,7 @@
           "number",
           "review_state",
           "proposed_boundary",
-          "operations",
-          "unknown_obligation"
+          "operations"
         ],
         "type": "object"
       },

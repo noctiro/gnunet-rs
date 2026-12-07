@@ -184,6 +184,9 @@ class ReferenceBuild:
         return self.path.read_bytes() == self.raw
 
     def source_unchanged(self):
+        if self.receipt["kind"] == PUBLISHED_BUILD:
+            source = Path(self.receipt["source"])
+            return published_source.source_unchanged(source, self.receipt["published_inputs"], self.upstream)
         return recorded_source_state(self.receipt) == self.upstream
 
     def artifacts_unchanged(self):

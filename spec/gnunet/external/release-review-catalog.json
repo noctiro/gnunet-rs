@@ -1,7 +1,7 @@
 {
   "schema": 2,
   "kind": "external-release-review-catalog",
-  "stage2_lock_sha256": "ea677c0f0557e108908b8e5bf0506230eb59c43e3fd8babc54c679f4614d4af8",
+  "release_lock_sha256": "7600aadc4db69fd1fdc4fcae9323e83971f2d32289414febc1bfe7b6b8bf1e74",
   "reference_revision": "346358e26d4dcc2dc4f51bef5d52dca29c7d8165",
   "published_reference": {
     "kind": "signed-gnu-release",
@@ -1363,17 +1363,12 @@
         "tools/ci/reference/results.py",
         "tools/ci/reference/retained_linux_images.py",
         "tools/ci/reference/rust_evidence.py",
-        "tools/ci/reference/test_dht_peer_result.py",
-        "tools/ci/reference/test_dht_sqlite_result.py",
-        "tools/ci/reference/test_release_evidence.py",
         "tools/ci/reference/with-private-network.sh",
         "tools/external-contracts/dht_evidence.py",
         "tools/external-contracts/dht_peer_evidence.py",
-        "tools/external-contracts/dht_peer_evidence_tests.py",
         "tools/external-contracts/dht_peer_receipt.py",
         "tools/external-contracts/dht_receipt.py",
         "tools/external-contracts/dht_sqlite_evidence.py",
-        "tools/external-contracts/dht_sqlite_evidence_tests.py",
         "tools/external-contracts/dht_sqlite_receipt.py",
         "tools/external-contracts/resolver_forward_hosts.py",
         "tools/external-contracts/reviewed_slot.py",
@@ -1401,7 +1396,6 @@
         "tools/reference/published_source.py",
         "tools/reference/requirements-build.txt",
         "tools/reference/source_fingerprint.py",
-        "tools/reference/test_dht_peer_offer.py",
         "tools/rust_build/artifacts.py"
       ],
       "directories": [
@@ -2257,6 +2251,7 @@
           "crates/gnunet-wire/Cargo.toml",
           "rust-toolchain.toml",
           "spec/gnunet/compatibility-policy.json",
+          "tools/external-contracts/reviewed_slot.py",
           "tools/external-contracts/statistics_watch_receipt.py",
           "tools/reference/build_reference.py",
           "tools/reference/build_targets.py",
@@ -2327,6 +2322,7 @@
           "crates/gnunet-wire/Cargo.toml",
           "rust-toolchain.toml",
           "spec/gnunet/compatibility-policy.json",
+          "tools/external-contracts/reviewed_slot.py",
           "tools/external-contracts/statistics_watch_receipt.py",
           "tools/reference/build_reference.py",
           "tools/reference/build_targets.py",
@@ -2393,6 +2389,7 @@
           "crates/gnunet-wire/Cargo.toml",
           "rust-toolchain.toml",
           "spec/gnunet/compatibility-policy.json",
+          "tools/external-contracts/reviewed_slot.py",
           "tools/external-contracts/statistics_persistence.py",
           "tools/external-contracts/statistics_persistence_receipt.py",
           "tools/external-contracts/statistics_watch_receipt.py",
@@ -2526,6 +2523,7 @@
           "tools/reference/layout.py",
           "tools/reference/linux_exec_trace.py",
           "tools/reference/linux_image_contract.py",
+          "tools/reference/linux_image_mappings.py",
           "tools/reference/linux_images.py",
           "tools/reference/policy.py",
           "tools/reference/published_source.py",
@@ -4649,48 +4647,39 @@
     {
       "id": "statistics-watch-initial-linux",
       "script": "tools/external-contracts/statistics_watch_initial.py",
-      "sha256": "3b512e72955801dcfcd17dacd4c6e08a52fc2bf0efd8b1e87000d54279a55a75",
       "review": "Check the private Linux configuration, independent persistent SET fixture, version-bound C build and Rust actor, process images, initial numeric output and normal retirement. The signed archive contains the reviewed STATISTICS source bytes."
     },
     {
       "id": "statistics-persistence-linux",
       "script": "tools/external-contracts/statistics_persistence.py",
-      "sha256": "d231c0cb4d37e92f88b403a4f89737dcf1eee3895fb88459021f96cb6bc3324e",
       "support": {
-        "path": "tools/external-contracts/statistics_watch_initial.py",
-        "sha256": "3b512e72955801dcfcd17dacd4c6e08a52fc2bf0efd8b1e87000d54279a55a75"
+        "path": "tools/external-contracts/statistics_watch_initial.py"
       },
       "review": "Check production daemon images, normal exits, private configurations, socket peer credentials, SET and GET exchanges and exact equality of the shutdown dump and the separately retained reader input. The signed archive contains the reviewed STATISTICS source bytes."
     },
     {
       "id": "resolver-forward-hosts-linux",
       "script": "tools/external-contracts/resolver_forward_hosts.py",
-      "sha256": "08a3c032d47c346b30607d996e379d04470bc8aeca5ba321a7b369f02d04484e",
       "support": {
-        "path": "tools/external-contracts/statistics_watch_initial.py",
-        "sha256": "3b512e72955801dcfcd17dacd4c6e08a52fc2bf0efd8b1e87000d54279a55a75"
+        "path": "tools/external-contracts/statistics_watch_initial.py"
       },
       "review": "Check the private loopback namespace, retained hosts fixture, official C and native Rust builds, original client Unix sockets and peer credentials, separate live image observations, client output and normal service retirement."
     },
     {
       "id": "resolver-reverse-ptr-linux",
       "script": "tools/external-contracts/resolver_reverse_ptr_evidence.py",
-      "sha256": "b3ecae52a23d9731c1b3f417d35d2fae823451c44d9255f484aa7c40062b9c62",
       "support": [
         {
           "module": "statistics_watch_initial",
-          "path": "tools/external-contracts/statistics_watch_initial.py",
-          "sha256": "3b512e72955801dcfcd17dacd4c6e08a52fc2bf0efd8b1e87000d54279a55a75"
+          "path": "tools/external-contracts/statistics_watch_initial.py"
         },
         {
           "module": "resolver_forward_hosts",
-          "path": "tools/external-contracts/resolver_forward_hosts.py",
-          "sha256": "08a3c032d47c346b30607d996e379d04470bc8aeca5ba321a7b369f02d04484e"
+          "path": "tools/external-contracts/resolver_forward_hosts.py"
         },
         {
           "module": "resolver_ptr_contract",
-          "path": "tools/external-contracts/resolver_ptr_contract.py",
-          "sha256": "16b74c3fef3c8b767b002a719dc689b8741af6c76778d7f558e4d20dac84e61b"
+          "path": "tools/external-contracts/resolver_ptr_contract.py"
         }
       ],
       "review": "Check original client Unix sockets and actor build and image provenance, a stable private loopback namespace and pinned nameserver, the exact IPv4 and IPv6 PTR exchanges, client output, and normal retirement."
@@ -4698,32 +4687,30 @@
     {
       "id": "fs-directory-scanner-linux",
       "script": "tools/external-contracts/fs_directory_scanner_evidence.py",
-      "sha256": "b6b77f7340cddfd9d2ff0ccb214ff63c96fbd6879ea56be4fe3ad4663ee4d4df",
       "support": [
         {
           "module": "statistics_watch_initial",
-          "path": "tools/external-contracts/statistics_watch_initial.py",
-          "sha256": "3b512e72955801dcfcd17dacd4c6e08a52fc2bf0efd8b1e87000d54279a55a75"
+          "path": "tools/external-contracts/statistics_watch_initial.py"
         },
         {
           "module": "reference.layout",
-          "path": "tools/reference/layout.py",
-          "sha256": "0e73487e256f44b2217cf951bb9769c490a0483b5469406053f4399c3b89db0a"
+          "path": "tools/reference/layout.py"
         },
         {
           "module": "reference.linux_image_contract",
-          "path": "tools/reference/linux_image_contract.py",
-          "sha256": "12f70389e4537049b162aaafa39cac10b299fcb83cc440f63d1b83120f38b745"
+          "path": "tools/reference/linux_image_contract.py"
+        },
+        {
+          "module": "reference.linux_image_mappings",
+          "path": "tools/reference/linux_image_mappings.py"
         },
         {
           "module": "reference.daemon_compare.fs_scan_contract",
-          "path": "tools/reference/daemon_compare/fs_scan_contract.py",
-          "sha256": "9003cf1bd30f86738a72f9d49a3e8260e2b00fe34e76d1f300e5ebf516ea20d4"
+          "path": "tools/reference/daemon_compare/fs_scan_contract.py"
         },
         {
           "module": "fs_scan_result",
-          "path": "tools/ci/reference/fs_scan_result.py",
-          "sha256": "ab445cc92db564a9c12e496b57aefe047fcfdb111dcc9de7944d159ca64c8bf7"
+          "path": "tools/ci/reference/fs_scan_result.py"
         }
       ],
       "review": "Verify the official C and Rust builds, original Linux process images and mapped libraries, caller-owned helper retirement, and the original scanner output for the four normal fixture scans. Helper termination is checked in the paired kernel trace. Depth/error and other negative diagnostics do not earn credit for this case."
@@ -4731,27 +4718,22 @@
     {
       "id": "fs-publication-metadata-linux",
       "script": "tools/external-contracts/fs_publication_metadata_evidence.py",
-      "sha256": "84ec0d5bd26e0f5fe5a7832ea13a1a1fb943f5d99c3432420cfce71301447c78",
       "support": [
         {
           "module": "statistics_watch_initial",
-          "path": "tools/external-contracts/statistics_watch_initial.py",
-          "sha256": "3b512e72955801dcfcd17dacd4c6e08a52fc2bf0efd8b1e87000d54279a55a75"
+          "path": "tools/external-contracts/statistics_watch_initial.py"
         },
         {
           "module": "resolver_forward_hosts",
-          "path": "tools/external-contracts/resolver_forward_hosts.py",
-          "sha256": "08a3c032d47c346b30607d996e379d04470bc8aeca5ba321a7b369f02d04484e"
+          "path": "tools/external-contracts/resolver_forward_hosts.py"
         },
         {
           "module": "reference.layout",
-          "path": "tools/reference/layout.py",
-          "sha256": "0e73487e256f44b2217cf951bb9769c490a0483b5469406053f4399c3b89db0a"
+          "path": "tools/reference/layout.py"
         },
         {
           "module": "reference.daemon_compare.fs_metadata_contract",
-          "path": "tools/reference/daemon_compare/fs_metadata_contract.py",
-          "sha256": "c8e04586af0f040281103b3590e6c6d540a57d9110c488e4e93c310d6e377318"
+          "path": "tools/reference/daemon_compare/fs_metadata_contract.py"
         }
       ],
       "review": "Verify the version-bound official C and native Rust builds, private Unix endpoints and peer credentials, executable and library images, authenticated KSK and SKS metadata readback, and normal actor exits and service retirement."
@@ -4759,32 +4741,26 @@
     {
       "id": "core-local-self-linux",
       "script": "tools/external-contracts/core_self_evidence.py",
-      "sha256": "4e68be922e1e38e86b5b25a508409cb88a562ce57bf87612b061c4f34467c679",
       "support": [
         {
           "module": "statistics_watch_initial",
-          "path": "tools/external-contracts/statistics_watch_initial.py",
-          "sha256": "3b512e72955801dcfcd17dacd4c6e08a52fc2bf0efd8b1e87000d54279a55a75"
+          "path": "tools/external-contracts/statistics_watch_initial.py"
         },
         {
           "module": "resolver_forward_hosts",
-          "path": "tools/external-contracts/resolver_forward_hosts.py",
-          "sha256": "08a3c032d47c346b30607d996e379d04470bc8aeca5ba321a7b369f02d04484e"
+          "path": "tools/external-contracts/resolver_forward_hosts.py"
         },
         {
           "module": "reference.layout",
-          "path": "tools/reference/layout.py",
-          "sha256": "0e73487e256f44b2217cf951bb9769c490a0483b5469406053f4399c3b89db0a"
+          "path": "tools/reference/layout.py"
         },
         {
           "module": "reference.daemon_compare.base32",
-          "path": "tools/reference/daemon_compare/base32.py",
-          "sha256": "feaf3813bacc389817bba2de5961c4f13064b44b60fbfc7b6b8a25cfe335d950"
+          "path": "tools/reference/daemon_compare/base32.py"
         },
         {
           "module": "reference.daemon_compare.identity",
-          "path": "tools/reference/daemon_compare/identity.py",
-          "sha256": "0e868d2f3265e05245766bc9392939630ba5fbee705d7450c820ee4b352bcb81"
+          "path": "tools/reference/daemon_compare/identity.py"
         }
       ],
       "review": "Verify the normal C and Rust actors, their builds, the original private Unix listeners and active PILS identity, process images at both checkpoints, exact self delivery and empty monitor terminator, normal exits and runtime cleanup. The short-lived identity query supplies a cross-check and earns no live image credit."
@@ -4792,37 +4768,30 @@
     {
       "id": "arm-explicit-lifecycle-linux",
       "script": "tools/external-contracts/arm_lifecycle_evidence.py",
-      "sha256": "6e57ee7809d0b784bb06a874c9b8bc658f86e0fcfef79e3d4b725a417f889618",
       "support": [
         {
           "module": "statistics_watch_initial",
-          "path": "tools/external-contracts/statistics_watch_initial.py",
-          "sha256": "3b512e72955801dcfcd17dacd4c6e08a52fc2bf0efd8b1e87000d54279a55a75"
+          "path": "tools/external-contracts/statistics_watch_initial.py"
         },
         {
           "module": "resolver_forward_hosts",
-          "path": "tools/external-contracts/resolver_forward_hosts.py",
-          "sha256": "08a3c032d47c346b30607d996e379d04470bc8aeca5ba321a7b369f02d04484e"
+          "path": "tools/external-contracts/resolver_forward_hosts.py"
         },
         {
           "module": "reference.daemon_compare.arm_contract",
-          "path": "tools/reference/daemon_compare/arm_contract.py",
-          "sha256": "356aa374c0f78f530bd95c939ebadefe4fe2f6e7911538192f7246c13ccc0360"
+          "path": "tools/reference/daemon_compare/arm_contract.py"
         },
         {
           "module": "reference.layout",
-          "path": "tools/reference/layout.py",
-          "sha256": "0e73487e256f44b2217cf951bb9769c490a0483b5469406053f4399c3b89db0a"
+          "path": "tools/reference/layout.py"
         },
         {
           "module": "reference.statistics_storage_probe",
-          "path": "tools/reference/statistics_storage_probe.py",
-          "sha256": "884566da243c9e071eb2db22fbd9e76b5cdf61efec39d46f0a1c3f3817e3c0ba"
+          "path": "tools/reference/statistics_storage_probe.py"
         },
         {
           "module": "arm_lifecycle_build",
-          "path": "tools/external-contracts/arm_lifecycle_build.py",
-          "sha256": "4f64bc32b8c218480495fd4a74420e6f8de72eadae7953f323283f6638578a45"
+          "path": "tools/external-contracts/arm_lifecycle_build.py"
         }
       ],
       "review": "Verify original C and Rust build records, private listeners and peer credentials, live manager and child images at both checkpoints, CLI command results, pidfd-observed child retirement, normal manager exit and exact STATISTICS readbacks. No child exit status or live one-shot/helper image is inferred."
@@ -4830,47 +4799,38 @@
     {
       "id": "arm-activation-linux",
       "script": "tools/external-contracts/arm_activation_evidence.py",
-      "sha256": "3d3a9282f7656e32336e91af276cc3d7866abe7f935b8bd324ca7883f7fc4b09",
       "support": [
         {
           "module": "statistics_watch_initial",
-          "path": "tools/external-contracts/statistics_watch_initial.py",
-          "sha256": "3b512e72955801dcfcd17dacd4c6e08a52fc2bf0efd8b1e87000d54279a55a75"
+          "path": "tools/external-contracts/statistics_watch_initial.py"
         },
         {
           "module": "resolver_forward_hosts",
-          "path": "tools/external-contracts/resolver_forward_hosts.py",
-          "sha256": "08a3c032d47c346b30607d996e379d04470bc8aeca5ba321a7b369f02d04484e"
+          "path": "tools/external-contracts/resolver_forward_hosts.py"
         },
         {
           "module": "reference.daemon_compare.arm_contract",
-          "path": "tools/reference/daemon_compare/arm_contract.py",
-          "sha256": "356aa374c0f78f530bd95c939ebadefe4fe2f6e7911538192f7246c13ccc0360"
+          "path": "tools/reference/daemon_compare/arm_contract.py"
         },
         {
           "module": "reference.layout",
-          "path": "tools/reference/layout.py",
-          "sha256": "0e73487e256f44b2217cf951bb9769c490a0483b5469406053f4399c3b89db0a"
+          "path": "tools/reference/layout.py"
         },
         {
           "module": "reference.statistics_storage_probe",
-          "path": "tools/reference/statistics_storage_probe.py",
-          "sha256": "884566da243c9e071eb2db22fbd9e76b5cdf61efec39d46f0a1c3f3817e3c0ba"
+          "path": "tools/reference/statistics_storage_probe.py"
         },
         {
           "module": "arm_lifecycle_build",
-          "path": "tools/external-contracts/arm_lifecycle_build.py",
-          "sha256": "4f64bc32b8c218480495fd4a74420e6f8de72eadae7953f323283f6638578a45"
+          "path": "tools/external-contracts/arm_lifecycle_build.py"
         },
         {
           "module": "arm_lifecycle_evidence",
-          "path": "tools/external-contracts/arm_lifecycle_evidence.py",
-          "sha256": "6e57ee7809d0b784bb06a874c9b8bc658f86e0fcfef79e3d4b725a417f889618"
+          "path": "tools/external-contracts/arm_lifecycle_evidence.py"
         },
         {
           "module": "reference.daemon_compare.arm_activation_contract",
-          "path": "tools/reference/daemon_compare/arm_activation_contract.py",
-          "sha256": "547b89f5a0a6b71a8950d269a773ae2045f695142737d350b1d4b89bf3327b1a"
+          "path": "tools/reference/daemon_compare/arm_activation_contract.py"
         }
       ],
       "review": "Verify the private -c configuration, dormant ARM listener without a probing connection, the opposite implementation's first STATISTICS request, and the same Linux listening inode in the direct managed child. Bind native builds and manager/child mappings, then verify normal manager exits, pidfd-observed child retirement, socket cleanup and persistent readback after both processes restart. One-shot client and helper images, child wait status and non-Linux deployment are outside this case."
@@ -4878,37 +4838,30 @@
     {
       "id": "pils-operations-linux",
       "script": "tools/external-contracts/pils_evidence.py",
-      "sha256": "48f287109335dcc1179ff9080e47b3f81fa1b9a914d281128d0cd2ed29b2fcef",
       "support": [
         {
           "module": "statistics_watch_initial",
-          "path": "tools/external-contracts/statistics_watch_initial.py",
-          "sha256": "3b512e72955801dcfcd17dacd4c6e08a52fc2bf0efd8b1e87000d54279a55a75"
+          "path": "tools/external-contracts/statistics_watch_initial.py"
         },
         {
           "module": "resolver_forward_hosts",
-          "path": "tools/external-contracts/resolver_forward_hosts.py",
-          "sha256": "08a3c032d47c346b30607d996e379d04470bc8aeca5ba321a7b369f02d04484e"
+          "path": "tools/external-contracts/resolver_forward_hosts.py"
         },
         {
           "module": "reference.layout",
-          "path": "tools/reference/layout.py",
-          "sha256": "0e73487e256f44b2217cf951bb9769c490a0483b5469406053f4399c3b89db0a"
+          "path": "tools/reference/layout.py"
         },
         {
           "module": "reference.daemon_compare.base32",
-          "path": "tools/reference/daemon_compare/base32.py",
-          "sha256": "feaf3813bacc389817bba2de5961c4f13064b44b60fbfc7b6b8a25cfe335d950"
+          "path": "tools/reference/daemon_compare/base32.py"
         },
         {
           "module": "reference.daemon_compare.identity",
-          "path": "tools/reference/daemon_compare/identity.py",
-          "sha256": "0e868d2f3265e05245766bc9392939630ba5fbee705d7450c820ee4b352bcb81"
+          "path": "tools/reference/daemon_compare/identity.py"
         },
         {
           "module": "reference.daemon_compare.pils_contract",
-          "path": "tools/reference/daemon_compare/pils_contract.py",
-          "sha256": "a74ef239e94164281d4ff5384288e0a12190356c63f5207f78699ade8c5e596c"
+          "path": "tools/reference/daemon_compare/pils_contract.py"
         }
       ],
       "review": "Verify exact PILS client transcripts for both address families, listener and process lifecycles, observed Linux executable and library images, native Rust builds, and the independently identified C build and public API probe. This IPC case does not cover peer reachability, transport identity replacement or renewal after idle HELLO expiry."
@@ -4916,32 +4869,26 @@
     {
       "id": "datastore-sqlite-backup-linux",
       "script": "tools/external-contracts/datastore_evidence.py",
-      "sha256": "3e3d39ce7e554f2e52442226ebe0b7aec62bc5477f3ceaa1c1687296fc142cb3",
       "support": [
         {
           "module": "statistics_watch_initial",
-          "path": "tools/external-contracts/statistics_watch_initial.py",
-          "sha256": "3b512e72955801dcfcd17dacd4c6e08a52fc2bf0efd8b1e87000d54279a55a75"
+          "path": "tools/external-contracts/statistics_watch_initial.py"
         },
         {
           "module": "resolver_forward_hosts",
-          "path": "tools/external-contracts/resolver_forward_hosts.py",
-          "sha256": "08a3c032d47c346b30607d996e379d04470bc8aeca5ba321a7b369f02d04484e"
+          "path": "tools/external-contracts/resolver_forward_hosts.py"
         },
         {
           "module": "reference.layout",
-          "path": "tools/reference/layout.py",
-          "sha256": "0e73487e256f44b2217cf951bb9769c490a0483b5469406053f4399c3b89db0a"
+          "path": "tools/reference/layout.py"
         },
         {
           "module": "reference.daemon_compare.datastore_contract",
-          "path": "tools/reference/daemon_compare/datastore_contract.py",
-          "sha256": "dc36fb1611cb2a30faa5ceec9b28bdb0afa58cbe34b605d47914b8249438b18d"
+          "path": "tools/reference/daemon_compare/datastore_contract.py"
         },
         {
           "module": "datastore_build",
-          "path": "tools/external-contracts/datastore_build.py",
-          "sha256": "0bdf33b5601b6c663e4266898988278d48445b5ab950cdd49f38b825a7b35cf0"
+          "path": "tools/external-contracts/datastore_build.py"
         }
       ],
       "review": "Verify installed client arguments and exits, exact backup bytes, original private listeners, graceful retirement, both service image checkpoints and the same SQLite device and inode on restart. Bind the native Rust builds and unmodified C executable and plugin inputs. One-shot client images, native database-file exchange and crash recovery remain outside this case."
@@ -4949,42 +4896,34 @@
     {
       "id": "peerstore-sqlite-recovery-linux",
       "script": "tools/external-contracts/peerstore_evidence.py",
-      "sha256": "9bc35faa2de44aa562eaaa95cc7fe24c02da53d713a105c7099e9a2c8148652f",
       "support": [
         {
           "module": "statistics_watch_initial",
-          "path": "tools/external-contracts/statistics_watch_initial.py",
-          "sha256": "3b512e72955801dcfcd17dacd4c6e08a52fc2bf0efd8b1e87000d54279a55a75"
+          "path": "tools/external-contracts/statistics_watch_initial.py"
         },
         {
           "module": "resolver_forward_hosts",
-          "path": "tools/external-contracts/resolver_forward_hosts.py",
-          "sha256": "08a3c032d47c346b30607d996e379d04470bc8aeca5ba321a7b369f02d04484e"
+          "path": "tools/external-contracts/resolver_forward_hosts.py"
         },
         {
           "module": "reference.layout",
-          "path": "tools/reference/layout.py",
-          "sha256": "0e73487e256f44b2217cf951bb9769c490a0483b5469406053f4399c3b89db0a"
+          "path": "tools/reference/layout.py"
         },
         {
           "module": "reference.daemon_compare.peerstore_contract",
-          "path": "tools/reference/daemon_compare/peerstore_contract.py",
-          "sha256": "3a54b57afe7204ff4ba2c8930d729731f6e1e1acbad8263787e98ca3bc4c28a4"
+          "path": "tools/reference/daemon_compare/peerstore_contract.py"
         },
         {
           "module": "reference.daemon_compare.sqlite_witness",
-          "path": "tools/reference/daemon_compare/sqlite_witness.py",
-          "sha256": "007fa34f64af6761997e6e182c926c3182bb61c2af58341b6e138d73202c8c1c"
+          "path": "tools/reference/daemon_compare/sqlite_witness.py"
         },
         {
           "module": "sqlite_service_build",
-          "path": "tools/external-contracts/sqlite_service_build.py",
-          "sha256": "6669b176bbe1445d8e4e495ee7c4650ac219cf7a1bb55a765d0c3287d385de04"
+          "path": "tools/external-contracts/sqlite_service_build.py"
         },
         {
           "module": "peerstore_build",
-          "path": "tools/external-contracts/peerstore_build.py",
-          "sha256": "68f53e464c67161baa58ccaa19978f7168a6c2f4baf23136eed6f3008e64fb19"
+          "path": "tools/external-contracts/peerstore_build.py"
         }
       ],
       "review": "Verify exact public API results, owned listeners, normal exits, both service image checkpoints, the original SQLite inode across restart, and native build provenance. One-shot callers are bound by their admitted binaries, build records and output. Their live mappings, cross-implementation database-file exchange and crash recovery are outside this case."
@@ -4992,42 +4931,34 @@
     {
       "id": "namecache-sqlite-recovery-linux",
       "script": "tools/external-contracts/namecache_evidence.py",
-      "sha256": "e9dfd6ebcce1fd56dd304b8b5197d1dfd541565fdce2a7a33659df08477cc510",
       "support": [
         {
           "module": "statistics_watch_initial",
-          "path": "tools/external-contracts/statistics_watch_initial.py",
-          "sha256": "3b512e72955801dcfcd17dacd4c6e08a52fc2bf0efd8b1e87000d54279a55a75"
+          "path": "tools/external-contracts/statistics_watch_initial.py"
         },
         {
           "module": "resolver_forward_hosts",
-          "path": "tools/external-contracts/resolver_forward_hosts.py",
-          "sha256": "08a3c032d47c346b30607d996e379d04470bc8aeca5ba321a7b369f02d04484e"
+          "path": "tools/external-contracts/resolver_forward_hosts.py"
         },
         {
           "module": "reference.layout",
-          "path": "tools/reference/layout.py",
-          "sha256": "0e73487e256f44b2217cf951bb9769c490a0483b5469406053f4399c3b89db0a"
+          "path": "tools/reference/layout.py"
         },
         {
           "module": "reference.daemon_compare.namecache_contract",
-          "path": "tools/reference/daemon_compare/namecache_contract.py",
-          "sha256": "e2b966c97fd32f2061527c82621a74dcd8b44828fed59f094af7ca86bd257094"
+          "path": "tools/reference/daemon_compare/namecache_contract.py"
         },
         {
           "module": "reference.daemon_compare.sqlite_witness",
-          "path": "tools/reference/daemon_compare/sqlite_witness.py",
-          "sha256": "007fa34f64af6761997e6e182c926c3182bb61c2af58341b6e138d73202c8c1c"
+          "path": "tools/reference/daemon_compare/sqlite_witness.py"
         },
         {
           "module": "sqlite_service_build",
-          "path": "tools/external-contracts/sqlite_service_build.py",
-          "sha256": "6669b176bbe1445d8e4e495ee7c4650ac219cf7a1bb55a765d0c3287d385de04"
+          "path": "tools/external-contracts/sqlite_service_build.py"
         },
         {
           "module": "namecache_build",
-          "path": "tools/external-contracts/namecache_build.py",
-          "sha256": "e1fdee6f4730d9cd08d0ac11305717570d2fd65a6263222328219a762d18bef5"
+          "path": "tools/external-contracts/namecache_build.py"
         }
       ],
       "review": "Bind the signed block fixture, exact public client results, each listener and daemon image, the opened SQLite device and inode, and the native build inputs. Corroborate C callback misses with the Rust client so a rejected block cannot count as a miss. This case covers graceful SQLite recovery; flat and PostgreSQL storage, database-file exchange, crash recovery and one-shot live mappings are separate."
@@ -5035,37 +4966,30 @@
     {
       "id": "namestore-sqlite-recovery-linux",
       "script": "tools/external-contracts/namestore_evidence.py",
-      "sha256": "b2a3bced2c785b4ea9d45d393f872f2e48f53451a7ae2962a54f75acae631aec",
       "support": [
         {
           "module": "statistics_watch_initial",
-          "path": "tools/external-contracts/statistics_watch_initial.py",
-          "sha256": "3b512e72955801dcfcd17dacd4c6e08a52fc2bf0efd8b1e87000d54279a55a75"
+          "path": "tools/external-contracts/statistics_watch_initial.py"
         },
         {
           "module": "resolver_forward_hosts",
-          "path": "tools/external-contracts/resolver_forward_hosts.py",
-          "sha256": "08a3c032d47c346b30607d996e379d04470bc8aeca5ba321a7b369f02d04484e"
+          "path": "tools/external-contracts/resolver_forward_hosts.py"
         },
         {
           "module": "reference.layout",
-          "path": "tools/reference/layout.py",
-          "sha256": "0e73487e256f44b2217cf951bb9769c490a0483b5469406053f4399c3b89db0a"
+          "path": "tools/reference/layout.py"
         },
         {
           "module": "reference.daemon_compare.namestore_contract",
-          "path": "tools/reference/daemon_compare/namestore_contract.py",
-          "sha256": "c92243071337a66902d24ee0712ba85b93abdaeb046034b36137839c0c67750f"
+          "path": "tools/reference/daemon_compare/namestore_contract.py"
         },
         {
           "module": "reference.daemon_compare.sqlite_witness",
-          "path": "tools/reference/daemon_compare/sqlite_witness.py",
-          "sha256": "007fa34f64af6761997e6e182c926c3182bb61c2af58341b6e138d73202c8c1c"
+          "path": "tools/reference/daemon_compare/sqlite_witness.py"
         },
         {
           "module": "namestore_build",
-          "path": "tools/external-contracts/namestore_build.py",
-          "sha256": "040331427e768431d92919bc0dfca350b80124922fdb7d58e6ea5ef3517780ed"
+          "path": "tools/external-contracts/namestore_build.py"
         }
       ],
       "review": "Verify native builds, private listeners and both daemon image checkpoints, exact client output and exits, and the original SQLite device and inode across graceful restart. One-shot client mappings, crash recovery, database-file exchange and GNS publication are separate cases."
@@ -5073,42 +4997,34 @@
     {
       "id": "gns-local-lookup-linux",
       "script": "tools/external-contracts/gns_local_evidence.py",
-      "sha256": "0f89c0df0ec6107968bbda27580924622933e3224732ddea7022ab3469b2a73c",
       "support": [
         {
           "module": "statistics_watch_initial",
-          "path": "tools/external-contracts/statistics_watch_initial.py",
-          "sha256": "3b512e72955801dcfcd17dacd4c6e08a52fc2bf0efd8b1e87000d54279a55a75"
+          "path": "tools/external-contracts/statistics_watch_initial.py"
         },
         {
           "module": "resolver_forward_hosts",
-          "path": "tools/external-contracts/resolver_forward_hosts.py",
-          "sha256": "08a3c032d47c346b30607d996e379d04470bc8aeca5ba321a7b369f02d04484e"
+          "path": "tools/external-contracts/resolver_forward_hosts.py"
         },
         {
           "module": "reference.layout",
-          "path": "tools/reference/layout.py",
-          "sha256": "0e73487e256f44b2217cf951bb9769c490a0483b5469406053f4399c3b89db0a"
+          "path": "tools/reference/layout.py"
         },
         {
           "module": "reference.build_targets",
-          "path": "tools/reference/build_targets.py",
-          "sha256": "f657dc7f1442f03fc2dfec36f42b37e9f5090133b50b5e3572b73119d23a2f78"
+          "path": "tools/reference/build_targets.py"
         },
         {
           "module": "reference.daemon_compare.arm_contract",
-          "path": "tools/reference/daemon_compare/arm_contract.py",
-          "sha256": "356aa374c0f78f530bd95c939ebadefe4fe2f6e7911538192f7246c13ccc0360"
+          "path": "tools/reference/daemon_compare/arm_contract.py"
         },
         {
           "module": "arm_lifecycle_build",
-          "path": "tools/external-contracts/arm_lifecycle_build.py",
-          "sha256": "4f64bc32b8c218480495fd4a74420e6f8de72eadae7953f323283f6638578a45"
+          "path": "tools/external-contracts/arm_lifecycle_build.py"
         },
         {
           "module": "reference.daemon_compare.gns_local_contract",
-          "path": "tools/reference/daemon_compare/gns_local_contract.py",
-          "sha256": "efeb808c4bfb4bb03f34baacd5e6adc58208209c768231df8c9feb8c988ae5ea"
+          "path": "tools/reference/daemon_compare/gns_local_contract.py"
         }
       ],
       "review": "Verify Linux native build inputs, original private Unix listeners and daemon images, the configured SQLite NAMECACHE, exact private NAMESTORE and local cache observations, and both opposing CLI transcripts and exits. Delegation, withdrawal, replacement, restart and peer results do not satisfy this case."
@@ -5116,42 +5032,34 @@
     {
       "id": "dht-sqlite-temporary-linux",
       "script": "tools/external-contracts/dht_sqlite_evidence.py",
-      "sha256": "4a4022f25c0917d0b61fc1b70d626853c6c6f2874e064e27213f634f6059e6cf",
       "support": [
         {
           "module": "statistics_watch_initial",
-          "path": "tools/external-contracts/statistics_watch_initial.py",
-          "sha256": "3b512e72955801dcfcd17dacd4c6e08a52fc2bf0efd8b1e87000d54279a55a75"
+          "path": "tools/external-contracts/statistics_watch_initial.py"
         },
         {
           "module": "resolver_forward_hosts",
-          "path": "tools/external-contracts/resolver_forward_hosts.py",
-          "sha256": "08a3c032d47c346b30607d996e379d04470bc8aeca5ba321a7b369f02d04484e"
+          "path": "tools/external-contracts/resolver_forward_hosts.py"
         },
         {
           "module": "reference.layout",
-          "path": "tools/reference/layout.py",
-          "sha256": "0e73487e256f44b2217cf951bb9769c490a0483b5469406053f4399c3b89db0a"
+          "path": "tools/reference/layout.py"
         },
         {
           "module": "reference.daemon_compare.dht_contract",
-          "path": "tools/reference/daemon_compare/dht_contract.py",
-          "sha256": "a3d517e047723f82cb14539b5b0fc6a71d302f24fe9ff61b12bd2e3cb61708f1"
+          "path": "tools/reference/daemon_compare/dht_contract.py"
         },
         {
           "module": "dht_evidence",
-          "path": "tools/external-contracts/dht_evidence.py",
-          "sha256": "2c486bae649594afe9b39ab2d91005d41653d748a7c2161f505d7f9debe08f0e"
+          "path": "tools/external-contracts/dht_evidence.py"
         },
         {
           "module": "campaign_artifacts",
-          "path": "tools/ci/reference/campaign_artifacts.py",
-          "sha256": "426ec2775212ef4944708fe7350f895ca6d1497e9a7dacda0fe8f38667784c59"
+          "path": "tools/ci/reference/campaign_artifacts.py"
         },
         {
           "module": "dht_sqlite_result",
-          "path": "tools/ci/reference/dht_sqlite_result.py",
-          "sha256": "58d804723921e07cde63f6a92a2e9f933ffdb2ae29656f07a3416af0a14e7439"
+          "path": "tools/ci/reference/dht_sqlite_result.py"
         }
       ],
       "review": "Verify the native builds, original private Unix listeners, daemon images and exits, retained command output, observed SQLite backing file and retirement, and same-peer exact GET and re-PUT on the restarted service. One-shot client mappings, memory SQLite, routed operations, approximate lookup and database-file exchange are outside this case."
@@ -5159,42 +5067,34 @@
     {
       "id": "dht-sqlite-memory-linux",
       "script": "tools/external-contracts/dht_sqlite_evidence.py",
-      "sha256": "4a4022f25c0917d0b61fc1b70d626853c6c6f2874e064e27213f634f6059e6cf",
       "support": [
         {
           "module": "statistics_watch_initial",
-          "path": "tools/external-contracts/statistics_watch_initial.py",
-          "sha256": "3b512e72955801dcfcd17dacd4c6e08a52fc2bf0efd8b1e87000d54279a55a75"
+          "path": "tools/external-contracts/statistics_watch_initial.py"
         },
         {
           "module": "resolver_forward_hosts",
-          "path": "tools/external-contracts/resolver_forward_hosts.py",
-          "sha256": "08a3c032d47c346b30607d996e379d04470bc8aeca5ba321a7b369f02d04484e"
+          "path": "tools/external-contracts/resolver_forward_hosts.py"
         },
         {
           "module": "reference.layout",
-          "path": "tools/reference/layout.py",
-          "sha256": "0e73487e256f44b2217cf951bb9769c490a0483b5469406053f4399c3b89db0a"
+          "path": "tools/reference/layout.py"
         },
         {
           "module": "reference.daemon_compare.dht_contract",
-          "path": "tools/reference/daemon_compare/dht_contract.py",
-          "sha256": "a3d517e047723f82cb14539b5b0fc6a71d302f24fe9ff61b12bd2e3cb61708f1"
+          "path": "tools/reference/daemon_compare/dht_contract.py"
         },
         {
           "module": "dht_evidence",
-          "path": "tools/external-contracts/dht_evidence.py",
-          "sha256": "2c486bae649594afe9b39ab2d91005d41653d748a7c2161f505d7f9debe08f0e"
+          "path": "tools/external-contracts/dht_evidence.py"
         },
         {
           "module": "campaign_artifacts",
-          "path": "tools/ci/reference/campaign_artifacts.py",
-          "sha256": "426ec2775212ef4944708fe7350f895ca6d1497e9a7dacda0fe8f38667784c59"
+          "path": "tools/ci/reference/campaign_artifacts.py"
         },
         {
           "module": "dht_sqlite_result",
-          "path": "tools/ci/reference/dht_sqlite_result.py",
-          "sha256": "58d804723921e07cde63f6a92a2e9f933ffdb2ae29656f07a3416af0a14e7439"
+          "path": "tools/ci/reference/dht_sqlite_result.py"
         }
       ],
       "review": "Verify native builds, private Unix listeners, daemon images and exits, exact command transcripts, the configured in-memory SQLite mode and live absence of a cache backing file. Bind the monitored miss and successful re-PUT to the restarted service with the original peer identity. Temporary SQLite, routed operations and approximate lookup are outside this case."
@@ -5205,167 +5105,134 @@
       "support": [
         {
           "module": "statistics_watch_initial",
-          "path": "tools/external-contracts/statistics_watch_initial.py",
-          "sha256": "3b512e72955801dcfcd17dacd4c6e08a52fc2bf0efd8b1e87000d54279a55a75"
+          "path": "tools/external-contracts/statistics_watch_initial.py"
         },
         {
           "module": "resolver_forward_hosts",
-          "path": "tools/external-contracts/resolver_forward_hosts.py",
-          "sha256": "08a3c032d47c346b30607d996e379d04470bc8aeca5ba321a7b369f02d04484e"
+          "path": "tools/external-contracts/resolver_forward_hosts.py"
         },
         {
           "module": "reference.layout",
-          "path": "tools/reference/layout.py",
-          "sha256": "0e73487e256f44b2217cf951bb9769c490a0483b5469406053f4399c3b89db0a"
+          "path": "tools/reference/layout.py"
         },
         {
           "module": "reference.daemon_compare.dht_contract",
-          "path": "tools/reference/daemon_compare/dht_contract.py",
-          "sha256": "a3d517e047723f82cb14539b5b0fc6a71d302f24fe9ff61b12bd2e3cb61708f1"
+          "path": "tools/reference/daemon_compare/dht_contract.py"
         },
         {
           "module": "dht_evidence",
-          "path": "tools/external-contracts/dht_evidence.py",
-          "sha256": "2c486bae649594afe9b39ab2d91005d41653d748a7c2161f505d7f9debe08f0e"
+          "path": "tools/external-contracts/dht_evidence.py"
         },
         {
           "module": "reference.daemon_compare.dht_observations",
-          "path": "tools/reference/daemon_compare/dht_observations.py",
-          "sha256": "649e04a71e02937a675500deb7c5d985b604a45d67b1d4a6cf4894189c0fd8c2"
+          "path": "tools/reference/daemon_compare/dht_observations.py"
         },
         {
           "module": "campaign_artifacts",
-          "path": "tools/ci/reference/campaign_artifacts.py",
-          "sha256": "426ec2775212ef4944708fe7350f895ca6d1497e9a7dacda0fe8f38667784c59"
+          "path": "tools/ci/reference/campaign_artifacts.py"
         },
         {
           "module": "dht_peer_result",
-          "path": "tools/ci/reference/dht_peer_result.py",
-          "sha256": "1a1554bd26b15112613da30bb29bd6fd8d2d9229e6e50bc00367d98bcc8abce1"
+          "path": "tools/ci/reference/dht_peer_result.py"
         },
         {
           "module": "reference.linux_image_contract",
-          "path": "tools/reference/linux_image_contract.py",
-          "sha256": "12f70389e4537049b162aaafa39cac10b299fcb83cc440f63d1b83120f38b745"
+          "path": "tools/reference/linux_image_contract.py"
         },
         {
           "module": "reference.linux_image_mappings",
-          "path": "tools/reference/linux_image_mappings.py",
-          "sha256": "acfce4e469130ebb06e693086e881b8d456b4b5c7833bc6076eb59ab62365315"
+          "path": "tools/reference/linux_image_mappings.py"
         },
         {
           "module": "retained_linux_images",
-          "path": "tools/ci/reference/retained_linux_images.py",
-          "sha256": "5295e530f2f6ceee955264d79c3d3e2fc424ec5c2861801a2bebdc5305152c20"
+          "path": "tools/ci/reference/retained_linux_images.py"
         }
       ],
-      "review": "Verify both original native builds and private Linux nodes, the original and restarted daemon images, unchanged configuration and identities, and the exact peer PUT, isolated miss, HELLO reoffer, remote GET and matching RESULT transcripts without a repeated PUT or a publisher-side local GET. Only the Rust service advertises a dialable IPv4 URL and the C service consumes it. IPv6, CORE and recorded routes are separate.",
-      "sha256": "ce8259eae15f7b0b7d0d87b7050f1f8c4be6acf2b04b29af15eb5b9a6137857c"
+      "review": "Verify both original native builds and private Linux nodes, the original and restarted daemon images, unchanged configuration and identities, and the exact peer PUT, isolated miss, HELLO reoffer, remote GET and matching RESULT transcripts without a repeated PUT or a publisher-side local GET. Only the Rust service advertises a dialable IPv4 URL and the C service consumes it. IPv6, CORE and recorded routes are separate."
     },
     {
       "id": "gns-direct-ipv4-dht-linux",
       "script": "tools/external-contracts/gns_peer_evidence.py",
-      "sha256": "ef332c739ce04c98a1f2a985691b8ece6fe6119db702b37c8f666d7dc25c9de9",
       "support": [
         {
           "module": "statistics_watch_initial",
-          "path": "tools/external-contracts/statistics_watch_initial.py",
-          "sha256": "3b512e72955801dcfcd17dacd4c6e08a52fc2bf0efd8b1e87000d54279a55a75"
+          "path": "tools/external-contracts/statistics_watch_initial.py"
         },
         {
           "module": "resolver_forward_hosts",
-          "path": "tools/external-contracts/resolver_forward_hosts.py",
-          "sha256": "08a3c032d47c346b30607d996e379d04470bc8aeca5ba321a7b369f02d04484e"
+          "path": "tools/external-contracts/resolver_forward_hosts.py"
         },
         {
           "module": "reference.layout",
-          "path": "tools/reference/layout.py",
-          "sha256": "0e73487e256f44b2217cf951bb9769c490a0483b5469406053f4399c3b89db0a"
+          "path": "tools/reference/layout.py"
         },
         {
           "module": "reference.build_targets",
-          "path": "tools/reference/build_targets.py",
-          "sha256": "f657dc7f1442f03fc2dfec36f42b37e9f5090133b50b5e3572b73119d23a2f78"
+          "path": "tools/reference/build_targets.py"
         },
         {
           "module": "reference.daemon_compare.arm_contract",
-          "path": "tools/reference/daemon_compare/arm_contract.py",
-          "sha256": "356aa374c0f78f530bd95c939ebadefe4fe2f6e7911538192f7246c13ccc0360"
+          "path": "tools/reference/daemon_compare/arm_contract.py"
         },
         {
           "module": "arm_lifecycle_build",
-          "path": "tools/external-contracts/arm_lifecycle_build.py",
-          "sha256": "4f64bc32b8c218480495fd4a74420e6f8de72eadae7953f323283f6638578a45"
+          "path": "tools/external-contracts/arm_lifecycle_build.py"
         },
         {
           "module": "reference.daemon_compare.gns_local_contract",
-          "path": "tools/reference/daemon_compare/gns_local_contract.py",
-          "sha256": "efeb808c4bfb4bb03f34baacd5e6adc58208209c768231df8c9feb8c988ae5ea"
+          "path": "tools/reference/daemon_compare/gns_local_contract.py"
         },
         {
           "module": "gns_local_evidence",
-          "path": "tools/external-contracts/gns_local_evidence.py",
-          "sha256": "0f89c0df0ec6107968bbda27580924622933e3224732ddea7022ab3469b2a73c"
+          "path": "tools/external-contracts/gns_local_evidence.py"
         },
         {
           "module": "reference.daemon_compare.dht_contract",
-          "path": "tools/reference/daemon_compare/dht_contract.py",
-          "sha256": "a3d517e047723f82cb14539b5b0fc6a71d302f24fe9ff61b12bd2e3cb61708f1"
+          "path": "tools/reference/daemon_compare/dht_contract.py"
         },
         {
           "module": "reference.daemon_compare.gns_peer_contract",
-          "path": "tools/reference/daemon_compare/gns_peer_contract.py",
-          "sha256": "13133a42156bd827d717a6038c580bd2509bd5f1cc62c030b109d9a3ea278028"
+          "path": "tools/reference/daemon_compare/gns_peer_contract.py"
         },
         {
           "module": "reference.daemon_compare.frame_relay",
-          "path": "tools/reference/daemon_compare/frame_relay.py",
-          "sha256": "33568cfefc7764776f56faa2fa6d51ec63931c211b99d6793d02dcb3991d2ae9"
+          "path": "tools/reference/daemon_compare/frame_relay.py"
         },
         {
           "module": "reference.daemon_compare.unix_credentials",
-          "path": "tools/reference/daemon_compare/unix_credentials.py",
-          "sha256": "46dc4acb67fd6969aa55fd9a9be95b600ed171f4265c58816318a98c6f123c9b"
+          "path": "tools/reference/daemon_compare/unix_credentials.py"
         },
         {
           "module": "reference.daemon_compare.linux_socket",
-          "path": "tools/reference/daemon_compare/linux_socket.py",
-          "sha256": "ca8a8b104109c0f72b343ed3e4e831dbd3bcd3915d47e2cde536199415558820"
+          "path": "tools/reference/daemon_compare/linux_socket.py"
         },
         {
           "module": "reference.daemon_compare.gns_dht_wire",
-          "path": "tools/reference/daemon_compare/gns_dht_wire.py",
-          "sha256": "bfd35a0cf70462f7dc279cc5ae2407ab231a072995638bf4ee38677fabe01efc"
+          "path": "tools/reference/daemon_compare/gns_dht_wire.py"
         },
         {
           "module": "reference.daemon_compare.gns_peer",
-          "path": "tools/reference/daemon_compare/gns_peer.py",
-          "sha256": "a07fa2aa703a267a8fe213d19ed0c98712e4ff2ebba73fb1eec43433cb913195"
+          "path": "tools/reference/daemon_compare/gns_peer.py"
         },
         {
           "module": "reference.linux_image_contract",
-          "path": "tools/reference/linux_image_contract.py",
-          "sha256": "12f70389e4537049b162aaafa39cac10b299fcb83cc440f63d1b83120f38b745"
+          "path": "tools/reference/linux_image_contract.py"
         },
         {
           "module": "reference.linux_image_mappings",
-          "path": "tools/reference/linux_image_mappings.py",
-          "sha256": "acfce4e469130ebb06e693086e881b8d456b4b5c7833bc6076eb59ab62365315"
+          "path": "tools/reference/linux_image_mappings.py"
         },
         {
           "module": "campaign_artifacts",
-          "path": "tools/ci/reference/campaign_artifacts.py",
-          "sha256": "426ec2775212ef4944708fe7350f895ca6d1497e9a7dacda0fe8f38667784c59"
+          "path": "tools/ci/reference/campaign_artifacts.py"
         },
         {
           "module": "retained_linux_images",
-          "path": "tools/ci/reference/retained_linux_images.py",
-          "sha256": "5295e530f2f6ceee955264d79c3d3e2fc424ec5c2861801a2bebdc5305152c20"
+          "path": "tools/ci/reference/retained_linux_images.py"
         },
         {
           "module": "gns_peer_result",
-          "path": "tools/ci/reference/gns_peer_result.py",
-          "sha256": "d263ecf8a31e58f17f23444fcc11872d2c9f6eca04fed8acd695453d76e4838f"
+          "path": "tools/ci/reference/gns_peer_result.py"
         }
       ],
       "review": "Replay the frozen local DHT IPC witness with kernel peer credentials, bind the original native build and each captured daemon and one-shot process image, and compare the isolated and connected lookup transcripts."
@@ -5373,57 +5240,46 @@
     {
       "id": "nat-manual-ipv4-linux",
       "script": "tools/external-contracts/nat_registration_evidence.py",
-      "sha256": "58379e58ab85a84d88456d4bb10c45d6e32f7c4a50a2a0551258a70fac4c5361",
       "support": [
         {
           "module": "statistics_watch_initial",
-          "path": "tools/external-contracts/statistics_watch_initial.py",
-          "sha256": "3b512e72955801dcfcd17dacd4c6e08a52fc2bf0efd8b1e87000d54279a55a75"
+          "path": "tools/external-contracts/statistics_watch_initial.py"
         },
         {
           "module": "resolver_forward_hosts",
-          "path": "tools/external-contracts/resolver_forward_hosts.py",
-          "sha256": "08a3c032d47c346b30607d996e379d04470bc8aeca5ba321a7b369f02d04484e"
+          "path": "tools/external-contracts/resolver_forward_hosts.py"
         },
         {
           "module": "reference.layout",
-          "path": "tools/reference/layout.py",
-          "sha256": "0e73487e256f44b2217cf951bb9769c490a0483b5469406053f4399c3b89db0a"
+          "path": "tools/reference/layout.py"
         },
         {
           "module": "reference.build_targets",
-          "path": "tools/reference/build_targets.py",
-          "sha256": "f657dc7f1442f03fc2dfec36f42b37e9f5090133b50b5e3572b73119d23a2f78"
+          "path": "tools/reference/build_targets.py"
         },
         {
           "module": "reference.daemon_compare.arm_contract",
-          "path": "tools/reference/daemon_compare/arm_contract.py",
-          "sha256": "356aa374c0f78f530bd95c939ebadefe4fe2f6e7911538192f7246c13ccc0360"
+          "path": "tools/reference/daemon_compare/arm_contract.py"
         },
         {
           "module": "arm_lifecycle_build",
-          "path": "tools/external-contracts/arm_lifecycle_build.py",
-          "sha256": "4f64bc32b8c218480495fd4a74420e6f8de72eadae7953f323283f6638578a45"
+          "path": "tools/external-contracts/arm_lifecycle_build.py"
         },
         {
           "module": "reference.linux_image_contract",
-          "path": "tools/reference/linux_image_contract.py",
-          "sha256": "12f70389e4537049b162aaafa39cac10b299fcb83cc440f63d1b83120f38b745"
+          "path": "tools/reference/linux_image_contract.py"
         },
         {
           "module": "reference.linux_image_mappings",
-          "path": "tools/reference/linux_image_mappings.py",
-          "sha256": "acfce4e469130ebb06e693086e881b8d456b4b5c7833bc6076eb59ab62365315"
+          "path": "tools/reference/linux_image_mappings.py"
         },
         {
           "module": "reference.daemon_compare.nat_contract",
-          "path": "tools/reference/daemon_compare/nat_contract.py",
-          "sha256": "3f65e5cf6216c4e3ce40ad7edd58fd6434a2300f4a3c39062316b12d2317b7ac"
+          "path": "tools/reference/daemon_compare/nat_contract.py"
         },
         {
           "module": "reference.daemon_compare.nat_observation",
-          "path": "tools/reference/daemon_compare/nat_observation.py",
-          "sha256": "0163f0ea7f67630a023d2fd7960d15c2643541d72abda6dce434c18e2a0dea11"
+          "path": "tools/reference/daemon_compare/nat_observation.py"
         }
       ],
       "review": "Check the original actor builds and live process images, the private Unix listener for each service epoch, the silent idle client, and the exact manual address add, remove and add transcript followed by normal retirement."
@@ -5431,57 +5287,46 @@
     {
       "id": "nat-manual-ipv6-linux",
       "script": "tools/external-contracts/nat_registration_evidence.py",
-      "sha256": "58379e58ab85a84d88456d4bb10c45d6e32f7c4a50a2a0551258a70fac4c5361",
       "support": [
         {
           "module": "statistics_watch_initial",
-          "path": "tools/external-contracts/statistics_watch_initial.py",
-          "sha256": "3b512e72955801dcfcd17dacd4c6e08a52fc2bf0efd8b1e87000d54279a55a75"
+          "path": "tools/external-contracts/statistics_watch_initial.py"
         },
         {
           "module": "resolver_forward_hosts",
-          "path": "tools/external-contracts/resolver_forward_hosts.py",
-          "sha256": "08a3c032d47c346b30607d996e379d04470bc8aeca5ba321a7b369f02d04484e"
+          "path": "tools/external-contracts/resolver_forward_hosts.py"
         },
         {
           "module": "reference.layout",
-          "path": "tools/reference/layout.py",
-          "sha256": "0e73487e256f44b2217cf951bb9769c490a0483b5469406053f4399c3b89db0a"
+          "path": "tools/reference/layout.py"
         },
         {
           "module": "reference.build_targets",
-          "path": "tools/reference/build_targets.py",
-          "sha256": "f657dc7f1442f03fc2dfec36f42b37e9f5090133b50b5e3572b73119d23a2f78"
+          "path": "tools/reference/build_targets.py"
         },
         {
           "module": "reference.daemon_compare.arm_contract",
-          "path": "tools/reference/daemon_compare/arm_contract.py",
-          "sha256": "356aa374c0f78f530bd95c939ebadefe4fe2f6e7911538192f7246c13ccc0360"
+          "path": "tools/reference/daemon_compare/arm_contract.py"
         },
         {
           "module": "arm_lifecycle_build",
-          "path": "tools/external-contracts/arm_lifecycle_build.py",
-          "sha256": "4f64bc32b8c218480495fd4a74420e6f8de72eadae7953f323283f6638578a45"
+          "path": "tools/external-contracts/arm_lifecycle_build.py"
         },
         {
           "module": "reference.linux_image_contract",
-          "path": "tools/reference/linux_image_contract.py",
-          "sha256": "12f70389e4537049b162aaafa39cac10b299fcb83cc440f63d1b83120f38b745"
+          "path": "tools/reference/linux_image_contract.py"
         },
         {
           "module": "reference.linux_image_mappings",
-          "path": "tools/reference/linux_image_mappings.py",
-          "sha256": "acfce4e469130ebb06e693086e881b8d456b4b5c7833bc6076eb59ab62365315"
+          "path": "tools/reference/linux_image_mappings.py"
         },
         {
           "module": "reference.daemon_compare.nat_contract",
-          "path": "tools/reference/daemon_compare/nat_contract.py",
-          "sha256": "3f65e5cf6216c4e3ce40ad7edd58fd6434a2300f4a3c39062316b12d2317b7ac"
+          "path": "tools/reference/daemon_compare/nat_contract.py"
         },
         {
           "module": "reference.daemon_compare.nat_observation",
-          "path": "tools/reference/daemon_compare/nat_observation.py",
-          "sha256": "0163f0ea7f67630a023d2fd7960d15c2643541d72abda6dce434c18e2a0dea11"
+          "path": "tools/reference/daemon_compare/nat_observation.py"
         }
       ],
       "review": "Check the original actor builds and live process images, the private Unix listener for each service epoch, the silent idle client, and the exact manual address add, remove and add transcript followed by normal retirement."
@@ -5489,97 +5334,78 @@
     {
       "id": "peer-tcp-linux",
       "script": "tools/external-contracts/peer_tcp_evidence.py",
-      "sha256": "5636ba2cf1ceab4db8cfa52b064c760c681101ef9dbe41227925b82303d726cb",
       "support": [
         {
           "module": "statistics_watch_initial",
-          "path": "tools/external-contracts/statistics_watch_initial.py",
-          "sha256": "3b512e72955801dcfcd17dacd4c6e08a52fc2bf0efd8b1e87000d54279a55a75"
+          "path": "tools/external-contracts/statistics_watch_initial.py"
         },
         {
           "module": "resolver_forward_hosts",
-          "path": "tools/external-contracts/resolver_forward_hosts.py",
-          "sha256": "08a3c032d47c346b30607d996e379d04470bc8aeca5ba321a7b369f02d04484e"
+          "path": "tools/external-contracts/resolver_forward_hosts.py"
         },
         {
           "module": "reference.layout",
-          "path": "tools/reference/layout.py",
-          "sha256": "0e73487e256f44b2217cf951bb9769c490a0483b5469406053f4399c3b89db0a"
+          "path": "tools/reference/layout.py"
         },
         {
           "module": "reference.build_targets",
-          "path": "tools/reference/build_targets.py",
-          "sha256": "f657dc7f1442f03fc2dfec36f42b37e9f5090133b50b5e3572b73119d23a2f78"
+          "path": "tools/reference/build_targets.py"
         },
         {
           "module": "reference.daemon_compare.arm_contract",
-          "path": "tools/reference/daemon_compare/arm_contract.py",
-          "sha256": "356aa374c0f78f530bd95c939ebadefe4fe2f6e7911538192f7246c13ccc0360"
+          "path": "tools/reference/daemon_compare/arm_contract.py"
         },
         {
           "module": "arm_lifecycle_build",
-          "path": "tools/external-contracts/arm_lifecycle_build.py",
-          "sha256": "4f64bc32b8c218480495fd4a74420e6f8de72eadae7953f323283f6638578a45"
+          "path": "tools/external-contracts/arm_lifecycle_build.py"
         },
         {
           "module": "reference.daemon_compare.base32",
-          "path": "tools/reference/daemon_compare/base32.py",
-          "sha256": "feaf3813bacc389817bba2de5961c4f13064b44b60fbfc7b6b8a25cfe335d950"
+          "path": "tools/reference/daemon_compare/base32.py"
         },
         {
           "module": "reference.daemon_compare.identity",
-          "path": "tools/reference/daemon_compare/identity.py",
-          "sha256": "0e868d2f3265e05245766bc9392939630ba5fbee705d7450c820ee4b352bcb81"
+          "path": "tools/reference/daemon_compare/identity.py"
         },
         {
           "module": "reference.daemon_compare.unix_credentials",
-          "path": "tools/reference/daemon_compare/unix_credentials.py",
-          "sha256": "46dc4acb67fd6969aa55fd9a9be95b600ed171f4265c58816318a98c6f123c9b"
+          "path": "tools/reference/daemon_compare/unix_credentials.py"
         },
         {
           "module": "reference.daemon_compare.linux_socket",
-          "path": "tools/reference/daemon_compare/linux_socket.py",
-          "sha256": "ca8a8b104109c0f72b343ed3e4e831dbd3bcd3915d47e2cde536199415558820"
+          "path": "tools/reference/daemon_compare/linux_socket.py"
         },
         {
           "module": "reference.daemon_compare.peer_topology",
-          "path": "tools/reference/daemon_compare/peer_topology.py",
-          "sha256": "074637f5f91e2e2e88f0d15f0d239812500fbdcf31c01643da81adbd5e85585e"
+          "path": "tools/reference/daemon_compare/peer_topology.py"
         },
         {
           "module": "reference.daemon_compare.peer_tcp_contract",
-          "path": "tools/reference/daemon_compare/peer_tcp_contract.py",
-          "sha256": "899b73bf598ce10bde35830ab216a7599fe7518a3b0060f7ea724f826ead17a7"
+          "path": "tools/reference/daemon_compare/peer_tcp_contract.py"
         },
         {
           "module": "reference.linux_image_contract",
-          "path": "tools/reference/linux_image_contract.py",
-          "sha256": "12f70389e4537049b162aaafa39cac10b299fcb83cc440f63d1b83120f38b745"
+          "path": "tools/reference/linux_image_contract.py"
         },
         {
           "module": "reference.linux_image_mappings",
-          "path": "tools/reference/linux_image_mappings.py",
-          "sha256": "acfce4e469130ebb06e693086e881b8d456b4b5c7833bc6076eb59ab62365315"
+          "path": "tools/reference/linux_image_mappings.py"
         },
         {
           "module": "campaign_artifacts",
-          "path": "tools/ci/reference/campaign_artifacts.py",
-          "sha256": "426ec2775212ef4944708fe7350f895ca6d1497e9a7dacda0fe8f38667784c59"
+          "path": "tools/ci/reference/campaign_artifacts.py"
         },
         {
           "module": "peer_tcp_result",
-          "path": "tools/ci/reference/peer_tcp_result.py",
-          "sha256": "99a29a2c5159883345db8ca28afcab2207547dfcab149abb78fe4ed00365974b"
+          "path": "tools/ci/reference/peer_tcp_result.py"
         },
         {
           "module": "retained_linux_images",
-          "path": "tools/ci/reference/retained_linux_images.py",
-          "sha256": "5295e530f2f6ceee955264d79c3d3e2fc424ec5c2861801a2bebdc5305152c20"
+          "path": "tools/ci/reference/retained_linux_images.py"
         },
         {
           "module": "direct_peer_evidence",
-          "path": "tools/external-contracts/direct_peer_evidence.py",
-          "sha256": "bce1af0cd25235f685000ace159abbd5f992de19b6813c395fbd7527c4dc95b7"
+          "path": "tools/external-contracts/direct_peer_evidence.py"
         }
       ],
       "review": "Verify normal peer binaries and builds, distinct fresh identities, the signed HELLO import, original Linux TCP listener and directed connection ownership, verified CORE delivery in both directions, stable live process images and normal retirement. The direction identifies the dialer. Fragmentation, rekey, concurrent peers and failure cases require separate evidence."
@@ -5587,97 +5413,78 @@
     {
       "id": "peer-udp-linux",
       "script": "tools/external-contracts/peer_udp_evidence.py",
-      "sha256": "57e431405120df17fd93dcf9a03c338647b4331ab89ccb74234feb233ca4373d",
       "support": [
         {
           "module": "statistics_watch_initial",
-          "path": "tools/external-contracts/statistics_watch_initial.py",
-          "sha256": "3b512e72955801dcfcd17dacd4c6e08a52fc2bf0efd8b1e87000d54279a55a75"
+          "path": "tools/external-contracts/statistics_watch_initial.py"
         },
         {
           "module": "resolver_forward_hosts",
-          "path": "tools/external-contracts/resolver_forward_hosts.py",
-          "sha256": "08a3c032d47c346b30607d996e379d04470bc8aeca5ba321a7b369f02d04484e"
+          "path": "tools/external-contracts/resolver_forward_hosts.py"
         },
         {
           "module": "reference.layout",
-          "path": "tools/reference/layout.py",
-          "sha256": "0e73487e256f44b2217cf951bb9769c490a0483b5469406053f4399c3b89db0a"
+          "path": "tools/reference/layout.py"
         },
         {
           "module": "reference.build_targets",
-          "path": "tools/reference/build_targets.py",
-          "sha256": "f657dc7f1442f03fc2dfec36f42b37e9f5090133b50b5e3572b73119d23a2f78"
+          "path": "tools/reference/build_targets.py"
         },
         {
           "module": "reference.daemon_compare.arm_contract",
-          "path": "tools/reference/daemon_compare/arm_contract.py",
-          "sha256": "356aa374c0f78f530bd95c939ebadefe4fe2f6e7911538192f7246c13ccc0360"
+          "path": "tools/reference/daemon_compare/arm_contract.py"
         },
         {
           "module": "arm_lifecycle_build",
-          "path": "tools/external-contracts/arm_lifecycle_build.py",
-          "sha256": "4f64bc32b8c218480495fd4a74420e6f8de72eadae7953f323283f6638578a45"
+          "path": "tools/external-contracts/arm_lifecycle_build.py"
         },
         {
           "module": "reference.daemon_compare.base32",
-          "path": "tools/reference/daemon_compare/base32.py",
-          "sha256": "feaf3813bacc389817bba2de5961c4f13064b44b60fbfc7b6b8a25cfe335d950"
+          "path": "tools/reference/daemon_compare/base32.py"
         },
         {
           "module": "reference.daemon_compare.identity",
-          "path": "tools/reference/daemon_compare/identity.py",
-          "sha256": "0e868d2f3265e05245766bc9392939630ba5fbee705d7450c820ee4b352bcb81"
+          "path": "tools/reference/daemon_compare/identity.py"
         },
         {
           "module": "reference.daemon_compare.unix_credentials",
-          "path": "tools/reference/daemon_compare/unix_credentials.py",
-          "sha256": "46dc4acb67fd6969aa55fd9a9be95b600ed171f4265c58816318a98c6f123c9b"
+          "path": "tools/reference/daemon_compare/unix_credentials.py"
         },
         {
           "module": "reference.daemon_compare.linux_socket",
-          "path": "tools/reference/daemon_compare/linux_socket.py",
-          "sha256": "ca8a8b104109c0f72b343ed3e4e831dbd3bcd3915d47e2cde536199415558820"
+          "path": "tools/reference/daemon_compare/linux_socket.py"
         },
         {
           "module": "reference.daemon_compare.peer_topology",
-          "path": "tools/reference/daemon_compare/peer_topology.py",
-          "sha256": "074637f5f91e2e2e88f0d15f0d239812500fbdcf31c01643da81adbd5e85585e"
+          "path": "tools/reference/daemon_compare/peer_topology.py"
         },
         {
           "module": "reference.daemon_compare.udp_sockets",
-          "path": "tools/reference/daemon_compare/udp_sockets.py",
-          "sha256": "18f21c4e1a85def30761687410450da04493a7f11c66aaf7e0022a5eee55463e"
+          "path": "tools/reference/daemon_compare/udp_sockets.py"
         },
         {
           "module": "reference.linux_image_contract",
-          "path": "tools/reference/linux_image_contract.py",
-          "sha256": "12f70389e4537049b162aaafa39cac10b299fcb83cc440f63d1b83120f38b745"
+          "path": "tools/reference/linux_image_contract.py"
         },
         {
           "module": "reference.linux_image_mappings",
-          "path": "tools/reference/linux_image_mappings.py",
-          "sha256": "acfce4e469130ebb06e693086e881b8d456b4b5c7833bc6076eb59ab62365315"
+          "path": "tools/reference/linux_image_mappings.py"
         },
         {
           "module": "campaign_artifacts",
-          "path": "tools/ci/reference/campaign_artifacts.py",
-          "sha256": "426ec2775212ef4944708fe7350f895ca6d1497e9a7dacda0fe8f38667784c59"
+          "path": "tools/ci/reference/campaign_artifacts.py"
         },
         {
           "module": "peer_udp_result",
-          "path": "tools/ci/reference/peer_udp_result.py",
-          "sha256": "f044c3a376efb27e897a769acb8dfd03c44b59021ac5c68827b63bb27971c8fb"
+          "path": "tools/ci/reference/peer_udp_result.py"
         },
         {
           "module": "retained_linux_images",
-          "path": "tools/ci/reference/retained_linux_images.py",
-          "sha256": "5295e530f2f6ceee955264d79c3d3e2fc424ec5c2861801a2bebdc5305152c20"
+          "path": "tools/ci/reference/retained_linux_images.py"
         },
         {
           "module": "direct_peer_evidence",
-          "path": "tools/external-contracts/direct_peer_evidence.py",
-          "sha256": "bce1af0cd25235f685000ace159abbd5f992de19b6813c395fbd7527c4dc95b7"
+          "path": "tools/external-contracts/direct_peer_evidence.py"
         }
       ],
       "review": "Verify normal peer builds, distinct fresh identities, signed HELLO import, original Linux UDP socket ownership and retention, bidirectional CORE delivery, stable live process images and normal retirement. The direction identifies the dialer. Loss, MTU, replay, rekey and NAT require separate evidence."
@@ -5685,77 +5492,62 @@
     {
       "id": "nat-test-direct-linux",
       "script": "tools/external-contracts/nat_test_evidence.py",
-      "sha256": "9dcafb375b74bd13523c928a8531666517c6be89410cdddab8dd448dbcaa6e49",
       "support": [
         {
           "module": "statistics_watch_initial",
-          "path": "tools/external-contracts/statistics_watch_initial.py",
-          "sha256": "3b512e72955801dcfcd17dacd4c6e08a52fc2bf0efd8b1e87000d54279a55a75"
+          "path": "tools/external-contracts/statistics_watch_initial.py"
         },
         {
           "module": "resolver_forward_hosts",
-          "path": "tools/external-contracts/resolver_forward_hosts.py",
-          "sha256": "08a3c032d47c346b30607d996e379d04470bc8aeca5ba321a7b369f02d04484e"
+          "path": "tools/external-contracts/resolver_forward_hosts.py"
         },
         {
           "module": "reference.layout",
-          "path": "tools/reference/layout.py",
-          "sha256": "0e73487e256f44b2217cf951bb9769c490a0483b5469406053f4399c3b89db0a"
+          "path": "tools/reference/layout.py"
         },
         {
           "module": "reference.build_targets",
-          "path": "tools/reference/build_targets.py",
-          "sha256": "f657dc7f1442f03fc2dfec36f42b37e9f5090133b50b5e3572b73119d23a2f78"
+          "path": "tools/reference/build_targets.py"
         },
         {
           "module": "reference.daemon_compare.arm_contract",
-          "path": "tools/reference/daemon_compare/arm_contract.py",
-          "sha256": "356aa374c0f78f530bd95c939ebadefe4fe2f6e7911538192f7246c13ccc0360"
+          "path": "tools/reference/daemon_compare/arm_contract.py"
         },
         {
           "module": "arm_lifecycle_build",
-          "path": "tools/external-contracts/arm_lifecycle_build.py",
-          "sha256": "4f64bc32b8c218480495fd4a74420e6f8de72eadae7953f323283f6638578a45"
+          "path": "tools/external-contracts/arm_lifecycle_build.py"
         },
         {
           "module": "reference.linux_image_contract",
-          "path": "tools/reference/linux_image_contract.py",
-          "sha256": "12f70389e4537049b162aaafa39cac10b299fcb83cc440f63d1b83120f38b745"
+          "path": "tools/reference/linux_image_contract.py"
         },
         {
           "module": "reference.linux_image_mappings",
-          "path": "tools/reference/linux_image_mappings.py",
-          "sha256": "acfce4e469130ebb06e693086e881b8d456b4b5c7833bc6076eb59ab62365315"
+          "path": "tools/reference/linux_image_mappings.py"
         },
         {
           "module": "reference.daemon_compare.nat_contract",
-          "path": "tools/reference/daemon_compare/nat_contract.py",
-          "sha256": "3f65e5cf6216c4e3ce40ad7edd58fd6434a2300f4a3c39062316b12d2317b7ac"
+          "path": "tools/reference/daemon_compare/nat_contract.py"
         },
         {
           "module": "reference.daemon_compare.nat_observation",
-          "path": "tools/reference/daemon_compare/nat_observation.py",
-          "sha256": "0163f0ea7f67630a023d2fd7960d15c2643541d72abda6dce434c18e2a0dea11"
+          "path": "tools/reference/daemon_compare/nat_observation.py"
         },
         {
           "module": "nat_registration_evidence",
-          "path": "tools/external-contracts/nat_registration_evidence.py",
-          "sha256": "58379e58ab85a84d88456d4bb10c45d6e32f7c4a50a2a0551258a70fac4c5361"
+          "path": "tools/external-contracts/nat_registration_evidence.py"
         },
         {
           "module": "reference.daemon_compare.nat_test_contract",
-          "path": "tools/reference/daemon_compare/nat_test_contract.py",
-          "sha256": "b5dcde51344539db7db9eb9dd05476ef36ac5dacdecb4b673d9fec8ee0d796b0"
+          "path": "tools/reference/daemon_compare/nat_test_contract.py"
         },
         {
           "module": "campaign_artifacts",
-          "path": "tools/ci/reference/campaign_artifacts.py",
-          "sha256": "426ec2775212ef4944708fe7350f895ca6d1497e9a7dacda0fe8f38667784c59"
+          "path": "tools/ci/reference/campaign_artifacts.py"
         },
         {
           "module": "nat_test_result",
-          "path": "tools/ci/reference/nat_test_result.py",
-          "sha256": "fa0a26c6e7e7c56f50794e8e3431d6978c2f7d67b06f4ad112e8d6fef05c4eef"
+          "path": "tools/ci/reference/nat_test_result.py"
         }
       ],
       "review": "Replay the selected direct challenge and natural client exit. Bind the observed Unix listener owners and both daemon image snapshots to the native Rust and original C builds. Keep the other protocol and the C client lifecycle outside this slot."

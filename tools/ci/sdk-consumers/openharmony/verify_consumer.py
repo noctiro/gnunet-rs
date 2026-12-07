@@ -4,15 +4,17 @@ import argparse
 import hashlib
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import zipfile
 from pathlib import Path
 
+from hap import verify_manifest
 from provenance import (
-    BYTECODE, CONSUMER_RECEIPT, FIXTURE, ROOT, abi_profile, checkout_revision,
-    file_identity, new_consumer_receipt, sdk_profile, sha256, source_har_inventory, write_receipt,
+    BYTECODE, CONSUMER_RECEIPT, FIXTURE, MAX_ARTIFACT_BYTES, MAX_ENTRIES, ROOT, abi_profile,
+    checkout_revision, file_identity, new_consumer_receipt, sdk_profile, write_receipt,
 )
 
 CANDIDATE_DIR = "verified"
@@ -27,24 +29,49 @@ SOURCE_FILES = (
 
 
 def verify_source_har(package):
+    """Validate the package tree without reading file contents."""
+    pending = [package]
+    files = {}
+    entries = size = 0
+    while pending:
+        for path in pending.pop().iterdir():
+            entries += 1
+            if entries > MAX_ENTRIES:
+                raise ValueError("Source HAR has too many entries")
+            info = path.lstat()
+            if stat.S_ISDIR(info.st_mode):
+                pending.append(path)
+            elif stat.S_ISREG(info.st_mode):
+                size += info.st_size
+                if size > MAX_ARTIFACT_BYTES:
+                    raise ValueError("Source HAR contents exceed the artifact size limit")
+                files[path.relative_to(package).as_posix()] = info.st_size
+            else:
+                raise ValueError(f"Expected a regular file or directory in the source HAR: {path}")
+
     for name in SOURCE_FILES:
-        asset = package / name
-        if not asset.is_file() or asset.stat().st_size == 0:
+        if not files.get(name):
             raise ValueError(f"Missing or empty source HAR file: {name}")
     expected = set(abi_profile())
-    found = {
-        file.relative_to(package).as_posix(): file
-        for file in (package / "libs").rglob("*.so")
-        if file.is_file()
-    }
-    if found.keys() != expected:
-        missing = sorted(expected - found.keys())
-        unexpected = sorted(found.keys() - expected)
+    libraries = {name for name in files if name.startswith("libs/") and name.endswith(".so")}
+    if libraries != expected:
+        missing = sorted(expected - libraries)
+        unexpected = sorted(libraries - expected)
         raise ValueError(f"Invalid source HAR native libraries: missing {missing}; unexpected {unexpected}")
-    for file in found.values():
-        if file.stat().st_size == 0:
-            raise ValueError(f"Empty source HAR native library: {file}")
-    return found
+    for name in sorted(libraries):
+        if not files[name]:
+            raise ValueError(f"Empty source HAR native library: {name}")
+    return sorted(libraries)
+
+
+def stage_source_har(package, destination):
+    libraries = verify_source_har(package)
+    shutil.copytree(package, destination, symlinks=True)
+    digests = {}
+    for name in libraries:
+        with (destination / name).open("rb") as stream:
+            digests[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+    return digests
 
 
 def stage_project(project, api):
@@ -64,6 +91,7 @@ def verify_hap(hap, source_libraries, disassembler, project):
     bytecode = project / "modules.abc"
     assembly = project / "modules.pa"
     with zipfile.ZipFile(hap) as package:
+        verify_manifest(package)
         names = package.namelist()
         packaged = [name for name in names if name.startswith("libs/") and name.endswith(".so")]
         if sorted(packaged) != sorted(source_libraries):
@@ -95,35 +123,26 @@ def verify_hap(hap, source_libraries, disassembler, project):
             name, _, module = record[1].replace("/", ".").partition(".")
             missing = {(pkg, suffix) for pkg, suffix in missing if pkg != name or not ("." + module).endswith(suffix)}
             if not missing:
-                with bytecode.open("rb") as stream:
-                    return file_identity(stream)["sha256"]
+                return bytecode
     raise ValueError(f"Consumer HAP is missing Ark bytecode records: {sorted(missing)}")
-
-
-def source_inputs(package):
-    libraries = verify_source_har(package)
-    inventory, digest = source_har_inventory(package)
-    return {name: inventory[name]["sha256"] for name in libraries}, digest
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source_har", type=Path, help="extracted directory from the OpenHarmony SDK artifact")
+    parser.add_argument("source_har", type=Path, help="generated or extracted OpenHarmony source HAR directory")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--sdk-home", type=Path, help="OpenHarmony SDK home containing its API directory")
     mode.add_argument("--check-source", action="store_true", help="check the source HAR before distribution")
-    parser.add_argument("--source-sha256", metavar="SHA256",
-                        type=sha256, help="expected source HAR tree SHA-256 from the packaging job")
+    parser.add_argument("--qualify", action="store_true", help="write a consumer receipt from a clean checkout")
     args = parser.parse_args()
     package = args.source_har.resolve()
     if args.check_source:
-        if args.source_sha256 is not None:
-            parser.error("--source-sha256 requires --sdk-home")
+        if args.qualify:
+            parser.error("--qualify requires --sdk-home")
         try:
-            _, digest = source_inputs(package)
+            verify_source_har(package)
         except (OSError, ValueError) as error:
             parser.error(str(error))
-        print(digest)
         return
 
     sdk_home = args.sdk_home.resolve()
@@ -142,13 +161,9 @@ def main():
     project = Path(tempfile.mkdtemp(prefix="consumer.", dir=work))
     print(f"OpenHarmony consumer project: {project}", file=sys.stderr)
     try:
-        revision = checkout_revision() if args.source_sha256 is not None else None
+        revision = checkout_revision() if args.qualify else None
         stage_project(project, api)
-        staged = project / "gnunet_node"
-        shutil.copytree(package, staged, symlinks=True)
-        source_libraries, digest = source_inputs(staged)
-        if args.source_sha256 is not None and digest != args.source_sha256:
-            raise ValueError("Staged source HAR differs from the packaging job")
+        source_libraries = stage_source_har(package, project / "gnunet_node")
         sdk_path = str(sdk_home).replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r")
         (project / "local.properties").write_text(f"sdk.dir={sdk_path}\n", encoding="utf-8")
         env = {**os.environ, "OHOS_BASE_SDK_HOME": str(sdk_home), "OHOS_SDK_HOME": str(sdk_home)}
@@ -168,7 +183,9 @@ def main():
             candidate = project / CANDIDATE_DIR
             candidate.mkdir()
             output = output.replace(candidate / output.name)
-            receipt = new_consumer_receipt(revision, sdk, digest, source_libraries, bytecode, output)
+            with bytecode.open("rb") as stream:
+                bytecode_sha256 = file_identity(stream)["sha256"]
+            receipt = new_consumer_receipt(revision, sdk, source_libraries, bytecode_sha256, output)
             write_receipt(candidate / CONSUMER_RECEIPT, receipt)
     except (OSError, ValueError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
         raise SystemExit(f"OpenHarmony SDK consumer failed: {error}") from error

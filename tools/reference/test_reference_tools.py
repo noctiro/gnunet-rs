@@ -29,6 +29,8 @@ from resolver_daemons import address_matches, host_queries
 import resolver_ptr
 from daemon_compare import dns_fixture, network
 from daemon_compare.processes import Harness, artifact
+import statistics_daemons
+import statistics_storage_probe
 from statistics_daemons import StatisticsHarness, read_dump
 
 
@@ -240,18 +242,40 @@ class PublishedSourceBoundaries(unittest.TestCase):
                 state = recorded_source_state(receipt)
                 self.assertEqual(state["archive_sha256"], release.archive_sha256)
                 self.assertNotIn("revision", state)
+
+                def unchanged():
+                    with patch.object(published_source, "archive_tree", side_effect=AssertionError("archive reread")):
+                        return published_source.source_unchanged(source, inputs, state)
+
+                self.assertTrue(unchanged())
                 with self.assertRaisesRegex(ValueError, "unknown official C build source"):
                     recorded_source_state(dict(receipt, kind=GIT_BUILD))
                 changed = source / ".git"
                 changed.mkdir()
+                self.assertFalse(unchanged())
                 with self.assertRaisesRegex(ValueError, "extracted release tree differs"):
                     recorded_source_state(receipt)
                 changed.rmdir()
-                (source / "meson.options").chmod(0o644)
+                options = source / "meson.options"
+                options.write_bytes(b"changed options")
+                self.assertFalse(unchanged())
+                options.write_bytes(data)
+                options.chmod(0o644)
+                self.assertFalse(unchanged())
                 with self.assertRaisesRegex(ValueError, "extracted release tree differs"):
                     recorded_source_state(receipt)
-                (source / "meson.options").chmod(0o755)
+                options.chmod(0o755)
+                self.assertTrue(unchanged())
                 self.assertEqual(recorded_source_state(receipt), state)
+                for name, info in inputs.items():
+                    with self.subTest(input=name):
+                        path = Path(info["path"])
+                        original = path.read_bytes()
+                        path.write_bytes(b"replacement")
+                        with self.assertRaisesRegex(ValueError, "published release input changed: " + name):
+                            unchanged()
+                        path.write_bytes(original)
+                self.assertTrue(unchanged())
                 Path(inputs["archive"]["path"]).write_bytes(b"replacement")
                 with self.assertRaisesRegex(ValueError, "published release input changed: archive"):
                     recorded_source_state(receipt)
@@ -281,6 +305,38 @@ class HarnessBoundaries(unittest.TestCase):
                 path.write_bytes(raw)
                 with self.assertRaises(ValueError):
                     read_dump(path)
+
+    def test_statistics_storage_reports_behavior_and_image_capture_separately(self):
+        def check_storage(harness, _actors, _runtime, report, _direction):
+            report["persistent_dumps"] = []
+            harness.check("storage-exchange", True)
+
+        for capture, coverage in ((False, "not-requested"), (True, "incomplete")):
+            with self.subTest(capture=capture), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                actor = root / "service"
+                actor.write_bytes(b"storage actor fixture")
+                reference = Mock(raw=b"{}", receipt={"kind": GIT_BUILD, "upstream": {}},
+                                 executables={"service": actor}, environment={})
+                reference.receipt_identity.return_value = {}
+                reference.source_unchanged.return_value = True
+                reference.receipt_unchanged.return_value = True
+                reference.artifacts_unchanged.return_value = True
+                args = SimpleNamespace(output=root / "result", reference=root / "reference.json",
+                                       expect_origin="pinned", rust_service=actor, normal_only=False,
+                                       watch_initial=None, storage_interchange="C-to-Rust",
+                                       capture_linux_images=capture)
+                with (patch.object(statistics_daemons.ReferenceBuild, "load", return_value=reference),
+                      patch.object(statistics_daemons, "fingerprints", return_value={}),
+                      patch.object(statistics_daemons, "Images", return_value=object()),
+                      patch.object(statistics_storage_probe, "run", side_effect=check_storage),
+                      contextlib.redirect_stdout(io.StringIO())):
+                    status = statistics_daemons.run_suite(args)
+                report = json.loads((args.output / "result.json").read_bytes())
+                self.assertEqual(report["linux_image_capture"]["status"], coverage)
+                self.assertIn({"name": "storage-exchange", "passed": True}, report["checks"])
+                self.assertEqual(report["cleanup_errors"], [])
+                self.assertEqual(status, 0, report.get("failure"))
 
     def test_failed_command_and_timeout_cannot_be_recorded_as_passed(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -427,11 +483,37 @@ class BootstrapBuildTools(unittest.TestCase):
             self.assertEqual(attempts, list(urls))
             self.assertEqual(package, {"name": "test", "url": urls[1], "archive_sha256": expected})
 
-            archive.write_bytes(b"wrong bytes")
-            successful_transfer = unittest.mock.Mock(return_value=0)
+            def transfer_wrong_bytes(*args, **kwargs):
+                archive.write_bytes(b"wrong bytes")
+                return 0
+
+            successful_transfer = unittest.mock.Mock(side_effect=transfer_wrong_bytes)
+            archive.unlink()
             with self.assertRaisesRegex(ValueError, "checksum mismatch"):
                 bootstrap_dependencies.download("test", expected, urls, archive, successful_transfer)
             successful_transfer.assert_called_once()
+            self.assertFalse(archive.exists())
+
+    def test_cached_archives_are_verified_before_use_and_replaced_if_corrupt(self):
+        url = "https://primary.invalid/archive"
+        with tempfile.TemporaryDirectory() as folder:
+            archive = Path(folder) / "source.tar.gz"
+            archive.write_bytes(b"pinned bytes")
+            expected = bootstrap_dependencies.digest(archive)
+
+            def transfer(*args, **kwargs):
+                self.assertFalse(archive.exists())
+                archive.write_bytes(b"pinned bytes")
+                return 0
+
+            run = unittest.mock.Mock(side_effect=transfer)
+            bootstrap_dependencies.download("test", expected, (url,), archive, run)
+            run.assert_not_called()
+
+            archive.write_bytes(b"wrong bytes")
+            bootstrap_dependencies.download("test", expected, (url,), archive, run)
+            run.assert_called_once()
+            self.assertEqual(bootstrap_dependencies.digest(archive), expected)
 
     def test_rejected_wheel_cannot_fall_back_to_unhashed_build_tools_or_start_c_builds(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -441,10 +523,10 @@ class BootstrapBuildTools(unittest.TestCase):
             def run(command, **options):
                 commands.append(command)
                 options["stdout"].write(b"controlled installer result\n")
-                return SimpleNamespace(returncode=1 if "pip" in command else 0)
+                return int("pip" in command)
 
             with patch.object(bootstrap_dependencies.platform, "system", return_value="Linux"), \
-                    patch.object(bootstrap_dependencies.subprocess, "run", side_effect=run), \
+                    patch.object(bootstrap_dependencies, "run_build_command", side_effect=run), \
                     contextlib.redirect_stdout(io.StringIO()):
                 status = bootstrap_dependencies.bootstrap(output, 2)
             self.assertEqual(status, 1)
@@ -466,7 +548,7 @@ class BootstrapBuildTools(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             output = Path(folder).resolve() / "private-build"
             with patch.object(bootstrap_dependencies.platform, "system", return_value="Windows"), \
-                    patch.object(bootstrap_dependencies.subprocess, "run") as run, \
+                    patch.object(bootstrap_dependencies, "run_build_command") as run, \
                     contextlib.redirect_stdout(io.StringIO()):
                 status = bootstrap_dependencies.bootstrap(output, 2)
             self.assertEqual(status, 1)
@@ -483,7 +565,7 @@ class BootstrapBuildTools(unittest.TestCase):
                      ({"meson": root / "meson", "ninja": root / "ninja"}, "require GNU make"))
             with patch.object(bootstrap_dependencies.platform, "system", return_value="FreeBSD"), \
                     patch.object(bootstrap_dependencies.shutil, "which", return_value=None), \
-                    patch.object(bootstrap_dependencies.subprocess, "run") as run, \
+                    patch.object(bootstrap_dependencies, "run_build_command") as run, \
                     contextlib.redirect_stdout(io.StringIO()):
                 for index, (tools, expected) in enumerate(cases):
                     with self.subTest(tools=tools):
@@ -511,14 +593,14 @@ class BootstrapBuildTools(unittest.TestCase):
                     metadata.mkdir(parents=True)
                     for name in ("libsodium", "jansson", "libmicrohttpd"):
                         (metadata / f"{name}.pc").write_text(name)
-                return SimpleNamespace(returncode=0)
+                return 0
 
             with patch.object(bootstrap_dependencies.platform, "system", return_value="FreeBSD"), \
                     patch.object(bootstrap_dependencies.shutil, "which", return_value=str(paths["gmake"])), \
                     patch.object(bootstrap_dependencies, "PACKAGES", (("fixture", "hash", ()),)), \
                     patch.object(bootstrap_dependencies, "download", return_value={"name": "fixture"}), \
                     patch.object(bootstrap_dependencies, "unpack"), \
-                    patch.object(bootstrap_dependencies.subprocess, "run", side_effect=run), \
+                    patch.object(bootstrap_dependencies, "run_build_command", side_effect=run), \
                     contextlib.redirect_stdout(io.StringIO()):
                 status = bootstrap_dependencies.bootstrap(output, 2, meson=paths["meson"], ninja=paths["ninja"])
             self.assertEqual(status, 0)

@@ -241,7 +241,7 @@ def _require_peer_processes(artifacts, case, bound, participants, images):
                 or not all(command[channel] == f"{index:02d}-{proc}.{channel}" for channel in ("stdout", "stderr"))
                 or ("stdin" in command) != (proc == "dialer-hello-import")):
             raise ValueError(f"unbound original {PROFILE} process: {proc}")
-        if daemon or probe:
+        if images is not None and (daemon or probe):
             _snapshot(images, command, participant)
         raw = artifacts.log(command, "stdout", MAX_DAEMON_LOG if daemon else HELLO_LIMIT)
         artifacts.log(command, "stderr", MAX_DAEMON_LOG)
@@ -299,8 +299,7 @@ def _auxiliary_port(config):
     return port
 
 
-def replay_peer_udp_case(directory, name, row, report, *, images):
-    """Verify original UDP exchange evidence and return the reads that proved it."""
+def _checked_case(directory, name, row, report, images):
     try:
         case = _UdpCase.read(name, row, report)
         artifacts = _CaseArtifacts(directory)
@@ -325,5 +324,17 @@ def replay_peer_udp_case(directory, name, row, report, *, images):
         raise ValueError(f"malformed original {PROFILE} evidence: {name}") from error
 
 
+def replay_peer_udp_case(directory, name, row, report, *, images):
+    """Verify the UDP exchange and its retained images; return the case reads."""
+    if images is None:
+        raise ValueError(f"missing retained {PROFILE} process images")
+    return _checked_case(directory, name, row, report, images)
+
+
 def require_peer_udp_case(directory, name, row, report, *, images):
     return replay_peer_udp_case(directory, name, row, report, images=images).peers
+
+
+def require_live_peer_udp_case(directory, name, row, report):
+    """Verify original UDP bindings and CORE transcripts in a fresh run."""
+    return _checked_case(directory, name, row, report, None).peers

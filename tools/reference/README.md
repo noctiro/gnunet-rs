@@ -10,8 +10,9 @@ output directory.
 
 Linux requires a C compiler, Make, Git, Python with venv, curl, pkg-config,
 gettext and development libraries for ltdl, unistring, SQLite, curl, gcrypt, GMP,
-GnuTLS and IDN2. The [reference CI jobs](../../.github/workflows/official-reference.yml)
-define the package setup.
+GnuTLS and IDN2. The reference workflows define the package setup for
+[Linux](../../.github/workflows/official-reference.yml) and
+[macOS and FreeBSD](../../.github/workflows/official-reference-native.yml).
 
 `bootstrap_dependencies.py` pins and verifies its dependency archives, builds
 private libraries and, by default, creates a Meson/Ninja environment from the
@@ -59,12 +60,16 @@ python3 -B tools/reference/build_reference.py --published-inputs "$published_inp
 
 Both origins accept the same profile flags, including `--with-all` for
 nonexperimental profiles. Pass the matching origin and build receipt to the
-runner. CI compares the signed package on manual dispatch and release tags.
+runner. CI also compares the signed package on release tags and manual Quality
+runs with `require-release` enabled.
 
 To reproduce a CI comparison, pass `--profile NAME` to both `build` and
 `compare` in [daemon_suite.py](../ci/reference/daemon_suite.py).
-See [release evidence](../external-contracts/README.md#release-evidence)
-for CI bundles and diagnostic logs.
+Regular CI runs the interoperability cases and checks their outcomes in the
+same job. For release verification, use `build --record-build NAME` for the
+reviewed profile and `compare --retain-evidence` to collect executable images.
+See [Release acceptance](../../spec/gnunet/external/RELEASE.md) for candidate reports
+and standalone replay.
 
 ## Compare STATISTICS clients and services
 
@@ -77,6 +82,11 @@ This requires a receipt from the pinned Git build. It builds `gnunet-statistics`
 `gnunet-cli` and `gnunet-service-statistics` with the STATISTICS command
 feature and passes Cargo's reported executables to `statistics_daemons.py`. The
 smaller `cargo xtask verify reference` group performs component comparisons.
+
+CI reuses the native WATCH service and client when `GNUNET_WATCH_SERVICE` and
+`GNUNET_WATCH_CLIENT` point to their executables under
+`$GNUNET_WATCH_RUST_BUILD/target/debug`. Then only `gnunet-cli` is built in that
+Cargo target directory.
 
 The daemon runner checks GET, SET and numeric WATCH updates in both directions,
 relative updates, persistent restart and cross-loading official SET dumps. It
@@ -236,23 +246,10 @@ after that callback as `blocked` (nonzero exit) only once cleanup succeeds.
 See the [release criteria](../../spec/gnunet/external/RELEASE.md) for the
 distinction between delivery and natural exit.
 
-## HELLO contracts
+## Compare HELLO behavior
 
-`hello_owner.py` runs normal and deterministic C/Rust HELLO comparisons and
-checks the reviewed acceptance map:
-
-```sh
-python3 -B tools/reference/hello_owner.py \
-  --source /absolute/path/to/pinned/gnunet \
-  --api-build /absolute/path/to/compiler-inventory-build \
-  --build /absolute/path/to/normal-hello-build \
-  --deterministic-build /absolute/path/to/deterministic-hello-build \
-  --deps-prefix /absolute/path/to/reference-dependencies \
-  --output target/hello-owner/new-run
-```
-
-Use `--update-ledger` to record the generated foundation report. Review the
-acceptance map's requirement digest when changing the requirements.
+Follow the [HELLO oracle instructions](../../crates/gnunet-hello/README.md#reference-checks)
+to compare Rust with the normal and deterministic official C builds.
 
 ## Compare RESOLVER lookups
 
@@ -285,19 +282,19 @@ select `--case C-to-Rust` or `--case Rust-to-C` for one direction.
   lookup with `NO_DHT` confirms their NAMECACHE projection, and the other
   implementation's CLI resolves the same addresses by zone key. The daemon
   suite's `gns_local` profile stops here.
-- Delegation: PKEY and EDKEY records in a separate parent lead to different
-  addresses at the same label. `--qualify-gns-local` adds an isolated
-  `gns_local_delegation` capture of the critical records and recursive A answers.
-- Withdrawal: in C-to-Rust, a relay delays an inventory row after restart or a
-  live monitor update while NAMESTORE deletes the label. The old row must not
-  populate NAMECACHE; releasing the withdrawal yields an acknowledged cache
-  write, an empty local lookup and no DHT PUT.
-- Replacement and retry: NAMESTORE replaces the public AAAA in a held mixed
-  row. The committed pair must round-trip through NAMECACHE before the public
-  projection enters DHT. When the relay drops the readback and closes the
-  cache connection, the publisher must retain its monitor and retry via a fresh
-  inventory and cache connection. Local `ANY` returns both records; the C
-  caller sees only the new AAAA when querying a GNS service with NAMECACHE disabled.
+- Delegation: `--qualify-gns-local` adds `gns_local_delegation`. The lookup
+  starts at the parent public key and verifies the exact PKEY and EDKEY child
+  keys and each child's distinct A answer at the shared leaf label.
+- Withdrawal: in C-to-Rust, a relay delays a private relative-TTL row from
+  restarted inventory or a live monitor while NAMESTORE deletes its label.
+  The old row writes nothing; the withdrawal produces one acknowledged
+  NAMECACHE write, an empty local lookup and no DHT PUT.
+- Replacement and retry: change only the public AAAA in a held mixed row.
+  Reject the old row, acknowledge one NAMECACHE write and read it back on the
+  same connection before the public PUT. Local `ANY` returns both records;
+  the exact submitted DHT block yields only the new AAAA to the C caller with
+  NAMECACHE disabled. A dropped readback must preserve the NAMESTORE monitor
+  and trigger a fresh inventory and cache connection.
 
 ## Compare GNS resolution across DHT peers
 
@@ -465,8 +462,8 @@ and supporting services. Both profiles reuse the Rust `gnunet-node` and
 dialer. Two official CORE API clients check the exact payload in each direction.
 TCP records the directed circuit and its socket owners. UDP records the original
 socket bindings before and after delivery, together with the signed HELLO and
-process artifacts. To prepare release evidence, add
-`--record-build "peer_$transport"` to the Rust build command.
+process artifacts. For release verification, add `--record-build "peer_$transport"`
+to the Rust build command and `--retain-evidence` to `compare`.
 
 ## Compare DATASTORE clients and services
 
@@ -608,11 +605,10 @@ tree retains its stdout and requires exactly one empty ERROR frame after the
 progress. The C API reports the same callback on EOF, so these are distinct
 wire and API observations.
 
-Linux comparison CI adds `--capture-images`. It captures the C API probe and
-its direct Rust child at kernel process stops, including their exec arguments
-and the official libraries loaded by the caller at fork and exit. CI checks
-the retained images, C outcome, actual exit status and signal sender as
-candidate evidence for `fs:optional-helper-ipc`.
+Linux CI uses `--observe-exec` to check the C caller and its Rust child at
+kernel process stops, including their arguments, exit status, signal sender,
+and the official libraries mapped by the caller. `--capture-images` performs
+the same checks and keeps the mapped files for offline release verification.
 
 ```sh
 cargo build --locked -p gnunet-helper-fs-publish

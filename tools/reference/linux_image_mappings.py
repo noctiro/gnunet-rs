@@ -17,7 +17,7 @@ def absolute_path(value):
     return path.anchor == "/" and ".." not in path.parts and path.as_posix() == value
 
 
-def snapshot_mappings(snapshot, actor):
+def snapshot_mappings(snapshot, actor, *, retained=True):
     """Return the original mapped paths and content digests after checking the inventory."""
     if not isinstance(snapshot, dict) or not absolute_path(actor.get("path")):
         raise ValueError("invalid Linux process image snapshot")
@@ -31,8 +31,9 @@ def snapshot_mappings(snapshot, actor):
             raise ValueError("invalid Linux process image mapping")
         mapped, ref, device, inode = (row[key] for key in ("mapped_path", "artifact", "device", "inode"))
         digest = ref.get("sha256") if isinstance(ref, dict) else None
+        expected = {"path": f"{STORE}/{digest}", "sha256": digest} if retained else {"sha256": digest}
         if (not absolute_path(mapped) or not isinstance(digest, str) or not DIGEST.fullmatch(digest)
-                or ref != {"path": f"{STORE}/{digest}", "sha256": digest}
+                or ref != expected
                 or not isinstance(device, list) or len(device) != 2
                 or any(type(part) is not int or part < 0 for part in device)
                 or type(inode) is not int or inode <= 0):
@@ -42,7 +43,7 @@ def snapshot_mappings(snapshot, actor):
             raise ValueError("repeated Linux process image identity")
         seen.add(identity)
         if index:
-            dependencies[ref["path"]] = digest
+            dependencies[ref.get("path", mapped)] = digest
         elif mapped != actor["path"] or digest != actor.get("sha256") or ref != snapshot.get("binary"):
             raise ValueError("Linux process did not map the declared executable")
         mappings.append((mapped, ref))

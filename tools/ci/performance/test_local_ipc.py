@@ -1,6 +1,7 @@
 """Check that the local IPC runner executes each planned case and preserves failures."""
 from argparse import Namespace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import TestCase, mock
 
 import local_ipc
@@ -18,9 +19,10 @@ class LocalIpc(TestCase):
             calls.append((script, output.name, args))
             return Namespace(returncode=int(output.name == fail))
 
-        args = Namespace(output=Path("test-output"), reference=Path("build-result.json"),
-                         native=native, nat=nat, hyperfine=hyperfine, require_cli=require_cli, valgrind=valgrind)
-        with mock.patch.object(local_ipc.subprocess, "run", side_effect=run), mock.patch("builtins.print"):
+        with (TemporaryDirectory() as scratch,
+              mock.patch("commands.subprocess.run", side_effect=run), mock.patch("builtins.print")):
+            args = Namespace(output=Path(scratch), reference=Path("build-result.json"),
+                             native=native, nat=nat, hyperfine=hyperfine, require_cli=require_cli, valgrind=valgrind)
             status = local_ipc.compare(args)
         return status, {name: args for script, name, args in calls if script == "run.py"}, calls
 
@@ -93,6 +95,20 @@ class LocalIpc(TestCase):
         self.assertEqual(status, 1)
         self.assertEqual(set(reports), set(local_ipc.NATIVE_REPORTS + local_ipc.HEAP_REPORTS) -
                          {"datastore", "datastore-large", "datastore-reopen", "datastore-allocations"})
+
+    def test_namecache_cases_use_one_driver(self):
+        status, reports, calls = self.run_cases(native=True)
+        self.assertEqual(status, 0)
+        [build] = [args for script, _, args in calls if script == "build_namecache_client.py"]
+        driver = build[build.index("--output") + 1] / "build-result.json"
+        for name in ("namecache", "namecache-cycle"):
+            args = reports[name]
+            self.assertEqual(args[args.index("--c-driver-build") + 1], driver)
+
+    def test_driver_failure_skips_only_namecache(self):
+        status, reports, _ = self.run_cases(native=True, fail="namecache-driver")
+        self.assertEqual(status, 1)
+        self.assertEqual(set(reports), set(local_ipc.NATIVE_REPORTS) - {"namecache", "namecache-cycle"})
 
     def test_instrumented_only_skips_native_loads(self):
         status, reports, calls = self.run_cases(native=False, valgrind=Path("valgrind"))

@@ -78,9 +78,9 @@ class CliTests(unittest.TestCase):
     def data(self):
         return {"schema_version": 2, "results": [result(label, command) for label, command in self.pairs.items()]}
 
-    def measure(self, harness, output=None, stdin=None):
+    def measure(self, harness, output=None, stdin=None, **options):
         return measure(harness, self.tool, self.pairs, exact_stdout(EXPECTED), output=output or self.export,
-                       runs=2, warmup=1, timeout=5, stdin=stdin)
+                       runs=2, warmup=1, timeout=5, stdin=stdin, **options)
 
     def test_export_preserves_group_order_direct_argv_environment_and_metrics(self):
         data = self.data()
@@ -144,9 +144,14 @@ class CliTests(unittest.TestCase):
             with self.subTest(stage=stage):
                 harness = self.capture(b"hyperfine 2.0.0\n", data)
                 harness.fail_at = "hyperfine-" + stage + "-1"
+                verified = []
                 with self.assertRaisesRegex(ValueError, f"{stage}-1-stdout"):
-                    self.measure(harness)
+                    self.measure(harness, on_verified_stdout=verified.append)
                 self.assertEqual(self.export.exists(), stage == "after")
+                self.assertEqual([path.name for path in verified],
+                                 ["hyperfine-before-1.stdout", "hyperfine-before-2.stdout"]
+                                 if stage == "after" else [])
+                self.assertEqual((self.root / (harness.fail_at + ".stdout")).read_bytes(), b"unexpected\n")
 
     def test_rejects_invalid_export_fields(self):
         for field, invalid, message in (

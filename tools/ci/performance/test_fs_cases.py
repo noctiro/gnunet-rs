@@ -26,7 +26,7 @@ class FsCases(TestCase):
 
         args = Namespace(workload=workload, output=Path("out"), reference=Path("ref.json"),
                          hyperfine=hyperfine, valgrind=valgrind, heap=heap)
-        with mock.patch.object(fs_cases.subprocess, "run", side_effect=run), mock.patch("builtins.print"):
+        with mock.patch("commands.subprocess.run", side_effect=run), mock.patch("builtins.print"):
             status = fs_cases.compare(args)
         return status, calls
 

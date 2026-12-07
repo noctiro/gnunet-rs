@@ -9,12 +9,13 @@ import time
 from typing import Callable
 
 import build_namecache_client
+from build_api_probe import ApiProbe
 from core_daemons import write_config as core_config
 from daemon_compare import namecache_contract, namestore_contract, nat_contract, peerstore_contract
 from daemon_compare.datastore_contract import configuration as datastore_config
 from daemon_compare.dns_fixture import NAMESERVER, RESOLV, require_private_dns
 from daemon_compare.identity import create_peer_key, read_peer, write_peer_config, write_peer_key
-from daemon_compare.inputs import ReferenceBuild, verify_digests
+from daemon_compare.inputs import verify_digests
 from daemon_compare.processes import Harness, private_environment
 from resolver_daemons import FIXTURES, HOSTS, host_queries, read_capture_fixture, retain_fixture
 from resolver_daemons import write_config as resolver_config
@@ -119,7 +120,7 @@ class Profile:
     command: CommandCase | None = None
     check_drained: Callable[[socket, float], None] | None = None
     storage_policy: dict[str, str] | None = None
-    build_probe: tuple[Callable[[ReferenceBuild, Path], Path], str] | None = None
+    build_probe: ApiProbe | None = None
     # Scope and executable role in the same official C build receipt.
     reference_service: tuple[str, str] | None = None
     max_concurrency: int = MAX_CONCURRENCY
@@ -485,10 +486,10 @@ PROFILES = {
                          storage_policy=_SQLITE_WAL_AND_ROLLBACK),
     "namecache": Profile("gnunet-service-namecache", namecache, namecache_workload,
                          storage_policy=_NAMECACHE_STORAGE,
-                         build_probe=(build_namecache_client.build, "namecache-client")),
+                         build_probe=build_namecache_client.PROBE),
     "namecache-cycle": Profile("gnunet-service-namecache", namecache, namecache_cycle_workload,
                                reference_service=("namecache", "service"), storage_policy=_NAMECACHE_STORAGE,
-                               build_probe=(build_namecache_client.build, "namecache-client")),
+                               build_probe=build_namecache_client.PROBE),
     "identity": Profile("gnunet-service-identity", identity,
                         fixed_workload(identity_ipc.ready, identity_ipc.exercise),
                         check_drained=identity_ipc.verify_empty, storage_policy=_IDENTITY_STORAGE,

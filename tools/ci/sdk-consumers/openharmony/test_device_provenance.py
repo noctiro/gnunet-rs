@@ -21,7 +21,6 @@ import run_device
 import replay_device
 
 REVISION = "1" * 40
-SOURCE = "2" * 64
 
 
 def digest(value):
@@ -46,7 +45,7 @@ class ConsumerProvenance(unittest.TestCase):
         self.make_hap(self.unsigned)
         self.make_hap(self.signed, signed=True)
         self.report = new_consumer_receipt(
-            REVISION, sdk_profile(), SOURCE,
+            REVISION, sdk_profile(),
             {name: digest(self.contents[name]) for name in abi_profile()},
             digest(self.contents[BYTECODE]), self.unsigned,
         )

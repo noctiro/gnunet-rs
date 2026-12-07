@@ -56,9 +56,10 @@ def closed_stdout(helper, path, env, output):
     return {"argv": command, "exit_code": result.returncode, "stderr": artifact(stderr, output)}
 
 
-def observed_scan(harness, case, argv, helper, probe_digest, helper_digest, libraries):
+def observed_scan(harness, case, argv, helper, probe_digest, helper_digest, libraries, *, retain_images):
     output = harness.output / (case + "-images")
-    logs = harness.command_logs(case, [sys.executable, "-B", "-E", TRACER, "--output", output,
+    mode = () if retain_images else ("--observe-only",)
+    logs = harness.command_logs(case, [sys.executable, "-B", "-E", TRACER, *mode, "--output", output,
                                       "--helper", helper, "--", *argv])
     report = output / "processes.json"
     trace = json.loads(report.read_bytes())
@@ -68,7 +69,7 @@ def observed_scan(harness, case, argv, helper, probe_digest, helper_digest, libr
     return logs, artifact(report, harness.output)
 
 
-def compare(output, row, reference, c_probe, rust_helper, digests, *, capture_images=False):
+def compare(output, row, reference, c_probe, rust_helper, digests, *, observe_exec, retain_images):
     helper_digest = digests[rust_helper]
     output.mkdir(mode=0o700)
     with tempfile.TemporaryDirectory(prefix="gn-fs-scan-", dir=output) as scratch:
@@ -81,7 +82,7 @@ def compare(output, row, reference, c_probe, rust_helper, digests, *, capture_im
         env = private | reference.environment | {"GNUNET_PREFIX": str(install)}
         row.update(installed_helper_sha256=helper_digest, extraction_provider="rust-native")
         libraries = {}
-        if capture_images:
+        if observe_exec:
             row["process_observations"] = {}
             libdir = Path(reference.receipt["prefix"]) / "lib"
             for _, stem in PROBE.libraries:
@@ -92,9 +93,9 @@ def compare(output, row, reference, c_probe, rust_helper, digests, *, capture_im
             for case in SCAN_CASES:
                 expected = scan_stdout(case)
                 command = [c_probe, case, *scan_arguments(case, inputs[case])]
-                if capture_images:
+                if observe_exec:
                     logs, trace = observed_scan(harness, case, command, helper, digests[c_probe],
-                                                helper_digest, libraries)
+                                                helper_digest, libraries, retain_images=retain_images)
                     row["process_observations"][case] = trace
                     harness.check(f"{case}-actor-images", True)
                 else:
@@ -122,15 +123,17 @@ def run(args, report):
     inputs = reference.bind(args.output, report, {"c_probe": probe, "rust_helper": helper})
     with comparison_case(report["directions"], "C-to-Rust") as row:
         compare(args.output / "C-to-Rust", row, reference, probe, helper, inputs.digests,
-                capture_images=args.capture_images)
+                observe_exec=args.observe_exec or args.capture_images, retain_images=args.capture_images)
     inputs.verify()
     if artifact(receipt, args.output) != report["c_probe_build"]:
         raise ValueError("FS directory scanner build receipt changed during comparison")
 
 
 def add_options(parser):
-    parser.add_argument("--capture-images", action="store_true",
-                        help="retain kernel-observed caller and helper executable images on Linux")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--observe-exec", action="store_true", help="verify the caller and helper images on Linux")
+    mode.add_argument("--capture-images", action="store_true",
+                      help="verify and retain copies of the Linux executable images for offline review")
 
 
 if __name__ == "__main__":

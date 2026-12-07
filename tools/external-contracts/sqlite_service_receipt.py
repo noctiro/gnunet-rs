@@ -22,7 +22,7 @@ def assemble(evidence, build_profile, record_prefix, root, source, rust_build, r
     root = root.resolve()
     slot = ReviewedSlot.load(evidence.CASE, evidence.PROFILE, evidence.ADAPTER, direction, source)
     inputs = slot.implementation_inputs()
-    tracked = gate.tracked_inputs(source) if source is not None else None
+    tracked = slot.pinned_inputs(source)
     receipt = {"kind": "external-boundary-receipt", "requirement": evidence.CASE,
                "profile": evidence.PROFILE, "adapter": evidence.ADAPTER, "direction": direction,
                "result": "pass", "implementation_inputs": inputs, "observation": regular_ref(run, root), "artifacts": []}
@@ -47,7 +47,7 @@ def assemble(evidence, build_profile, record_prefix, root, source, rust_build, r
                           "receipt": rust_record}, processes=processes,
                    artifacts=[{"path": path, "sha256": digest} for path, digest in sorted(artifacts.by_path.items())])
     build_profile.validate_build(artifacts, receipt, build)
-    require(slot.implementation_inputs() == inputs and (source is None or gate.tracked_inputs(source) == tracked),
+    require(slot.implementation_inputs() == inputs and slot.pinned_inputs(source) == tracked,
             "sources changed while assembling SQLite evidence")
     return export(root, output, [(receipt, slot)], record_prefix=record_prefix)
 

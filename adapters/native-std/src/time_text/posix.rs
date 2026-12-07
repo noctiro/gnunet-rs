@@ -1,16 +1,14 @@
+use super::checked_seconds;
 use std::{ffi::CString, io, mem::MaybeUninit};
 /// Native calendar used for bounded byte-oriented formatting.
 pub struct Calendar {
     local: Option<libc::tm>,
 }
 
-fn checked_seconds<Native: TryFrom<i64>>(seconds: i64) -> io::Result<Native> {
-    Native::try_from(seconds).map_err(|_| io::Error::from_raw_os_error(libc::EOVERFLOW))
-}
-
 impl Calendar {
     pub(super) fn from_epoch(seconds: i64, utc: bool) -> io::Result<Self> {
-        let value: libc::time_t = checked_seconds(seconds)?;
+        // The libc call determines the timestamp width and ABI for this target.
+        let value = checked_seconds(seconds)?;
         let mut out = MaybeUninit::uninit();
         #[expect(
             unsafe_code,

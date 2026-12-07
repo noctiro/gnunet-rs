@@ -1,5 +1,6 @@
 import Dispatch
 import Foundation
+import GNUnetGNSClient
 import GNUnetNode
 import OSLog
 import SwiftUI
@@ -41,7 +42,7 @@ private struct ConsumerWindow: App {
 
 @MainActor
 private final class ConsumerLifecycle: ObservableObject {
-    @Published private(set) var status = "GNUnet SDK consumer"
+    @Published private(set) var status = "\(GNUnetNode.self) + \(GNUnetGNSClient.self)"
     private var started = false
 #if canImport(UIKit)
     private var windowNode: GNUnetApplicationLifecycle?

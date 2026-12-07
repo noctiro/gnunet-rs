@@ -9,13 +9,12 @@ from pathlib import Path
 import platform
 import re
 import shutil
-import signal
-import subprocess
 import sys
 import tarfile
 
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
+from reference.build_process import run_build_command
 from reference.published_source import file_hash, file_ref, member_name, stream_hash
 from rust_build.toolchain import rust_channel
 
@@ -167,18 +166,8 @@ def build_environment(output, jobs):
 def run(output, commands, env, name, argv, timeout):
     argv = list(map(str, argv))
     log = output / (name + ".log")
-    with log.open("wb") as stream, subprocess.Popen(
-        argv, cwd=output, env=env, stdin=subprocess.DEVNULL, stdout=stream,
-        stderr=subprocess.STDOUT, start_new_session=True,
-    ) as child:
-        try:
-            exit_code = child.wait(timeout=timeout)
-        except BaseException:
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            raise
+    with log.open("wb") as stream:
+        exit_code = run_build_command(argv, cwd=output, env=env, stdout=stream, timeout=timeout)
     commands.append({"name": name, "argv": argv, "log": file_ref(log), "exit_code": exit_code})
     if exit_code:
         raise ValueError(f"quiche {name} failed with exit status {exit_code}; see {log}")

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import hashlib
+import json
 import os
 from pathlib import Path
 import shlex
@@ -24,10 +26,48 @@ class ApiProbe:
     libraries: tuple[tuple[str, str], ...]
     cflags: tuple[str, ...] = ()
 
-    def build(self, reference: ReferenceBuild, output: Path) -> Path:
-        """Return the absolute executable path and write its build receipt."""
+    @property
+    def kind(self):
+        return f"local-{self.program.replace('_', '-')}-build"
+
+    def _link_inputs(self, reference):
         if reference.profile != self.profile:
             raise ValueError(f"{self.program} requires a verified {self.profile} reference build")
+        generated = Path(reference.receipt["build"]).resolve() / PUBLIC_CONFIG_HEADER
+        libdir = Path(reference.receipt["prefix"]).resolve() / "lib"
+        suffix = ".dylib" if sys.platform == "darwin" else ".so"
+        libraries = [libdir / (stem + suffix) for _, stem in self.libraries]
+        return generated, libdir, libraries
+
+    def _input_digests(self, reference, generated, libraries):
+        digests = {path: sha256(path) for path in (self.source, self.builder, Path(__file__).resolve())}
+        for path in (generated, *libraries):
+            if path not in reference.digests:
+                raise ValueError(f"probe input is missing from the official build: {path}")
+            digests[path] = reference.digests[path]
+        return digests
+
+    def load_build(self, reference: ReferenceBuild, receipt: Path) -> tuple[Path, dict[Path, str]]:
+        """Select a prepared driver and the file digests not owned by the reference."""
+        raw = receipt.read_bytes()
+        result = json.loads(raw)
+        generated, _, libraries = self._link_inputs(reference)
+        inputs = self._input_digests(reference, generated, libraries)
+        program = receipt.with_name(self.program)
+        if (not isinstance(result, dict) or result.get("schema") != 1 or result.get("kind") != self.kind
+                or result.get("status") != "passed" or result.get("reference_receipt") != reference.receipt_identity()
+                or result.get("inputs") != {str(path): digest for path, digest in inputs.items()}):
+            raise ValueError(f"{self.program} build receipt does not match the selected reference inputs: {receipt}")
+        executable = result.get("executable")
+        if (not isinstance(executable, dict) or executable.get("path") != str(program)
+                or not isinstance(executable.get("sha256"), str)):
+            raise ValueError(f"{self.program} build receipt does not name its executable: {receipt}")
+        digests = {path: digest for path, digest in inputs.items() if path not in reference.digests}
+        return program, {**digests, program: executable["sha256"], receipt: hashlib.sha256(raw).hexdigest()}
+
+    def build(self, reference: ReferenceBuild, output: Path) -> Path:
+        """Return the absolute executable path and write its build receipt."""
+        generated, libdir, libraries = self._link_inputs(reference)
         output = output.resolve()
         source, upstream_build, prefix = (
             Path(reference.receipt[key]).resolve() for key in ("source", "build", "prefix")
@@ -39,8 +79,7 @@ class ApiProbe:
 
         receipt = output / "build-result.json"
         program = output / self.program
-        kind = f"local-{self.program.replace('_', '-')}-build"
-        report = {"schema": 1, "kind": kind, "status": "failed",
+        report = {"schema": 1, "kind": self.kind, "status": "failed",
                   "reference_receipt": reference.receipt_identity(), "commands": []}
         try:
             settings = reference.receipt["build_environment"]
@@ -54,15 +93,7 @@ class ApiProbe:
             compiler_digest = sha256(compiler_file)
             report["compiler"] = {"path": str(compiler_path), "file": str(compiler_file), "sha256": compiler_digest}
 
-            generated = upstream_build / PUBLIC_CONFIG_HEADER
-            libdir = prefix / "lib"
-            suffix = ".dylib" if sys.platform == "darwin" else ".so"
-            libraries = [libdir / (stem + suffix) for _, stem in self.libraries]
-            probe_inputs = {path: sha256(path) for path in (self.source, self.builder, Path(__file__).resolve())}
-            for path in (generated, *libraries):
-                if path not in reference.digests:
-                    raise ValueError(f"probe input is missing from the official build: {path}")
-                probe_inputs[path] = reference.digests[path]
+            probe_inputs = self._input_digests(reference, generated, libraries)
             report["inputs"] = {str(path): digest for path, digest in probe_inputs.items()}
             verify_digests(probe_inputs)
 

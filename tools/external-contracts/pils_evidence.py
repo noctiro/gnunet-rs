@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import shlex
 
-from reference.daemon_compare.identity import parse_peer_line
+from reference.daemon_compare.identity import parse_peer_line, unix_service_options
 from reference.daemon_compare.pils_contract import CONFIG, DIRECTIONS, GATE_READY, KIND
 from reference.daemon_compare.pils_contract import OBSERVATIONS, PHASES, PROFILE as RUN_PROFILE, RUST_TARGETS, transcript
 from reference.layout import CONFIG_HEADER, LIBEXEC, PUBLIC_CONFIG_HEADER, UTIL_LIBRARY
@@ -93,8 +93,7 @@ def check_configuration(raw, runtime):
     expected = {
         "PATHS": {"gnunet_home": str(runtime), "gnunet_user_runtime_dir": str(runtime)},
         "PEER": {"private_key": str(runtime / "peer.key")},
-        "pils": {"unixpath": str(runtime / "pils.sock"), "port": "0", "start_on_demand": "NO",
-                 "unix_match_uid": "YES", "unix_match_gid": "NO"},
+        "pils": {option.lower(): str(value) for option, value in unix_service_options(runtime / "pils.sock").items()},
     }
     require(runtime.parent == Path("/tmp") and runtime.name.startswith("gn-pils-")
             and len(expected["pils"]["unixpath"].encode()) < 108 and not cfg.defaults()

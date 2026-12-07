@@ -114,10 +114,11 @@ refuses inherited IPv6 listeners.
 For same-link IPv6 TCP, bind with a local interface index (for example,
 `BINDTO = [fe80::1%7]:2086`). A single bound zone supplies the missing scope
 for a link-local CREATE. An inherited listener can do the same when its native
-address reports a scope. Wildcard and outbound-only configurations have no
-such authority; conflicting bound zones also refuse the request. The scope
-stays in the native socket address. Queue labels keep the official numeric
-spelling, and link-local listeners do not publish portable HELLO addresses.
+address reports a scope. Without a bound zone, a fresh interface snapshot must
+identify exactly one usable link-local zone. Conflicting bound zones refuse the
+request. The scope stays in the native socket address. Queue labels keep the
+official numeric spelling, and link-local listeners do not publish portable
+HELLO addresses.
 
 `LocalStartup` and `Services` accept a host-owned `NetworkChanges` consumer.
 Native interface capture runs outside the foreground. A coalesced route hint

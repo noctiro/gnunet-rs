@@ -11,6 +11,11 @@ pub use windows::Calendar;
 use gnunet_types::AbsoluteTime;
 use std::io;
 
+#[cfg(unix)]
+pub(crate) fn checked_seconds<Native: TryFrom<i64>>(seconds: i64) -> io::Result<Native> {
+    Native::try_from(seconds).map_err(|_| io::Error::from_raw_os_error(libc::EOVERFLOW))
+}
+
 impl Calendar {
     /// Local calendar fields for a Unix timestamp in seconds.
     pub fn local(seconds: i64) -> io::Result<Self> {

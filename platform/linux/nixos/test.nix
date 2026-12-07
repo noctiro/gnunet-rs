@@ -48,7 +48,6 @@ pkgs.testers.runNixOSTest {
   };
 
   testScript = ''
-    import json
     import re
 
     unit = "gnunet-node.service"
@@ -93,7 +92,7 @@ pkgs.testers.runNixOSTest {
         machine.succeed(f"test ! -e {ipc} && test -f {state}/peer.key && test ! -e /proc/{pid}")
         return int(pid)
 
-    def check_user_arm() -> list[dict[str, str]]:
+    def check_user_arm() -> None:
         owner = "arm-test"
         private = "/run/gnunet-arm-test"
         profile = f"runuser -u {owner} -- /run/current-system/sw/bin"
@@ -101,7 +100,7 @@ pkgs.testers.runNixOSTest {
         arm = f"{profile}/gnunet-arm {config} -T '20 s' -q"
         statistics = f"{profile}/gnunet-statistics {config} -s nixos-package -n restart -q"
         machine.succeed(f"install -d -m 0700 -o {owner} {private}")
-        observations = []
+
         def status() -> str:
             row = [line for line in machine.succeed(f"{arm} -I -a").splitlines()
                    if line.startswith("statistics (")]
@@ -124,10 +123,10 @@ pkgs.testers.runNixOSTest {
             finally:
                 machine.succeed(f"{arm} -e")
                 machine.wait_until_succeeds(f"test ! -e {private}/arm && test ! -e {private}/statistics")
-            observations.append({"before_trigger": before, "after_trigger": after, "value": value})
-        return observations
 
     machine.start()
+    architecture = machine.succeed("uname -m").strip()
+    assert architecture == "${pkgs.stdenv.hostPlatform.parsed.cpu.name}", architecture
     first = check_ready()
     config = "runuser -u gnunet -- /run/current-system/sw/bin/gnunet-config"
     for option, directory in (("DATADIR", "share/gnunet"), ("LIBEXECDIR", "lib/gnunet/libexec")):
@@ -136,7 +135,7 @@ pkgs.testers.runNixOSTest {
     included = machine.succeed(f"{config} --section peerstore --option USE_INCLUDED_HELLOS")
     assert included.strip() == "YES", included
     machine.succeed("grep -q '^gnunet://hello/' ${package}/share/gnunet/hellos/gnunet-bootstrap.hello")
-    arm_observations = check_user_arm()
+    check_user_arm()
     first_pid = check_stop()
     machine.succeed(f"systemctl start {unit}")
     assert check_ready() == first
@@ -147,12 +146,5 @@ pkgs.testers.runNixOSTest {
         f"READY {first} tcp=none udp=none", "STOPPED",
         f"READY {first} tcp=none udp=none", "STOPPED",
     ]
-    print("GNUNET_NIXOS_VM " + json.dumps({
-        "machine": machine.succeed("uname -m").strip(),
-        "package": "${package}",
-        "lifecycle": lifecycle,
-        "processes": [first_pid, second_pid],
-        "arm": arm_observations,
-    }), flush=True)
   '';
 }

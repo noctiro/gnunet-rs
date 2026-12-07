@@ -287,7 +287,7 @@ mod tests {
         }
         for seconds in samples {
             let civil = Civil::from_epoch(seconds)?;
-            let value = libc::time_t::try_from(seconds).map_err(io::Error::other)?;
+            let value = crate::time_text::checked_seconds(seconds)?;
             // SAFETY: POSIX tm integer/pointer fields admit all-zero initialization.
             let mut native: libc::tm = unsafe { std::mem::zeroed() };
             // SAFETY: live input scalar and exact exclusive output; no pointer escapes.

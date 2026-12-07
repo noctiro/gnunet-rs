@@ -10,14 +10,19 @@ inputs:
   build-logs:
     description: Directory of independent Cargo logs for the native Rust programs
     required: true
+  output:
+    description: Directory for the comparison results
+    required: true
   rust-statistics:
     description: Native Rust STATISTICS daemon for the ARM and GNS cases
   rust-statistics-client:
     description: Native Rust STATISTICS client for on-demand ARM activation
     required: true
   rust-statistics-watch-build:
-    description: Original native STATISTICS service build receipt for GNS evidence
-    required: true
+    description: Original native STATISTICS service build receipt (release comparisons only)
+  retain-evidence:
+    description: Retain executable images and build evidence for strict release verification
+    default: 'false'
 runs:
   using: composite
   steps:
@@ -28,12 +33,18 @@ runs:
         REFERENCE_ORIGIN: ${{ inputs.origin }}
         REFERENCE_BUILD: ${{ inputs.reference-build }}
         BUILD_LOGS: ${{ inputs.build-logs }}
+        COMPARISONS: ${{ inputs.output }}
         RUST_STATISTICS: ${{ inputs.rust-statistics }}
         RUST_STATISTICS_CLIENT: ${{ inputs.rust-statistics-client }}
         RUST_STATISTICS_WATCH_BUILD: ${{ inputs.rust-statistics-watch-build }}
+        RETAIN_EVIDENCE: ${{ inputs.retain-evidence }}
       run: |
-        python3 -B tools/ci/reference/daemon_suite.py compare --origin "$REFERENCE_ORIGIN" \
+        options=()
+        if [[ $RETAIN_EVIDENCE == true ]]; then options+=(--retain-evidence); fi
+        if [[ -n $RUST_STATISTICS_WATCH_BUILD ]]; then
+          options+=(--rust-statistics-watch-build "$RUST_STATISTICS_WATCH_BUILD")
+        fi
+        python3 -B tools/ci/reference/daemon_suite.py compare --campaign --origin "$REFERENCE_ORIGIN" \
           --reference "$REFERENCE_BUILD" --build-logs "$BUILD_LOGS" \
           --rust-statistics "$RUST_STATISTICS" --rust-statistics-client "$RUST_STATISTICS_CLIENT" \
-          --rust-statistics-watch-build "$RUST_STATISTICS_WATCH_BUILD" \
-          --qualify-gns-local --capture-gns-peer --output target/ci/daemon-comparisons
+          --output "$COMPARISONS" "${options[@]}"

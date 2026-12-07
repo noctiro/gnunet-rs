@@ -7,9 +7,18 @@ useDefault = true
 description = "Pinned source-file digests in protocol and API inventories"
 targetRules = ["generic-api-key"]
 condition = "AND"
-paths = ['''(?:inventory|official-profile|discovery|node-path|active-contrib-capabilities)\.json$''']
+paths = ['''(?:inventory|official-profile|discovery|node-path)\.json$''']
 regexTarget = "line"
 regexes = ['''^\s*"(?:[^"\r\n]+\.(?:c|h)|API\.rs\.txt)":\s*"[a-f0-9]{64}",?\s*$''']
+
+[[allowlists]]
+description = "Historical digest of the public rps_api.c source"
+targetRules = ["generic-api-key"]
+condition = "AND"
+commits = ["4536381e728c744a31db03ba956d644886b5169f"]
+paths = ['''^spec/gnunet/external/proposals/active-contrib-capabilities\.json$''']
+regexTarget = "line"
+regexes = ['''^\s*"src/contrib/service/rps/rps_api\.c":\s*"856fc3c19b6a32d00731ff7ba7291b1b509c6a5efd5f7a5fc453d4e70973bb44",\s*$''']
 
 [[allowlists]]
 description = "Published NIST AES-256-GCM vector keys; provider-specific rules still apply"

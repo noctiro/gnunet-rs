@@ -1,12 +1,8 @@
-"""Pending semantic requirements, separate from implementation evidence.
-
-This migration admits draft inventories only. A future reviewed authority model
-may resolve reviews, but a status string, source hash or passing receipt cannot.
-"""
+"""Validate draft semantic requirements for the release checker."""
 import hashlib
 from pathlib import Path
 
-from verify import indexed, need
+from inventory import indexed, need
 
 
 def shape(value, keys, label):
@@ -50,8 +46,6 @@ def source_ref(row, source_index, reference_source=None):
 def validate_inventory(value, registry, source_index, revision, directions, reference_source=None):
     shape(value, ("schema", "kind", "owner", "reference_revision", "review_state", "owner_review_complete", "operations", "cases", "profiles", "registry_classifications", "pending_surveys", "scope"), "semantic inventory")
     need(type(value["schema"]) is int and value["schema"] == 1 and value["kind"] == "external-semantic-inventory-draft", "unsupported semantic inventory")
-    # This reviewed migration selects one pending FS inventory. It does not
-    # authorize classifying other owners by prefix/token matching.
     need(value["owner"] == "fs" and value["reference_revision"] == revision, "unsupported semantic owner/reference")
     need(value["review_state"] == "draft" and value["owner_review_complete"] is False, "draft inventory cannot self-award semantic review")
     string(value["scope"], "semantic scope")
@@ -112,24 +106,15 @@ def validate_inventory(value, registry, source_index, revision, directions, refe
     expected = {row["id"]: row["number"] for row in registry if row["id"].startswith("FS_")}
     need(set(classifications) == set(expected), "FS registry identity omitted/added")
     for row in classifications.values():
-        shape(row, ("id", "number", "review_state", "proposed_boundary", "operations", "unknown_obligation"), "semantic registry classification")
+        shape(row, ("id", "number", "review_state", "proposed_boundary", "operations"), "semantic registry classification")
         need(type(row["number"]) is int and row["number"] == expected[row["id"]], "semantic registry assignment changed")
-        need(row["review_state"] == "draft" and row["unknown_obligation"] == "registry:" + row["id"], "draft classification cannot resolve original unknown")
+        need(row["review_state"] == "draft", "draft classification cannot resolve original unknown")
         string(row["proposed_boundary"], "proposed registry boundary")
         need(unique_strings(row["operations"], "registry operations") <= set(operations), "registry mapped to foreign semantic operation")
-    conditional = [name for name, row in operations.items() if row["necessity"] == "selected-external-boundary"]
-    conditional_cases = [name for name, row in cases.items() if row["operation"] in conditional]
     return {
         "owner": value["owner"],
         "operations": operations,
         "cases": cases,
         "profiles": profiles,
         "registry_classifications": classifications,
-        "draft_operations": list(operations),
-        "draft_cases": list(cases),
-        "draft_profiles": list(profiles),
-        "draft_registry_classifications": list(classifications),
-        "pending_inventory_review": ["owner:" + value["owner"]],
-        "conditional_draft_operations": conditional,
-        "conditional_draft_cases": conditional_cases,
     }

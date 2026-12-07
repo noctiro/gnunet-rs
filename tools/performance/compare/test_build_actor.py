@@ -1,4 +1,4 @@
-"""Exercise build-time evidence and stale actor rejection without compiling."""
+"""Exercise build bindings and stale actor rejection without compiling."""
 
 from dataclasses import replace
 import json
@@ -69,25 +69,29 @@ class ActorBuildTests(unittest.TestCase):
               patch.object(build_actor.subprocess, "run", side_effect=self.fake_compile)):
             self.assertEqual(build_actor.build(args), self.receipt)
 
-    def bind(self, *, source=source):
+    def bind(self, *, output=None, source=source):
         report = {}
         with (patch.object(inputs, "ROOT", self.root), patch.object(inputs, "workspace_source", return_value=source),
               patch.object(inputs.ReferenceBuild, "load", return_value=self.reference_build)):
-            actor = inputs.Inputs.load(self.reference, "statistics", self.output, report,
+            actor = inputs.Inputs.load(self.reference, "statistics", output or self.output, report,
                                        targets={"rust_service": ("bin", self.package, self.manifest)},
                                        receipts={"rust_service": self.receipt})
         return actor, report
 
-    def test_keeps_build_receipt_and_log_for_a_dirty_worktree(self):
+    def test_profiles_share_the_original_build_records(self):
         self.build()
-        actor, report = self.bind()
-        self.assertEqual(actor.programs["rust_service"], self.binary)
-        self.assertEqual(report["rust_source"], self.source)
-        self.assertEqual(report["reference_build"]["build_type"], "release")
-        retained = self.output / report["rust_build"]["rust_service"]["path"]
-        self.assertEqual(retained.read_bytes(), self.receipt.read_bytes())
-        self.assertEqual(inputs.cargo_log_path(retained).read_bytes(), self.log.read_bytes())
-        receipt = json.loads(retained.read_bytes())
+        for profile in ("small", "large"):
+            output = self.output / profile
+            output.mkdir()
+            actor, report = self.bind(output=output)
+            self.assertEqual(actor.programs["rust_service"], self.binary)
+            self.assertEqual(report["rust_source"], self.source)
+            self.assertEqual(report["reference_build"]["build_type"], "release")
+            self.assertEqual(report["reference_build"]["receipt"], self.reference.name)
+            self.assertEqual(report["rust_build"]["rust_service"],
+                             {"receipt": self.receipt.name, "sha256": inputs.sha256(self.receipt)})
+            self.assertEqual(list(output.iterdir()), [])
+        receipt = json.loads(self.receipt.read_bytes())
         self.assertIn("--no-default-features", receipt["argv"])
         self.assertIn("sqlite", receipt["argv"])
 
@@ -111,6 +115,14 @@ class ActorBuildTests(unittest.TestCase):
         changed = self.source | {"uncommitted_sha256": "d" * 64}
         with (patch.object(inputs, "workspace_source", return_value=changed),
               self.assertRaisesRegex(ValueError, "source inputs changed during the benchmark")):
+            actor.verify()
+
+    def test_checks_the_original_log_again_after_timed_work(self):
+        self.build()
+        actor, _ = self.bind()
+        self.log.write_bytes(self.log.read_bytes() + b"\n")
+        with (patch.object(inputs, "workspace_source", return_value=self.source),
+              self.assertRaisesRegex(ValueError, "input changed.*actor.cargo.jsonl")):
             actor.verify()
 
 

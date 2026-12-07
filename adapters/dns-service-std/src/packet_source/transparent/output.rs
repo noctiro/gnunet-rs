@@ -17,7 +17,7 @@ use tokio::time::Instant;
 pub(super) struct Output<'id> {
     effect: core::Effect<'id>,
     body: OwnedFrame,
-    permit: ReplyPermit<'id>,
+    endpoint: AdmittedDatagram,
     until: Instant,
     stop: Option<Fault>,
     probe_submitted: bool,
@@ -52,16 +52,20 @@ impl<'id> Transparent<'id> {
         if Instant::now() >= until {
             return Err((Fault::Deadline.into(), body, permit));
         }
-        if !matches!(&permit.owner, ReplyOwner::Transparent(endpoint) if self.accepts(endpoint)) {
-            return Err((Fault::StaleGeneration.into(), body, permit));
-        }
         let State::Active(active) = &mut self.state else {
             return Err((Fault::WouldBlock.into(), body, permit));
+        };
+        let endpoint = match permit {
+            ReplyPermit {
+                owner: ReplyOwner::Transparent(endpoint),
+                ..
+            } if active.open.ingress.retains(endpoint.ingress()) => endpoint,
+            permit => return Err((Fault::StaleGeneration.into(), body, permit)),
         };
         active.output = Some(Output {
             effect,
             body,
-            permit,
+            endpoint,
             until,
             stop: None,
             probe_submitted: false,
@@ -170,14 +174,7 @@ impl<'id> Transparent<'id> {
             return Poll::Pending;
         };
         let open = &mut active.open;
-        let ReplyOwner::Transparent(endpoint) = &output.permit.owner else {
-            open.probes.abandon(Lane::Output, &mut open.ingress);
-            return Poll::Ready(output.stopped(
-                PacketExposure::UnsubmittedPacket,
-                Fault::StaleGeneration.into(),
-            ));
-        };
-        if !open.ingress.retains(endpoint.ingress()) {
+        if !open.ingress.retains(output.endpoint.ingress()) {
             open.probes.abandon(Lane::Output, &mut open.ingress);
             return Poll::Ready(output.stopped(
                 PacketExposure::UnsubmittedPacket,
@@ -187,7 +184,7 @@ impl<'id> Transparent<'id> {
         let event = match open.send(
             cx,
             &session.interfaces,
-            endpoint,
+            &output.endpoint,
             output.body.bytes(),
             output.until,
             &mut output.probe_submitted,

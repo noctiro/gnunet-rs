@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
-from base32_cli import FIXTURE_CHUNK, fixture
+from base32_cli import FIXTURE_CHUNK, discard_verified_stdout, fixture
 from daemon_compare.base32 import encode
 
 
@@ -30,3 +30,18 @@ class Base32Fixture(TestCase):
     def test_reference_has_no_padding_or_newline(self):
         self.assertEqual(encode(b"hello"), b"D1JPRV3F")
         self.assertEqual(encode(b"\xff"), b"ZW")
+
+    def test_verified_stdout_is_dropped_with_its_file_reference(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            verified = root / "verification.stdout"
+            timing = root / "hyperfine.stdout"
+            stderr = root / "verification.stderr"
+            for path in (verified, timing, stderr):
+                path.touch()
+            rows = [{"stdout": verified.name, "stdout_sha256": "digest", "stderr": stderr.name},
+                    {"stdout": timing.name}]
+            discard_verified_stdout(root, rows, {verified})
+            self.assertFalse(verified.exists())
+            self.assertTrue(timing.exists() and stderr.exists())
+            self.assertEqual(rows, [{"stdout_sha256": "digest", "stderr": stderr.name}, {"stdout": timing.name}])

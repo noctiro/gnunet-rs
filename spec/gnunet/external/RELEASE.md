@@ -23,64 +23,52 @@ cargo xtask check-conformance --strict \
 ```
 
 Each bundle supplies `index.json` and its own referenced files. The checker
-reports their combined coverage and rejects duplicate slots. Without a bundle,
-the checked-in index is used by default. Pass `--no-evidence` to evaluate an
-explicitly empty evidence set and list its pending slots.
+rejects duplicate slots. The report lists verified and pending slots, unresolved
+contracts and reviews, and whether the reference source was checked. With no
+bundles, all required slots are pending.
 
 On `v*` tags and manual runs with `require-release`, the
 [official reference workflow](../../../.github/workflows/official-reference.yml)
-checks both C reference origins and uploads `external-release-conformance`,
-including reports with no bundles.
-
-## Production operation entry mapping
-
-[operation-entrypoints.json](operation-entrypoints.json) maps operation groups to
-Rust entries and official sources. The [contrib map](proposals/active-contrib-capabilities.json)
-covers active contrib implementations. A `present` entry only locates code.
+runs both C reference origins and checks the original results in the same job.
+It uploads the `external-release-conformance` report.
 
 ## Semantic inventories
 
 [semantic/fs.json](semantic/fs.json) defines draft FS operations, cases and
 profiles in the [semantic inventory format](semantic-inventory.schema.json).
 Keep the two FS_PUT layouts distinct despite their shared message ID.
-With `GNUNET_REFERENCE_SOURCE`, `semantic.py` verifies the original source bytes
-and anchors before and after its inventory checks.
+With `GNUNET_REFERENCE_SOURCE`, the checker validates each source citation
+and checks the tracked C inputs before and after verification.
 
-[release-lock.json](release-lock.json) binds the requirements, schemas,
-inventories and historical identities, including aliases and zero-use registry
-entries. Changes to scope or review status require a catalog review.
+[release-lock.json](release-lock.json) binds the requirements, tracked source
+survey and semantic inventories. Review owners, active registry assignments
+and nonregistry obligations. Reviewed reference-only assignments without a
+runtime operation remain in the registry without blocking release.
 
 ## Reviewed obligations
 
 In the [review catalog](release-review-catalog.json), retain requirement IDs and
 source citations. For a new case, cite the source and map the behavior to its
-profile, direction, reference origin and adapter. Every topology and adapter
-must be used by a case. See the [bundle guide](../../../tools/external-contracts/README.md)
+profile, direction, reference origin and adapter. List the adapter and its
+support modules by repository path. The checker reads them from the checkout
+and binds their contents to the receipt. Every topology and adapter must be
+used by a case. See the [bundle guide](../../../tools/external-contracts/README.md)
 for current capture procedures and `pending_evidence_slots` in the checker
 report for missing evidence.
 
-## Historical input
-
-Read the stage1 snapshot under `history/stage1/` with:
-
-```sh
-python3 -B tools/external-contracts/release.py --historical-stage1
-```
-
-Stage1 cannot satisfy strict release checking.
-
 ## Evidence requirements
 
-The [evidence schema](release-evidence.schema.json) binds the build, actor
-images, configuration, exits and raw artifacts to a reviewed slot. Declare
-the implementation inputs used for each profile, including platform sources,
+The [bundle format](release-evidence.schema.json) includes the requirements
+digest in the index and an inline slot binding digest in each receipt. Retain
+the build, actor images, configuration, exits and raw artifacts. Declare the
+implementation inputs used for each profile, including platform sources,
 generated configuration and packaging. Match observed process images by file
 content; a shared-cache UUID is insufficient.
 
 Keep files within the bundle. Adapters check frozen receipts and artifacts
-without rerunning the profile. Schema 1 binds the Git revision and source
-survey. Schema 2 retains the signed GNU archive, detached signature, public key
-and verification log.
+without rerunning the profile. Git receipts bind the revision and digest of the
+reviewed source survey. Signed release receipts retain the GNU archive, detached
+signature, public key and verification log.
 
 Compare codecs and cryptography against independent vectors, including
 malformed inputs. Run unmodified C actors against production Rust actors and
@@ -90,6 +78,9 @@ also requires platform, Living Standard, non-C, submodule and cross-owner
 surveys.
 
 ## Native and SDK qualification
+
+Use a release tag or run [Quality](../../../.github/workflows/quality.yml) with
+`require-release` to retain the SDK replay files for the candidate.
 
 Qualify Linux, macOS, Windows and FreeBSD independently against the same
 capability scope using their native mechanisms. Record any unavailable optional
@@ -106,31 +97,29 @@ foreground and native service readiness, retirement and same-identity restart.
 Observe systemd or SCM readiness where applicable.
 
 Require the [foreground package probes](../../../tools/ci/desktop/README.md)
-on each image. For ARM and on-demand activation, use the packaged service
-selection with private state and bundled HELLO import disabled. Verify persistent
-STATISTICS across activation and restart using the same database. Check that
-an invalid GNS import leaves the zone unchanged and the shipped certificate
-command emits a loadable PEM pair.
+on each image.
 
 Qualify delay-loaded and dynamically opened libraries through their consuming
 features. For GNU gettext, verify catalog selection through PROGRAM.
+For the shipped [QR scanner](../../../apps/gnunet-qr/README.md), verify PNG
+and configured camera input, handler dispatch and camera retirement on cancel.
 
 For FS retrieval, qualify interruption and restart with retained data
 separately from the package probes. See the
 [reference FS limits](../../../IMPLEMENTATION_STATUS.md#known-limits) for mixed
 retrieval.
 
-The [FS publish-helper profile](../../../tools/reference/README.md#compare-the-fs-directory-scanner)
-uses the installed helper with the unmodified C scanner. Qualify cancellation
-on a closed stdout separately and record the extraction provider.
+Run the [FS publish-helper profile](../../../tools/reference/README.md#compare-the-fs-directory-scanner),
+including cancellation on closed stdout. Record the extraction provider.
 
 For [automatic sharing](../../../apps/gnunet-auto-share/README.md#persistent-state),
 also qualify a readable source on a volume lacking directory synchronization,
 with writable state on a durable volume. The publisher must create no state on
 the source volume.
 
-Replay both native [NixOS VM receipts](../../../platform/linux/nixos/README.md#build-and-qualify).
-Qualify privileged helpers and interoperability on the intended deployment.
+Complete [NixOS qualification](../../../platform/linux/nixos/README.md#build-and-qualify),
+including both native VM jobs for the candidate commit and the intended
+deployment checks.
 
 ### Storage and naming
 
@@ -170,32 +159,16 @@ For each Rust NAMESTORE backend, reopen a store with a private withdrawal,
 let it expire, and verify that retirement preserves live records and restores
 label capacity across another restart.
 
-Retain the [local GNS address lookup](../../../tools/reference/README.md#compare-local-gns-publication-and-lookup)
-and [direct IPv4 DHT lookup](../../../tools/reference/README.md#compare-gns-resolution-across-dht-peers)
-evidence.
-Qualify delegation, CORE routing and recorded paths separately.
+Retain the [local GNS evidence](../../../tools/reference/README.md#compare-local-gns-publication-and-lookup)
+for address lookup, PKEY and EDKEY delegation, delayed withdrawal and live
+replacement, plus the [direct IPv4 DHT lookup](../../../tools/reference/README.md#compare-gns-resolution-across-dht-peers).
+Qualify replacement from restarted inventory, delegation across peers, CORE
+routing and recorded paths separately.
 
-For ordinary private PKEY and EDKEY delegation, query by the parent
-public key and require each exact child key and the corresponding A answer at
-a label shared by two different child zones. The Rust service direction also
-delays a restarted inventory row and a live monitor row containing a private
-relative TTL until after deletion in NAMESTORE. Require an ordinary lookup
-confirming absence, no cache write for the old row, an acknowledged local
-withdrawal, and no public PUT. For a live
-monitor replacement, keep the private record identical in the held and
-committed rows and change the public record. Require rejection of the old
-row, one acknowledged NAMECACHE write and same-connection readback before the
-public PUT, and both records in the local `ANY` result. With NAMECACHE disabled,
-require the exact DHT block submitted by the publisher and only the new public
-address in the C client's `ANY` result. Qualify replacement from restarted
-inventory and delegation across peers separately.
-
-For publisher dependency recovery, keep the NAMESTORE monitor connected
-without sending an edit. Interrupt the publisher's NAMECACHE readback, then
-exercise a DHT PUT interruption separately. Require a fresh inventory and
-newly reserved blocks before an ordinary periodic refresh, and confirm that
-the private projection is still read back before the public PUT. Record the
-dependency fault and observed recovery for each native service profile.
+On each native service profile, record separate NAMECACHE readback and DHT PUT
+interruptions while the NAMESTORE monitor stays connected and idle. Verify that
+recovery reads a fresh inventory and reserves new blocks before the next
+periodic refresh, with private readback before the public PUT.
 
 For [GNS publication reservations](../../../adapters/zonemaster-std/README.md),
 exercise the installed publisher under its normal service identity. Reserve
@@ -229,6 +202,13 @@ affected C reply behavior separately from a successful Rust cache run.
 For ARM, retain [explicit lifecycle and on-demand activation evidence](../../../tools/reference/README.md#compare-arm-clients-and-daemons).
 Qualify native listeners and installed activation on each target.
 
+For STATISTICS, retain the [WATCH](../../../tools/external-contracts/README.md#statistics-watch)
+and [database exchange](../../../tools/external-contracts/README.md#statistics-database-exchange)
+bundles. On each shipped service profile, verify that a stalled reader leaves
+another client usable. Replay duplicate, relative and unknown-flag SET records;
+malformed input must leave the file intact. After the last persistent counter
+becomes transient, verify file removal on normal stop and an empty restart.
+
 Qualify PILS on each native release target. Address changes through real
 communicators, transport identity replacement and long-idle HELLO renewal
 are separate from the [private Unix comparison](../../../tools/reference/README.md#compare-pils-clients-and-services).
@@ -249,6 +229,21 @@ For CONSENSUS, qualify mixed C/Rust grading, full-transfer SET, peer identity
 and sequential reuse of a global session ID. See the
 [C grading limit](../../../IMPLEMENTATION_STATUS.md#known-limits).
 
+For [generic SET](../../../crates/gnunet-set/README.md), exercise empty sets
+and refusal of conflicting peer strategies independently of CONSENSUS.
+Qualify [RPS](../../../apps/gnunet-service-rps/README.md) with mixed CADET peers
+across subgroup cancellation, reconnect and peer retirement. Compare sampling
+distributions at equivalent offered load.
+
+For [ABD](../../../crates/gnunet-abd/README.md), exercise direct proofs without
+input credentials and check subject-role preservation in singular records and
+refusal in unsupported plural profiles. For [SCALARPRODUCT](../../../apps/gnunet-service-scalarproduct/README.md),
+qualify ECC empty intersections and identity points, and Paillier multipart
+exchange with distinct columns and a matched count below the input count.
+
+For CONVERSATION, qualify the shipped audio providers separately from the
+[no-audio comparison](../../../tools/reference/CONVERSATION.md).
+
 For SECRETSHARING, retain the [singleton comparison](../../../tools/reference/SS_SINGLETON.md)
 for both reference origins. For reverse decryption, pass a valid share bound to
 the C daemon's configured peer and verify exact plaintext with its unchanged
@@ -268,8 +263,6 @@ For shipped [system DNS providers](../../../adapters/resolver-std/README.md#plat
 verify A, AAAA and PTR results through RESOLVER IPC, system search and
 split DNS, and cancellation on timeout or disconnect.
 Retain the [RESOLVER bundles](../../../tools/external-contracts/README.md#resolver-lookups).
-For the desktop archive and deployment, check the packaged client's IPv4 and
-IPv6 reverse lookups against IPC results. Record numeric fallback separately.
 
 For DNS interception IPC, retain the [C pre-resolution client comparison](../../../tools/reference/README.md#compare-the-dns-pre-resolution-client)
 for both reference origins. Qualify the reverse direction after the
@@ -291,22 +284,17 @@ For deployments that grant [native NAT reversal](../../../apps/gnunet-node/READM
 verify the approved helper identity, a peer reversal through the NAT service,
 and child retirement when its interface is removed or the node stops.
 Retain the [NAT registration evidence](../../../tools/reference/README.md#compare-nat-registration).
-The [NAT-AUTO comparison](../../../tools/reference/README.md#compare-nat-autoconfiguration)
-checks a Rust client's preview and persistence against the official C service
-with no `upnpc` executable. Over an explicit route to the Rust service, check
-the changed and unchanged proposals in the official C API callback. Qualify
-the C command's publication only when the file
-contains the proposed value and preserves all other settings; a decoded reply
-with an unchanged file covers IPC only. Keep the two reference sources separate.
-Default routing, native discovery and router configuration require their own evidence.
-The [NAT-TEST direct comparison](../../../tools/reference/README.md#compare-direct-nat-tests)
-exercises nonzero-port UDP and TCP challenges in both directions in a
-loopback-only Linux network namespace, with the Rust NAT daemon supplying
-local registration. A successful challenge
-callback followed by a [known C exit timeout](../../../IMPLEMENTATION_STATUS.md#known-limits)
-can satisfy the CI delivery checks. C-client lifecycle qualification requires
-natural exit; cleanup by the harness cannot satisfy it. Router reachability and
-connection reversal require separate evidence.
+
+For [NAT-AUTO](../../../tools/reference/README.md#compare-nat-autoconfiguration),
+qualify preview, IPC and file publication for each reference origin. A decoded
+reply without the proposed file change verifies IPC only. Qualify default
+routing, native discovery and router configuration separately.
+
+Retain both directions of the
+[NAT-TEST UDP and TCP comparisons](../../../tools/reference/README.md#compare-direct-nat-tests).
+A successful callback followed by the [C exit timeout](../../../IMPLEMENTATION_STATUS.md#known-limits)
+verifies delivery only; lifecycle qualification requires natural exit. Qualify
+router reachability and connection reversal separately.
 
 For [Messenger history](../../../crates/gnunet-messenger-core/ARCHIVE.md),
 qualify membership changes beyond the working session, epoch and contact
@@ -352,7 +340,7 @@ publishing readiness.
   changes, device-wide tvOS deployment and the shared startup deadline for
   upstream preparation and settings installation. Qualify the Developer ID
   extension if distributed.
-- **Apple DNS Proxy:** retain the [macOS application build receipts](../../../apps/gnunet-service-dns/macos/README.md)
+- **Apple DNS Proxy:** use the verified [macOS unsigned archive](../../../apps/gnunet-service-dns/macos/README.md#unsigned-release-archive)
   and qualify signed deployments on macOS, iOS, iPadOS and visionOS. Test each
   shipped activation scope, startup from signed configuration, UDP client
   phases, recursion exclusion and flow retirement. Use device-wide deployment
@@ -382,17 +370,11 @@ peer interoperability, original process retirement and peer identity across rebo
 
 ## Performance acceptance
 
-Measure representative node workloads, including connection setup, sustained
-traffic and idle residency, and include paths affected by hot-path or ownership
-changes. Use the pinned C baseline for equivalent interoperability workloads
-and a named Rust baseline to measure a Rust change. Define offered load,
-required outcomes and resource limits before comparing results, and hold protocol
-and security behavior equivalent. Record the build and target settings, latency,
-throughput, CPU use, peak and idle memory, and allocation costs. Results must meet
-the profile's resource bounds. Explain any accepted regression with its measured
-cost and the behavior it enables. Run expensive workloads on suitable CI runners
-or dedicated hosts. See the
-[performance tools](../../../tools/README.md#performance).
+Run the [performance workload](../../../tools/README.md#performance) that
+exercises a changed hot path or supports a release claim. Measure the affected
+metrics under the same load, build settings and behavior. Use the pinned C
+baseline for a comparison with GNUnet C or a named Rust baseline for a Rust
+regression check. Check the workload's resource limits.
 
 ## Integrity controls
 

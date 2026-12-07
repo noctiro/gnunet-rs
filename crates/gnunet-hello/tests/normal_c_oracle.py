@@ -346,7 +346,6 @@ def main():
                               "The conditional profile covers HELLO hashing/signatures/encoding; it does not certify PILS identity derivation or full GNUnet conditional-mode behavior.",
                               "C callback/free ownership maps to safe borrowed iterators, explicit peer values and Rust borrow release; compile-fail controls and exact value traces test this decomposition, not C ABI compatibility.",
                               "This HELLO proof does not certify a complete GNUnet implementation."]}
-    result["artifacts"] = {str(f.relative_to(args.output)): sha(f) for f in sorted(args.output.rglob("*")) if f.is_file()}
     (args.output / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps({"status": "passed", "checks": len(checks), "runtime_corpus_cases": len(cases), "profiles": sorted(profiles)}))
 

@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   package:
-    name: NixOS VM (${{ matrix.runner }})
+    name: NixOS VM (${{ matrix.system }})
     strategy:
       fail-fast: false
       matrix:
@@ -33,34 +33,16 @@ jobs:
         shell: bash
         timeout-minutes: 135
         run: |
-          mkdir -p target/ci/nixos
-          revision=$(git rev-parse --verify HEAD)
           nixpkgs=$(jq -er '.nixpkgs | select(test("^[0-9a-f]{40}$"))' platform/linux/nixos/ci-inputs.json)
           overlay=$(jq -er '."rust-overlay" | select(test("^[0-9a-f]{40}$"))' platform/linux/nixos/ci-inputs.json)
-          {
-            printf 'source=%s\nnixpkgs=%s\nrust-overlay=%s\n' "$revision" "$nixpkgs" "$overlay"
-            nix --version
-            nix-build --no-out-link --max-jobs 1 --cores 2 \
-              -I "nixpkgs=https://github.com/NixOS/nixpkgs/archive/$nixpkgs.tar.gz" \
-              -I "rust-overlay=https://github.com/oxalica/rust-overlay/archive/$overlay.tar.gz" \
-              platform/linux/nixos/ci.nix
-          } 2>&1 | tee target/ci/nixos/vm.log
-      - name: Record native NixOS evidence
-        id: receipt
-        shell: bash
-        run: |
-          digest=$(python3 -B platform/linux/nixos/qualification.py record target/ci/nixos --system "$NIXOS_SYSTEM")
-          printf 'sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() }}
-        with:
-          name: nixos-vm-${{ matrix.system }}
-          path: target/ci/nixos
-          if-no-files-found: warn
-      - name: Publish the original receipt digest
-        shell: bash
-        env:
-          RECEIPT_SHA256: ${{ steps.receipt.outputs.sha256 }}
-        run: |
-          printf "NixOS %s qualification receipt SHA-256: \`%s\`\n" \
-            "$NIXOS_SYSTEM" "$RECEIPT_SHA256" >> "$GITHUB_STEP_SUMMARY"
+          actual_system=$(nix-instantiate --eval --json --expr builtins.currentSystem | jq -er .)
+          if [[ $actual_system != "$NIXOS_SYSTEM" ]]; then
+            printf 'Expected native Nix system %s, got %s\n' "$NIXOS_SYSTEM" "$actual_system" >&2
+            exit 1
+          fi
+          printf 'nixpkgs=%s\nrust-overlay=%s\n' "$nixpkgs" "$overlay"
+          nix --version
+          nix-build --no-out-link --max-jobs 1 --cores 2 \
+            -I "nixpkgs=https://github.com/NixOS/nixpkgs/archive/$nixpkgs.tar.gz" \
+            -I "rust-overlay=https://github.com/oxalica/rust-overlay/archive/$overlay.tar.gz" \
+            platform/linux/nixos/ci.nix

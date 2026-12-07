@@ -167,16 +167,6 @@ impl SocketAddress {
         )
     }
 
-    /// Match a concrete socket endpoint against one original native binding.
-    pub(crate) fn binds(self, endpoint: Self) -> bool {
-        endpoint.port() != 0
-            && !endpoint.is_unspecified()
-            && self.port() == endpoint.port()
-            && self.same_family(endpoint)
-            && (self.is_unspecified() || self.same_ip(endpoint))
-            && !matches!((self, endpoint), (Self::V6 { scope: a, .. }, Self::V6 { scope: b, .. })
-                if a != 0 && a != b)
-    }
     /// Interface address class, with the caller's actual link class modifier.
     pub fn classify(self, link: AddressClass) -> AddressClass {
         let class = if self.is_loopback() {

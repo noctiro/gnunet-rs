@@ -200,7 +200,7 @@ def run(args, report):
     transport = Transport(args.comparison_profile.removeprefix("peer_"))
     report["network"] = require_private_network()
     report[f"{transport}_byteorder"] = sys.byteorder
-    images = Images(args.output, with_argv=True)
+    images = Images(args.output, with_argv=True) if args.capture_linux_images else None
     revision = source_revision()
     reference = ReferenceBuild.load(args.reference, transport.profile, expected_origin=args.expect_origin)
     rust = {role: getattr(args, role).resolve(strict=True) for role in RUST_TARGETS}
@@ -229,6 +229,8 @@ def run(args, report):
 
 
 def add_options(parser):
+    parser.add_argument("--capture-linux-images", action="store_true",
+                        help="retain mapped executable files for release verification")
     for role in RUST_TARGETS:
         parser.add_argument("--" + role.replace("_", "-") + "-build-log", type=Path, required=True,
                             help="Cargo JSON messages for this independently built program")

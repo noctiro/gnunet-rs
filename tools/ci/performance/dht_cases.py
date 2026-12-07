@@ -3,11 +3,9 @@
 import argparse
 from dataclasses import dataclass
 from pathlib import Path
-import subprocess
-import sys
 
+from commands import COMPARE, build_c_driver, run
 
-TOOLS = Path(__file__).resolve().parents[2]
 DHT_WORKLOADS = ("dht-cache", "dht-put-get")
 
 
@@ -30,16 +28,17 @@ def cases(workload):
 
 
 def compare(args):
-    status = 0
-    for case in cases(args.workload):
-        argv = ["sh", TOOLS / "ci/reference/with-private-network.sh", "dht", sys.executable, "-B",
-                TOOLS / "performance/compare/dht_cache.py", "--reference", args.reference,
-                "--rust-service-build", args.rust_service_build, "--rust-pils-build", args.rust_pils_build,
-                "--workload", case.workload, "--cache", case.cache, "--output", args.output / case.report]
-        print("Running:", *argv, flush=True)
-        if subprocess.run(argv, check=False).returncode != 0:
-            status = 1
-    return status
+    with build_c_driver("dht_cache_traffic", args.reference, args.output / "build/dht-cache-traffic",
+                        network="dht") as driver:
+        if driver is None:
+            return 1
+        passed = True
+        for case in cases(args.workload):
+            passed &= run(COMPARE / "dht_cache.py", "--reference", args.reference, "--c-driver-build", driver,
+                          "--rust-service-build", args.rust_service_build, "--rust-pils-build", args.rust_pils_build,
+                          "--workload", case.workload, "--cache", case.cache, "--output", args.output / case.report,
+                          network="dht")
+    return int(not passed)
 
 
 def main():

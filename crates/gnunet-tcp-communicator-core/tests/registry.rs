@@ -405,9 +405,11 @@ fn accepted_ipv6_keeps_the_local_zone_out_of_the_wire_address() -> Result<(), Er
         .map_err(|_| Error::InvalidInput)?;
     let peer = NativeAddress::new(socket)?;
     let id = registry.accepted(&peer)?;
-    assert_eq!(registry.address(id)?, b"tcp-[fe80::1]:2086");
+    let wire = registry.address(id)?;
+    assert_eq!(wire, b"tcp-[fe80::1]:2086");
     assert_eq!(registry.numeric_address(id)?, socket);
-    assert!(OutboundAddress::parse(registry.address(id)?).is_err());
+    let unscoped = "[fe80::1]:2086".parse().map_err(|_| Error::InvalidInput)?;
+    assert_eq!(DirectAddress::parse(wire)?.socket(), unscoped);
     Ok(())
 }
 #[test]

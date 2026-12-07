@@ -13,6 +13,7 @@ from package_layout import BIN, EXECUTABLE_DIRECTORIES
 _FREEBSD_FORMAT = r"%o\t%p\n"
 _GLIBC_MAPPING = re.compile(r"(.+) \(0x[0-9a-fA-F]+\)")
 _LINUX_VDSO = "linux-vdso.so.1"
+_FREEBSD_VDSO = "[vdso]"
 
 
 def observation_prefix(system):
@@ -32,14 +33,15 @@ def _linux_path(line):
     entry, = mapping.groups()
     name, arrow, path = entry.partition(" => ")
     if arrow:
-        return path if name else None
-    # The kernel supplies this object in memory; there is no file to report.
+        return path if name and path else None
     return "" if entry == _LINUX_VDSO else entry
 
 
 def _freebsd_path(line):
     name, tab, path = line.partition("\t")
-    return path if name and tab else None
+    if not (name and tab and path):
+        return None
+    return "" if name == path == _FREEBSD_VDSO else path
 
 
 def observe(prefix, system):
@@ -75,7 +77,8 @@ def observe(prefix, system):
             resolved = set()
             for line in trace.stdout.splitlines():
                 path = extract(line)
-                if system == "Linux" and path == "":
+                # The kernel supplies the vDSO in memory, so it has no file to report.
+                if path == "":
                     continue
                 if not _absolute(path) or not os.path.isfile(path):
                     raise RuntimeError(f"{binary.name}: unresolved shared object: {line!r}")

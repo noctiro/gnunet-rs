@@ -1,5 +1,8 @@
 # Apple DNS Proxy site-local TCP fixture
 
+From the repository root on macOS, run `sh tests/native-fixtures/apple-dns/check.sh`
+to check endpoint routing and startup configuration in CI or locally.
+
 Use [site_local_tcp.py](site_local_tcp.py) to identify which of two
 isolated IPv6 sites receives a DNS-over-TCP connection. Set up two responder
 hosts, each reachable over a different interface on the Apple device under

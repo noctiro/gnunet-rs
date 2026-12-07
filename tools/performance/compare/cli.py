@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
 import math
 import os
@@ -126,7 +127,8 @@ def exact_stdout(expected):
 
 
 def measure(harness: Harness, executable: Path, pairs: dict[str, Command], verify_stdout, *,
-            output: Path, runs: int, warmup: int, timeout: float, stdin: Path | None = None) -> dict:
+            output: Path, runs: int, warmup: int, timeout: float, stdin: Path | None = None,
+            on_verified_stdout: Callable[[Path], None] | None = None) -> dict:
     """Verify stdout before and after grouped runs; retain the raw Hyperfine export."""
     if os.name != "posix":
         raise ValueError("Hyperfine CLI comparison requires a POSIX host")
@@ -169,6 +171,8 @@ def measure(harness: Harness, executable: Path, pairs: dict[str, Command], verif
             name = f"hyperfine-{phase}-{index}"
             logs = harness.command_logs(name, argv, timeout=timeout, env=harness.env | environment, stdin=stdin)
             harness.check(name + "-stdout", verify_stdout(logs.stdout))
+            if on_verified_stdout is not None:
+                on_verified_stdout(logs.stdout)
 
     verify("before")
     argv = [executable, "--shell=none", "--output=pipe", "--style=basic",

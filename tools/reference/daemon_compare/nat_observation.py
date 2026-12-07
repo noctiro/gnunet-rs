@@ -46,7 +46,7 @@ def run_participants(report):
     return participants
 
 
-def require_direction(read, row, direction, participants, original, *, profile=PROFILE):
+def require_direction(read, row, direction, participants, original, *, profile=PROFILE, require_images=True):
     """Replay one direction. Return only the processes with live image observations."""
     fixture = FIXTURES[profile]
     observed = []
@@ -99,6 +99,8 @@ def require_direction(read, row, direction, participants, original, *, profile=P
         if name in SERVICES:
             require(checks[name + "-owns-listener"].get("observation") == {"pid": command["pid"], "uid": uid},
                     "wrong Unix listener owner for " + name)
+        if not require_images:
+            continue
         before, after = (command.get(phase) for phase in CHECKPOINTS)
         require(isinstance(before, dict) and before == after and before.get("argv") == argv,
                 "missing or changed live image or argv for " + name)

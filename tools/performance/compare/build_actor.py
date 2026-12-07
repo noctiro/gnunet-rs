@@ -105,7 +105,7 @@ def build(args, *, manifest=None):
         raise ValueError(f"no benchmark app manifest: {manifest}")
 
     argv = ["cargo", "build", "--release", "--locked", "--manifest-path", manifest.as_posix(), "--bin", args.bin,
-            "--message-format=json"]
+            "--message-format=json-render-diagnostics"]
     if args.jobs is not None:
         argv.extend(("--jobs", str(args.jobs)))
     if args.no_default_features:

@@ -15,6 +15,19 @@ PAGE_INFO = ".pages.info"
 MAX_METADATA_BYTES = 1024 * 1024
 
 
+def verify_manifest(package):
+    manifests = [entry for entry in package.infolist() if entry.orig_filename == "module.json"]
+    if len(manifests) != 1 or not 0 < manifests[0].file_size <= MAX_METADATA_BYTES:
+        raise ValueError(f"Expected one nonempty module.json within the metadata limit: {package.filename}")
+    manifest = json.loads(package.read(manifests[0]))
+    app = manifest.get("app") if isinstance(manifest, dict) else None
+    module = manifest.get("module") if isinstance(manifest, dict) else None
+    if (not isinstance(app, dict) or app.get("bundleName") != BUNDLE
+            or not isinstance(module, dict) or module.get("name") != MODULE
+            or module.get("mainElement") != ABILITY):
+        raise ValueError(f"HAP does not contain the consumer entry ability: {package.filename}")
+
+
 def check_hap_file(path):
     info = path.lstat()
     if (path.suffix != ".hap" or not stat.S_ISREG(info.st_mode)
@@ -28,6 +41,7 @@ def hap_contents(stream, *, signed):
         entries = package.infolist()
         if len(entries) > MAX_ENTRIES or sum(item.file_size for item in entries) > MAX_ARTIFACT_BYTES:
             raise ValueError(f"HAP contents exceed the consumer artifact limits: {path}")
+        verify_manifest(package)
         names = set()
         digests = {}
         for item in entries:
@@ -47,12 +61,6 @@ def hap_contents(stream, *, signed):
                 digest = hashlib.file_digest(data, "sha256").hexdigest()
             if name != PAGE_INFO:
                 digests[name] = digest
-        if "module.json" not in names or package.getinfo("module.json").file_size > MAX_METADATA_BYTES:
-            raise ValueError(f"Missing or oversized module.json: {path}")
-        manifest = json.loads(package.read("module.json"))
-        if (manifest["app"]["bundleName"] != BUNDLE or manifest["module"]["name"] != MODULE
-                or manifest["module"]["mainElement"] != ABILITY):
-            raise ValueError(f"HAP does not contain the consumer entry ability: {path}")
         return digests
 
 

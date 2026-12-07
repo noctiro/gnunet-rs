@@ -1,6 +1,7 @@
 """Exercise optional reference build profiles with synthetic Meson outputs."""
 import io
 import json
+import subprocess
 from contextlib import redirect_stdout
 from pathlib import Path
 import tempfile
@@ -10,11 +11,13 @@ from unittest.mock import patch
 import build_reference as builder
 from daemon_compare.inputs import ReferenceBuild
 from reference.build_targets import OPTIONAL_ACTORS, PLUGIN_DIR, STATISTICS_CONFIGS, STATISTICS_LIBRARIES, STATISTICS_TARGETS
-from reference.layout import CONFIG_HEADER
+from reference.layout import CONFIG_HEADER, HELLO_LIBRARY, UTIL_LIBRARY
 from reference.quiche_provider import Provider, SONAME
 
 
 PLUGINS = {
+    "pils": {},
+    "resolver": {},
     "dv": {},
     "ecc": {},
     "dht": {
@@ -29,6 +32,8 @@ PLUGINS = {
     "namecache": {"gnunet_plugin_namecache_sqlite": "namecache"},
 }
 ACTORS = {
+    "pils": {"gnunet-service-pils", "gnunet-pils"},
+    "resolver": {"gnunet-resolver", "gnunet-service-resolver"},
     "dv": {"gnunet-service-transport", "gnunet-transport"},
     "ecc": {"gnunet-ecc"},
     "dht": {"gnunet-service-dht", "gnunet-service-pils", "gnunet-dht-get", "gnunet-dht-put",
@@ -70,11 +75,10 @@ ACTORS["peer_quic"] = ACTORS["peer_tcp"] - {"gnunet-communicator-tcp"} | {"gnune
 
 
 class ReferenceProfileBuildTests(unittest.TestCase):
-    def make_reference(self, root, suffix, profiles, **options):
+    def build_fixture(self, root, suffix, profiles, *, fail=(), timeout_at=None, **options):
         output, prefix, source = (root / name for name in ("out", "prefix", "source"))
         build = output / "build"
-        descriptors = [OPTIONAL_ACTORS[profile] for profile in profiles]
-        plugins = {target: directory for profile in profiles for target, directory in PLUGINS[profile].items()}
+        commands = []
 
         def write(relative, contents=None):
             path = build / relative
@@ -83,10 +87,27 @@ class ReferenceProfileBuildTests(unittest.TestCase):
             return path
 
         def meson(_output, name, argv, _env, timeout=None):
+            key = name
+            selected = profiles
+            if name == "meson-build" and any(name == previous for previous, _ in commands):
+                key = "qualification-compile"
+                selected = ("resolver",)
+            commands.append((key, argv))
+            log = output / (name + ".log")
+            log.write_text(key)
+            if key == timeout_at:
+                raise subprocess.TimeoutExpired(argv, timeout)
+            if key in fail:
+                return {"name": name, "argv": argv, "exit_code": 1, "log": str(log), "log_sha256": builder.sha256(log)}
+            if name == "meson-setup":
+                version = builder.TAG.removeprefix("v")
+                write(CONFIG_HEADER, f'#define PACKAGE_VERSION "{version}"\n')
             if name == "meson-build":
+                descriptors = [OPTIONAL_ACTORS[profile] for profile in selected]
+                plugins = {target: directory for profile in selected for target, directory in PLUGINS[profile].items()}
                 expected = {"gnunet-statistics", "gnunet-service-statistics", *plugins}
-                expected.update(*(ACTORS[name] for name in profiles))
-                expected.update(*(COMPILE_TARGETS.get(name, ()) for name in profiles))
+                expected.update(*(ACTORS[name] for name in selected))
+                expected.update(*(COMPILE_TARGETS.get(name, ()) for name in selected))
                 self.assertEqual(set(argv[argv.index("-j") + 2:]), expected)
                 programs = [item for profile in descriptors for item in profile.executables.values()]
                 libraries = [item for profile in descriptors for item in profile.libraries]
@@ -99,23 +120,115 @@ class ReferenceProfileBuildTests(unittest.TestCase):
                     write(Path("src/plugin") / directory / ("lib" + plugin + suffix))
                 for config in (*STATISTICS_CONFIGS, *configs):
                     write(config)
-                version = builder.TAG.removeprefix("v")
-                write(CONFIG_HEADER, f'#define PACKAGE_VERSION "{version}"\n')
+            if name == "meson-hello":
+                for directory, stem in (HELLO_LIBRARY, UTIL_LIBRARY):
+                    write(Path(directory) / (stem + suffix))
             if name == "quiche-link":
                 log = _output / "quiche-link.log"
                 log.write_text(f"\t{SONAME} => {_env['LD_LIBRARY_PATH']}/{SONAME} (0x1234)\n")
                 return {"name": name, "argv": list(map(str, argv)), "exit_code": 0, "log": str(log)}
-            return {"name": name, "argv": argv, "exit_code": 0}
+            return {"name": name, "argv": argv, "exit_code": 0, "log": str(log), "log_sha256": builder.sha256(log)}
 
         source.mkdir()
         upstream = {"tag": builder.TAG}
+        stdout = io.StringIO()
         with (patch.object(builder, "recorded_source_state", return_value=upstream),
-              patch.object(builder, "run_logged", side_effect=meson), redirect_stdout(io.StringIO())):
+              patch.object(builder, "run_logged", side_effect=meson), redirect_stdout(stdout)):
             status = builder.build_reference(source=source, output=output, prefix=prefix, meson="meson",
                                              ninja=None, jobs=1, deps_prefix=None, profiles=profiles, **options)
         receipt = output / "build-result.json"
+        return status, receipt, build, prefix, json.loads(stdout.getvalue()), dict(commands)
+
+    def make_reference(self, root, suffix, profiles, **options):
+        status, receipt, build, prefix, _, _ = self.build_fixture(root, suffix, profiles, **options)
         self.assertEqual(status, 0, json.loads(receipt.read_bytes()).get("failure"))
         return receipt, build, prefix
+
+    def test_hello_reuses_the_full_build_or_compiles_only_its_target(self):
+        for failure in (None, "meson-build"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temp:
+                status, receipt, build, _, result, commands = self.build_fixture(
+                    Path(temp).resolve(), ".so", ("pils",), fail=(failure,), prepare_hello=True,
+                    recover_qualification=failure is None,
+                )
+                self.assertEqual(status, int(failure is not None))
+                self.assertEqual(result["status"], "failed" if failure else "passed")
+                self.assertEqual(result["hello_build"], str(build))
+                self.assertEqual([row["name"] for row in json.loads(receipt.read_bytes())["commands"]],
+                                 ["meson-setup", "meson-build"])
+                if failure:
+                    self.assertEqual(commands["meson-hello"], ["meson", "compile", "-C", str(build), "-j", "1", "gnunethello"])
+                else:
+                    self.assertNotIn("meson-hello", commands)
+                    self.assertNotIn("qualification-compile", commands)
+                    self.assertNotIn("qualification_status", result)
+
+    def test_hello_failure_leaves_the_successful_daemon_receipt_available(self):
+        with tempfile.TemporaryDirectory() as temp:
+            status, receipt, _, _, result, _ = self.build_fixture(
+                Path(temp).resolve(), ".so", (), fail=("meson-hello",), prepare_hello=True,
+            )
+            self.assertEqual(status, 1)
+            self.assertNotIn("hello_build", result)
+            self.assertIn("meson-hello.log", result["hello_failure"])
+            self.assertEqual(json.loads(receipt.read_bytes())["status"], "passed")
+
+    def test_hello_does_not_reuse_failed_setup_or_a_timed_out_tree(self):
+        for options in ({"fail": ("meson-setup",)}, {"timeout_at": "meson-build"}):
+            with self.subTest(options=options), tempfile.TemporaryDirectory() as temp:
+                status, _, _, _, result, commands = self.build_fixture(
+                    Path(temp).resolve(), ".so", (), prepare_hello=True, **options,
+                )
+                self.assertEqual(status, 1)
+                self.assertNotIn("hello_build", result)
+                self.assertNotIn("meson-hello", commands)
+
+    def test_qualification_reuses_setup_without_passing_the_failed_full_build(self):
+        with (tempfile.TemporaryDirectory() as temp,
+              patch("daemon_compare.inputs.recorded_source_state", return_value={"tag": builder.TAG})):
+            status, receipt, build, prefix, result, commands = self.build_fixture(
+                Path(temp).resolve(), ".so", ("pils", "resolver"), fail=("meson-build",),
+                recover_qualification=True, prepare_hello=True,
+            )
+            self.assertEqual((status, result["qualification_status"], result["hello_build"]), (1, "passed", str(build)))
+            with self.assertRaisesRegex(ValueError, "expected a successful official C build"):
+                ReferenceBuild.load(receipt, "statistics")
+            full = json.loads(receipt.read_bytes())
+            qualification = ReferenceBuild.load(Path(result["qualification_receipt"]), "resolver")
+            setup, compile = qualification.receipt["commands"]
+            self.assertEqual(setup, full["commands"][0])
+            self.assertIn(f"--prefix={prefix}", setup["argv"])
+            self.assertEqual(compile["argv"], commands["qualification-compile"])
+            self.assertEqual(compile["log"], str(build.parent / "meson-build.log"))
+            self.assertEqual(Path(compile["log"]).read_text(), "qualification-compile")
+            self.assertEqual(Path(full["commands"][1]["log"]).read_text(), "meson-build")
+            self.assertNotIn("pils", qualification.receipt)
+
+    def test_qualification_failure_and_timeout_do_not_publish_a_receipt(self):
+        for timeout in (None, "qualification-compile"):
+            with self.subTest(timeout=timeout), tempfile.TemporaryDirectory() as temp:
+                fail = ("meson-build", "qualification-compile") if timeout is None else ("meson-build",)
+                status, _, _, prefix, result, commands = self.build_fixture(
+                    Path(temp).resolve(), ".so", ("pils",), fail=fail, timeout_at=timeout,
+                    recover_qualification=True, prepare_hello=True,
+                )
+                self.assertEqual(status, 1)
+                self.assertEqual(result["qualification_status"], "failed")
+                self.assertNotIn("qualification_receipt", result)
+                self.assertFalse(prefix.exists())
+                self.assertEqual("meson-hello" in commands, timeout != "qualification-compile")
+
+    def test_hello_timeout_preserves_the_completed_qualification(self):
+        with (tempfile.TemporaryDirectory() as temp,
+              patch("daemon_compare.inputs.recorded_source_state", return_value={"tag": builder.TAG})):
+            status, _, _, _, result, _ = self.build_fixture(
+                Path(temp).resolve(), ".so", ("pils",), fail=("meson-build",), timeout_at="meson-hello",
+                recover_qualification=True, prepare_hello=True,
+            )
+            self.assertEqual((status, result["qualification_status"]), (1, "passed"))
+            self.assertNotIn("hello_build", result)
+            self.assertIn("timed out", result["hello_failure"])
+            ReferenceBuild.load(Path(result["qualification_receipt"]), "resolver")
 
     def test_release_build_type_is_applied_to_the_normal_meson_setup(self):
         with tempfile.TemporaryDirectory() as temp:

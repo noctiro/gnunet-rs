@@ -3,7 +3,6 @@ import argparse
 from importlib import import_module
 import json
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 from typing import NamedTuple
@@ -37,21 +36,20 @@ from reference.daemon_compare.peerstore_contract import (
 from reference.daemon_compare.profiles import PROFILES
 from rust_build.artifacts import CargoArtifacts
 from rust_evidence import PROFILES as REVIEWED_BUILDS, NativeBuildSession, Receipt, file_ref
-from results import require_comparison_result
+from results import record_failure, require_comparison_result
 
 ROOT = TOOLS.parent
+# The campaign collects Resolver observations in its own directional runs.
+CAMPAIGN_PROFILES = tuple(profile for profile in PROFILES if profile != "resolver")
 GNS_LOCAL_PROFILES = {GNS_LOCAL, GNS_DELEGATION}
 PEER_PROFILES = {transport.profile for transport in Transport}
 PRIVATE_NETWORK = {"resolver": ("--private-dns",), "dht": (), "gns": (), **dict.fromkeys(GNS_LOCAL_PROFILES, ()),
                    "nat_test": (), "dns_caller": (), **dict.fromkeys(PEER_PROFILES, ())}
 CALLER_SERVICES = {"dns_caller": "gnunet-service-dns", "secretsharing_caller": "gnunet-service-secretsharing"}
-LINUX_IMAGE_PROFILES = {"arm", ARM_ACTIVATION, "core", "datastore", "dht", *GNS_LOCAL_PROFILES, NAMECACHE_PROFILE,
-                        NAMESTORE_PROFILE, *NAT_REGISTRATIONS, "nat_test", PEERSTORE_PROFILE, "pils"}
-BUILD_LOG_PREFIX = dict.fromkeys(LINUX_IMAGE_PROFILES | {FS_METADATA_PROFILE} | PEER_PROFILES, "--rust-") | {"core": "--"}
-CAPTURE_FLAGS = dict.fromkeys(LINUX_IMAGE_PROFILES, "--capture-linux-images") | {
-    "fs_directory_scanner": "--capture-images",
-}
-RESOLVER_ROLES = {"C-to-Rust": "service", "Rust-to-C": "client"}
+LINUX_IMAGE_PROFILES = {"arm", ARM_ACTIVATION, "core", "datastore", "dht", GNS_LOCAL, NAMECACHE_PROFILE,
+                        NAMESTORE_PROFILE, *NAT_REGISTRATIONS, "nat_test", *PEER_PROFILES, PEERSTORE_PROFILE, "pils"}
+# These live readers also check the Cargo records of their selected actors.
+LIVE_BUILD_LOG_PROFILES = {"arm", ARM_ACTIVATION, "core", FS_METADATA_PROFILE, *NAT_REGISTRATIONS, *PEER_PROFILES}
 
 
 class Target(NamedTuple):
@@ -100,14 +98,24 @@ def binary_for(profile, role):
     return Target("bin", Path(OPTIONAL_ACTORS[profile].executables[role].build_path).name)
 
 
-def resolver_targets():
-    return {binary_for("resolver", role): direction for direction, role in RESOLVER_ROLES.items()}
+def reference_profile(name):
+    return PROFILES[name].reference_profile or name
+
+
+def reference_profiles():
+    return {reference_profile(name) for name in PROFILES}
+
+
+def print_reference_options(_args):
+    # Standalone or benchmark actors have their own build and execution plans.
+    print(" ".join(f"--with-{name.replace('_', '-')}" for name in sorted(reference_profiles())))
+    return 0
 
 
 def roles(profile):
     if custom := CUSTOM_TARGETS.get(profile):
         return {"--" + actor.replace("_", "-"): target for target, actor in custom.items()}
-    profile = PROFILES[profile].reference_profile or profile
+    profile = reference_profile(profile)
     if profile == "pils":
         return {"--rust-client": Target("example", "pils-client"), "--rust-service": binary_for(profile, "service"),
                 "--rust-identity": binary_for(profile, "identity")}
@@ -147,92 +155,27 @@ def owner(targets, target):
     return matches[0]
 
 
-def check_recorded_file(record, original, staged):
-    if (not isinstance(record, dict) or record.get("path") != str(original)
-            or original.is_symlink()):
-        raise ValueError(f"wrong original Resolver build input: {original}")
-    if record.get("sha256") != sha256(staged):
-        raise ValueError(f"Resolver build input changed: {original}")
-
-
-def stage_reviewed_resolver(directory, direction, target, package, log, *, compile_actor=False):
-    build = directory / direction
-    result = None
-    if compile_actor:
-        if build.exists() or build.is_symlink():
-            raise ValueError(f"reviewed Resolver build output already exists: {build}")
-        builder = TOOLS / "external-contracts" / "resolver_forward_hosts_receipt.py"
-        result = subprocess.run([sys.executable, "-B", builder, "build-rust", direction, "--output", directory],
-                                cwd=ROOT, stdout=subprocess.PIPE, text=True)
-    if build.is_symlink():
-        raise ValueError(f"expected a private Resolver build directory: {build}")
-    original = build / "cargo.jsonl"
-    if result is not None:
-        if original.is_file() and not original.is_symlink():
-            with original.open("rb") as source, log.open("xb") as messages:
-                shutil.copyfileobj(source, messages)
-        result.check_returncode()
-    elif not log.is_file() or log.is_symlink():
-        raise ValueError(f"no successful prior comparison artifact for {target.name}")
-    receipt = build / "build-result.json"
-    if receipt.is_symlink():
-        raise ValueError(f"expected an original Resolver build receipt: {receipt}")
-    record = json.loads(receipt.read_bytes())
-    if not isinstance(record, dict) or type(record.get("exit_code")) is not int or record["exit_code"] != 0:
-        raise ValueError(f"expected a successful initial Resolver build: {receipt}")
-    if result is None:
-        check_recorded_file(record.get("cargo_log"), original, original)
-    check_recorded_file(record.get("cargo_log"), original, log)
-    executable = target.executable(log, package.manifest)
-    if not executable.resolve(strict=True).is_relative_to(build / "target"):
-        raise ValueError(f"reviewed Resolver executable is outside its directional build: {executable}")
-    check_recorded_file(record.get("binary"), executable, executable)
-    if result is not None and (not result.stdout.strip()
-                               or Path(result.stdout.strip()).resolve(strict=True) != executable):
-        raise ValueError(f"reviewed Resolver build did not return its {target.name} executable")
-
-
-def build_targets(logs, selected, build_target, *, reused=(), on_built=None):
+def build_targets(logs, selected, build_target, *, on_built=None):
     # Preserve failure logs without leaving an older success in the consumer path.
     logs.mkdir(parents=True, exist_ok=True)
     for target in selected:
-        if target in reused:
-            continue
         log = target.log(logs)
         log.unlink(missing_ok=True)
         log.with_suffix(".incomplete.jsonl").unlink(missing_ok=True)
-    try:
-        targets = workspace_targets()
-    except (OSError, ValueError, subprocess.SubprocessError):
-        for target in reused:
-            target.log(logs).unlink(missing_ok=True)
-        raise
+    targets = workspace_targets()
     failed = False
     for target in selected:
         log = target.log(logs)
         incomplete = log.with_suffix(".incomplete.jsonl")
-        reusing = target in reused
         try:
-            record = build_target(target, owner(targets, target), log if reusing else incomplete)
-            if not reusing:
-                incomplete.rename(log)
+            record = build_target(target, owner(targets, target), incomplete)
+            incomplete.rename(log)
             if on_built is not None and record is not None:
                 on_built(log, record)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
-            if reusing:
-                log.unlink(missing_ok=True)
             print(f"{target.name}: {error}", file=sys.stderr)
             failed = True
     return int(failed)
-
-
-def build_resolver(args):
-    directory, directions = args.resolver_build.resolve(), resolver_targets()
-
-    def build_target(target, package, log):
-        stage_reviewed_resolver(directory, directions[target], target, package, log, compile_actor=True)
-
-    return build_targets(args.build_logs, sorted(directions), build_target)
 
 
 def reviewed_source_state(spec):
@@ -256,14 +199,19 @@ def compile_target(command, target, package, log, **options):
 
 
 def build(args):
-    profiles = args.profiles or PROFILES
-    if outside := set(args.reviewed_builds).difference(profiles):
+    profiles = CAMPAIGN_PROFILES if args.campaign else args.profiles or PROFILES
+    reviewed_profiles = list(dict.fromkeys(args.reviewed_builds))
+    if "all" in reviewed_profiles:
+        if len(reviewed_profiles) != 1:
+            raise ValueError("--record-build all cannot be combined with a named profile")
+        reviewed_profiles = [profile for profile in REVIEWED_BUILDS if profile in profiles]
+        if not reviewed_profiles:
+            raise ValueError("none of the selected profiles has a reviewed build")
+    if outside := set(reviewed_profiles).difference(profiles):
         raise ValueError("recorded build profiles not selected by --profile: " + ", ".join(sorted(outside)))
     selected = {target for profile in profiles for target in roles(profile).values()}
     target_dir = args.target_dir.resolve()
     logs = args.build_logs.resolve()
-    reuse = args.reuse_resolver_build.resolve() if args.reuse_resolver_build is not None else None
-    directions = {target: direction for target, direction in resolver_targets().items() if target in selected}
     # A Cargo target has one build command in this suite. Each receipt
     # independently binds the records for the roles it consumes.
     receipts = []
@@ -277,7 +225,7 @@ def build(args):
         evidence_failed = True
         print(f"{profile}: {error}", file=sys.stderr)
 
-    for profile in dict.fromkeys(args.reviewed_builds):
+    for profile in reviewed_profiles:
         spec = REVIEWED_BUILDS[profile]
         actors = {flag.removeprefix("--").replace("-", "_"): target for flag, target in roles(profile).items()}
         try:
@@ -297,9 +245,6 @@ def build(args):
             refuse("reviewed Rust builds", error)
 
     def build_target(target, package, log):
-        if reuse is not None and target in directions:
-            stage_reviewed_resolver(reuse, directions[target], target, package, log)
-            return
         command = ["cargo", "build", "--locked", "--message-format=json-render-diagnostics",
                    "--target-dir", str(target_dir), "-p", package.package, "--" + target.kind, target.name]
         required = {features[target] for features in ISOLATED_FEATURES if target in features}
@@ -319,8 +264,7 @@ def build(args):
         target, actor = record
         records[target] = dict(actor, cargo_log=file_ref(log))
 
-    result = build_targets(logs, sorted(selected), build_target,
-                           reused=directions if reuse is not None else (), on_built=record_build)
+    result = build_targets(logs, sorted(selected), build_target, on_built=record_build)
     if session is not None:
         for receipt, source in receipts:
             if missing := set(receipt.roles.values()).difference(records):
@@ -337,27 +281,14 @@ def build(args):
     return int(bool(result) or evidence_failed)
 
 
-def record_failure(output, profile, origin, phase, failure, **details):
-    print(f"{profile}: {failure}", file=sys.stderr)
-    try:
-        output.mkdir(parents=True, mode=0o700, exist_ok=True)
-        # A runner may already have reported the precise failing observation.
-        try:
-            stream = (output / "result.json").open("x", encoding="utf-8")
-        except FileExistsError:
-            return
-        with stream:
-            json.dump({"kind": "daemon-comparison-" + phase, "status": "failed", "profile": profile,
-                       "origin": origin, "failure": failure, **details}, stream, indent=2, sort_keys=True)
-            stream.write("\n")
-    except OSError as error:
-        print(f"{profile}: cannot retain failure in {output}: {error}", file=sys.stderr)
-
-
 def compare(args, targets):
     failed = False
-    profiles = args.profiles or (profile for profile in PROFILES
-                                 if profile not in GNS_LOCAL_PROFILES or args.qualify_gns_local)
+    if args.campaign:
+        profiles = CAMPAIGN_PROFILES
+    elif args.profiles or args.qualify_gns_local:
+        profiles = args.profiles or PROFILES
+    else:
+        profiles = (profile for profile in PROFILES if profile not in GNS_LOCAL_PROFILES)
     for profile in dict.fromkeys(profiles):
         contract = PROFILES[profile]
         output = args.output / profile / args.origin
@@ -367,15 +298,15 @@ def compare(args, targets):
             continue
         try:
             actors = []
-            build_log_prefix = BUILD_LOG_PREFIX.get(profile)
-            capture_gns_peer = profile == "gns" and args.capture_gns_peer
-            if capture_gns_peer:
-                build_log_prefix = "--rust-"
+            capture_gns_peer = args.retain_evidence and profile == "gns"
+            capture_linux = args.retain_evidence and profile in LINUX_IMAGE_PROFILES
+            include_build_logs = capture_linux or capture_gns_peer or profile in LIVE_BUILD_LOG_PROFILES
+            log_prefix = "--" if profile == "core" else "--rust-"
             for flag, target in roles(profile).items():
                 log = target.log(args.build_logs).resolve()
                 actors.extend((flag, target.executable(log, owner(targets, target).manifest)))
-                if build_log_prefix is not None:
-                    actors.extend((build_log_prefix + flag.removeprefix("--rust-") + "-build-log", log))
+                if include_build_logs:
+                    actors.extend((log_prefix + flag.removeprefix("--rust-") + "-build-log", log))
             if profile in {"arm", ARM_ACTIVATION, "gns", *GNS_LOCAL_PROFILES}:
                 if not args.rust_statistics:
                     raise ValueError(f"{profile} requires the native STATISTICS service from its evidence build")
@@ -384,7 +315,7 @@ def compare(args, targets):
                 if not args.rust_statistics_client:
                     raise ValueError("ARM activation requires the native STATISTICS client from its evidence build")
                 actors.extend(("--rust-statistics-client", args.rust_statistics_client))
-            if profile in GNS_LOCAL_PROFILES:
+            if capture_linux and profile in GNS_LOCAL_PROFILES:
                 if args.rust_statistics_watch_build is None:
                     raise ValueError("local GNS qualification requires the original STATISTICS WATCH service build receipt")
                 actors.extend(("--rust-statistics-watch-build", args.rust_statistics_watch_build))
@@ -401,8 +332,10 @@ def compare(args, targets):
         command = [sys.executable, "-B", TOOLS / "reference" / contract.runner,
                    "--reference", args.reference, "--expect-origin", args.origin,
                    "--output", output, *contract.arguments, *actors]
-        if capture := CAPTURE_FLAGS.get(profile):
-            command.append(capture)
+        if capture_linux:
+            command.append("--capture-linux-images")
+        if profile == "fs_directory_scanner":
+            command.append("--capture-images" if args.retain_evidence else "--observe-exec")
         if profile in PRIVATE_NETWORK:
             command = ["sh", Path(__file__).with_name("with-private-network.sh"), profile, *command, *PRIVATE_NETWORK[profile]]
         try:
@@ -413,7 +346,7 @@ def compare(args, targets):
         else:
             try:
                 require_comparison_result(output, profile, args.origin, result.returncode,
-                                          require_gns_peer_attribution=capture_gns_peer)
+                                          retain_evidence=args.retain_evidence)
             except (OSError, ValueError) as error:
                 record_failure(output, profile, args.origin, "runner", str(error), exit_code=result.returncode)
                 failed = True
@@ -423,13 +356,12 @@ def compare(args, targets):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    plan = commands.add_parser("reference-options", help="print the C build switches for this suite")
+    plan.set_defaults(run=print_reference_options)
     builder = commands.add_parser("build")
     builder.add_argument("--target-dir", type=Path, required=True)
-    builder.add_argument("--reuse-resolver-build", type=Path, help="reuse previously recorded directional Resolver builds")
-    builder.add_argument("--record-build", action="append", default=[], choices=REVIEWED_BUILDS,
-                         dest="reviewed_builds", help="retain the native Rust build for a reviewed profile")
-    resolver = commands.add_parser("build-resolver", help="build only the normal directional Resolver participants")
-    resolver.add_argument("--resolver-build", type=Path, required=True, help="parent of the new directional build receipts")
+    builder.add_argument("--record-build", action="append", default=[], choices=("all", *REVIEWED_BUILDS),
+                         dest="reviewed_builds", help="retain one reviewed Rust build or all selected reviewed builds")
     runner = commands.add_parser("compare")
     runner.add_argument("--origin", choices=BUILD_ORIGINS, required=True)
     runner.add_argument("--reference", type=Path, required=True)
@@ -437,24 +369,24 @@ def main():
     runner.add_argument("--rust-statistics-client")
     runner.add_argument("--rust-statistics-watch-build", type=Path,
                         help="original C-to-Rust WATCH build receipt reused by GNS evidence")
-    runner.add_argument("--capture-gns-peer", action="store_true",
-                        help="retain Rust build logs and daemon images for the direct GNS peer cases")
+    runner.add_argument("--retain-evidence", action="store_true",
+                        help="retain executable images and build evidence for release verification")
     runner.add_argument("--output", type=Path, required=True)
-    for command in (builder, resolver, runner):
+    for command in (builder, runner):
         command.add_argument("--build-logs", required=True, type=Path, help="Directory of per-target Cargo JSON logs")
-    builder.add_argument("--profile", action="append", dest="profiles", choices=PROFILES,
-                         help="select a build profile; default: all profiles")
-    selection = runner.add_mutually_exclusive_group()
-    selection.add_argument("--profile", action="append", dest="profiles", choices=PROFILES,
-                           help="run only the selected comparison profile")
-    selection.add_argument("--qualify-gns-local", action="store_true",
-                           help="capture local GNS address lookup and delegation separately")
+        selection = command.add_mutually_exclusive_group()
+        selection.add_argument("--profile", action="append", dest="profiles", choices=PROFILES,
+                               help="select a profile")
+        selection.add_argument("--campaign", action="store_true",
+                               help="use the CI profile selection")
+        if command is runner:
+            selection.add_argument("--qualify-gns-local", action="store_true",
+                                   help="run local GNS address lookup and delegation separately")
     builder.set_defaults(run=build)
-    resolver.set_defaults(run=build_resolver)
     runner.set_defaults(run=lambda args: compare(args, workspace_targets()))
     args = parser.parse_args()
-    if {contract.reference_profile or name for name, contract in PROFILES.items()} != OPTIONAL_ACTORS.keys():
-        parser.error("the CI runners must cover every optional reference build profile")
+    if missing := reference_profiles() - OPTIONAL_ACTORS.keys():
+        parser.error("comparison profiles without C actors: " + ", ".join(sorted(missing)))
     try:
         return args.run(args)
     except ValueError as error:

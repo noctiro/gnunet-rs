@@ -57,8 +57,8 @@ def comparison_inputs(root, *, missing=(), statistics="statistics"):
                            rust_statistics_client=root / "watch client" / "gnunet-statistics",
                            rust_statistics_watch_build=root / "watch-build" / "C-to-Rust" / "build-result.json",
                            output=root / "observations", build_logs=root / "logs", target_dir=root / "target",
-                           resolver_build=root / "reviewed", reuse_resolver_build=None, profiles=None,
-                           reviewed_builds=[], qualify_gns_local=False, capture_gns_peer=False)
+                           campaign=False, profiles=None,
+                           reviewed_builds=[], qualify_gns_local=False, retain_evidence=False)
     args.build_logs.mkdir()
     binaries = root / "unusual build directory"
     binaries.mkdir()
@@ -71,21 +71,6 @@ def comparison_inputs(root, *, missing=(), statistics="statistics"):
                "manifest_path": str(package.manifest), "executable": str(executable)}
         target.log(args.build_logs).write_text(json.dumps(row) + '\n{"reason":"build-finished","success":true}\n')
     return args, owners
-
-
-def reviewed_resolver_fixture(directory, target, raw):
-    binary = directory / "target" / "host" / "debug" / target.name
-    binary.parent.mkdir(parents=True)
-    binary.write_bytes(target.name.encode())
-    binary.chmod(0o700)
-    artifact, finish = map(json.loads, raw.splitlines())
-    artifact["executable"] = str(binary)
-    log = directory / "cargo.jsonl"
-    log.write_text(json.dumps(artifact) + "\n" + json.dumps(finish) + "\n")
-    records = {key: {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
-               for key, path in (("binary", binary), ("cargo_log", log))}
-    (directory / "build-result.json").write_text(json.dumps({"exit_code": 0, **records}))
-    return binary, log
 
 
 def retained_config(directory, role, contents):
@@ -259,32 +244,29 @@ def gns_peer_fixture(output, cases, *, attributed=False):
         lookup("peer-isolated", requester, authority, "2 s", b"", exit_code=3)
         connect("restarted", "peer-reoffer")
         lookup("peer-remote", requester, authority, "12 s", public)
-        witness = {"schema": 1, "events": events}
-        if attributed:
-            row["owned_uid"] = 1000
-            by_name = {command["name"]: command["pid"] for command in row["commands"]}
-            sockets = {
-                ("source", 1): ("source-publisher", "source-dht"),
-                ("source", 2): ("source-monitor", "source-dht"),
-                ("warm", 1): ("warm-requester-monitor", "requester-dht"),
-                ("cold", 1): ("cold-requester-monitor", "requester-dht-restarted"),
-                ("cold", 2): ("requester-gns", "requester-dht-restarted"),
-                ("cold", 3): ("requester-gns", "requester-dht-restarted"),
-            }
-            # The relay records each connection before its first observed frame.
-            with_peers = []
-            for event in events:
-                if actors := sockets.pop(tuple(event[:2]), None):
-                    with_peers.append(["open", *event[:2], *([by_name[name], 1000, 1000] for name in actors)])
-                with_peers.append(event)
-            witness = {"schema": 2, "events": with_peers}
+        row["owned_uid"] = 1000
+        by_name = {command["name"]: command["pid"] for command in row["commands"]}
+        sockets = {
+            ("source", 1): ("source-publisher", "source-dht"),
+            ("source", 2): ("source-monitor", "source-dht"),
+            ("warm", 1): ("warm-requester-monitor", "requester-dht"),
+            ("cold", 1): ("cold-requester-monitor", "requester-dht-restarted"),
+            ("cold", 2): ("requester-gns", "requester-dht-restarted"),
+            ("cold", 3): ("requester-gns", "requester-dht-restarted"),
+        }
+        with_peers = []
+        for event in events:
+            if actors := sockets.pop(tuple(event[:2]), None):
+                with_peers.append(["open", *event[:2], *([by_name[name], 1000, 1000] for name in actors)])
+            with_peers.append(event)
+        witness = {"schema": 2, "events": with_peers}
         wire = json.dumps(witness).encode()
         (directory / WITNESS_FILENAME).write_bytes(wire)
         row["peer_witness"] = {"path": WITNESS_FILENAME, "sha256": hashlib.sha256(wire).hexdigest()}
     return participants
 
 
-def fs_scanner_fixture(output, row, build_kind):
+def fs_scanner_fixture(output, row, build_kind, *, retain_images=True):
     def retain(directory, name, contents):
         path = directory / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -338,10 +320,11 @@ def fs_scanner_fixture(output, row, build_kind):
             maps = []
             for index, (path, data) in enumerate({mapped_path: content, **libraries}.items(), 1):
                 digest = hashlib.sha256(data).hexdigest()
-                ref = retain(images, Path("runtime-images") / digest, data)
+                ref = retain(images, Path("runtime-images") / digest, data) if retain_images else {"sha256": digest}
                 maps.append(dict(mapped_path=path, artifact=ref, inode=index, device=[1, 2]))
             epoch = dict(binary=maps[0]["artifact"], mapped_files=maps,
-                         loaded_files={ref["path"]: ref["sha256"] for ref in (item["artifact"] for item in maps[1:])})
+                         loaded_files={item["artifact"].get("path", item["mapped_path"]): item["artifact"]["sha256"]
+                                       for item in maps[1:]})
             if argv is not None:
                 epoch["argv"] = argv
             return epoch
@@ -359,7 +342,8 @@ def fs_scanner_fixture(output, row, build_kind):
                  }),
                  "sigterm": [{"pid": 11, "sender_pid": 10}] if native else []}
         row["process_observations"][case] = record(directory, Path(images.name) / "processes.json", trace)
-        command(case, ["python3", "-B", "-E", "linux_exec_trace.py", "--output", str(images.resolve()),
+        mode = [] if retain_images else ["--observe-only"]
+        command(case, ["python3", "-B", "-E", "linux_exec_trace.py", *mode, "--output", str(images.resolve()),
                        "--helper", helper, "--", *caller_args], scan_stdout(case))
 
     depth_input = runtime / DEPTH_INPUT
@@ -477,7 +461,7 @@ def runner_report(argv, *, code=0, nat_test_blocked=False, **observation):
         if nat_test_blocked:
             details.update(status="blocked", blockers=[NAT_EXIT_BLOCKER])
     elif profile == "fs_directory_scanner":
-        details = fs_scanner_fixture(output, cases["C-to-Rust"], build_kind)
+        details = fs_scanner_fixture(output, cases["C-to-Rust"], build_kind, retain_images="--observe-exec" not in argv)
     elif profile in {PEER_TCP, PEER_UDP}:
         transport = Transport(profile.removeprefix("peer_"))
         for case in cases:
@@ -498,6 +482,18 @@ def runner_report(argv, *, code=0, nat_test_blocked=False, **observation):
 
 
 class DaemonSuite(unittest.TestCase):
+    def test_c_build_switches_cover_comparisons_without_unrelated_actors(self):
+        options = subprocess.check_output(
+            [sys.executable, "-B", daemon_suite.__file__, "reference-options"],
+            text=True,
+        ).split()
+        self.assertIn("--with-resolver", options)
+        self.assertIn("--with-pils", options)
+        self.assertEqual(options.count("--with-gns"), 1)
+        self.assertNotIn("--with-all", options)
+        self.assertNotIn("--with-peer-quic", options)
+        self.assertNotIn("--with-fs-download-benchmark", options)
+
     def test_peer_tcp_requires_receive_observations_at_both_probe_endpoints(self):
         with tempfile.TemporaryDirectory() as directory:
             args, owners = comparison_inputs(Path(directory).resolve())
@@ -516,6 +512,11 @@ class DaemonSuite(unittest.TestCase):
                 with contextlib.redirect_stderr(io.StringIO()) as diagnostics:
                     self.assertEqual(daemon_suite.compare(args, owners), 1)
             self.assertIn("c-core-probe-exchange", diagnostics.getvalue())
+            output = args.output / PEER_TCP / args.origin
+            result = json.loads((output / "result.json").read_bytes())
+            self.assertEqual(result["status"], "failed")
+            self.assertIn("c-core-probe-exchange", result["failure"])
+            self.assertEqual(json.loads((output / "runner-result.json").read_bytes())["status"], "passed")
             (argv,), _ = invoked.call_args
             self.assertEqual(argv[1:3], [Path(daemon_suite.__file__).with_name("with-private-network.sh"), PEER_TCP])
             for flag, binary in (("--rust-node", "gnunet-node"), ("--rust-hello", "gnunet-hello")):
@@ -545,7 +546,7 @@ class DaemonSuite(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             args, owners = comparison_inputs(Path(directory).resolve())
             args.profiles = ["gns"]
-            args.capture_gns_peer = True
+            args.retain_evidence = True
             with patch.object(daemon_suite.subprocess, "run", side_effect=runner_report) as invoke:
                 self.assertEqual(daemon_suite.compare(args, owners), 0)
             (argv,), _ = invoke.call_args
@@ -563,24 +564,27 @@ class DaemonSuite(unittest.TestCase):
             with self.subTest(origin=origin), tempfile.TemporaryDirectory() as directory:
                 args, owners = comparison_inputs(Path(directory).resolve())
                 args.qualify_gns_local = True
+                args.retain_evidence = True
                 args.origin = origin
                 with patch.object(daemon_suite.subprocess, "run", side_effect=runner_report) as invoke:
                     self.assertEqual(daemon_suite.compare(args, owners), 0)
 
                 launched = {argv[2]: argv for (argv,), _ in invoke.call_args_list
                             if argv[0] == "sh" and argv[2] in {"gns", GNS_LOCAL, GNS_DELEGATION}}
+                local = launched[GNS_LOCAL]
+                self.assertEqual(local[local.index("--rust-statistics-watch-build") + 1],
+                                 args.rust_statistics_watch_build)
+                self.assertIn("--capture-linux-images", local)
+                for role, target in daemon_suite.roles(GNS_LOCAL).items():
+                    self.assertEqual(local[local.index(role + "-build-log") + 1], target.log(args.build_logs))
+                self.assertNotIn("--capture-linux-images", launched[GNS_DELEGATION])
                 for profile in (GNS_LOCAL, GNS_DELEGATION):
-                    local = launched[profile]
-                    self.assertEqual(local[local.index("--comparison-profile") + 1], profile)
-                    self.assertEqual(local[local.index("--rust-statistics-watch-build") + 1],
-                                     args.rust_statistics_watch_build)
-                    self.assertIn("--capture-linux-images", local)
-                    self.assertNotIn("--case", local)
-                    for role, target in daemon_suite.roles(profile).items():
-                        self.assertEqual(local[local.index(role + "-build-log") + 1], target.log(args.build_logs))
+                    argv = launched[profile]
+                    self.assertEqual(argv[argv.index("--comparison-profile") + 1], profile)
+                    self.assertNotIn("--case", argv)
                 extended = launched["gns"]
                 self.assertNotIn("--capture-linux-images", extended)
-                self.assertNotIn("--rust-statistics-watch-build", extended)
+                self.assertIn("--capture-peer-linux-images", extended)
                 for profile, expected in ((GNS_LOCAL, DIRECTIONS), (GNS_DELEGATION, DIRECTIONS),
                                           ("gns", daemon_suite.PROFILES["gns"].cases)):
                     result = json.loads((args.output / profile / origin / "result.json").read_bytes())
@@ -598,7 +602,7 @@ class DaemonSuite(unittest.TestCase):
             launched = {argv[argv.index("--output") + 1].parent.name: argv for argv in calls}
             arm = launched["arm"]
             self.assertEqual(arm[2].name, "arm_daemons.py")
-            self.assertIn("--capture-linux-images", arm)
+            self.assertNotIn("--capture-linux-images", arm)
             logs = {argument: arm[index + 1] for index, argument in enumerate(arm)
                     if str(argument).endswith("-build-log")}
             self.assertEqual(logs, {
@@ -611,7 +615,7 @@ class DaemonSuite(unittest.TestCase):
                 self.assertEqual(argv[argv.index("--rust-statistics") + 1], watch_service)
             activation = launched["arm_activation"]
             self.assertEqual(activation[2].name, "arm_activation.py")
-            self.assertIn("--capture-linux-images", activation)
+            self.assertNotIn("--capture-linux-images", activation)
             self.assertEqual(activation[activation.index("--rust-statistics-client") + 1], args.rust_statistics_client)
             self.assertTrue(all(activation[activation.index(flag) + 1] == path for flag, path in logs.items()))
             self.assertNotIn("--rust-statistics-client", arm)
@@ -621,6 +625,7 @@ class DaemonSuite(unittest.TestCase):
     def test_network_profiles_use_separate_namespaces_and_only_resolver_enables_dns(self):
         with tempfile.TemporaryDirectory() as directory:
             args, owners = comparison_inputs(Path(directory))
+            args.retain_evidence = True
             with patch.object(daemon_suite.subprocess, "run", side_effect=runner_report) as invoke:
                 self.assertEqual(daemon_suite.compare(args, owners), 0)
             calls = [call.args[0] for call in invoke.call_args_list]
@@ -828,7 +833,7 @@ class DaemonSuite(unittest.TestCase):
             case = "peer-C-to-Rust"
             witness = report["directions"][case]["peer_witness"]
             wire = json.loads((output / case / witness["path"]).read_bytes())
-            wire["events"][-1][1] = 4  # A valid RESULT on a connection without the connected GET.
+            wire["events"][-1][1] = 2  # The connection used for the isolated lookup.
             replace(case, witness["path"], json.dumps(wire).encode(), witness, "sha256", "not the exact block")
 
             report = json.loads(original)
@@ -857,7 +862,7 @@ class DaemonSuite(unittest.TestCase):
 
             def verify():
                 daemon_suite.require_comparison_result(output, "gns", "published", 0,
-                                                       require_gns_peer_attribution=True)
+                                                       retain_evidence=True)
 
             verify()
             for relay, connection, endpoint, substitute in (
@@ -899,7 +904,7 @@ class DaemonSuite(unittest.TestCase):
 
             def verify():
                 daemon_suite.require_comparison_result(output, "gns", "published", 0,
-                                                       require_gns_peer_attribution=True)
+                                                       retain_evidence=True)
 
             verify()
             report = json.loads(original)
@@ -1048,7 +1053,7 @@ class DaemonSuite(unittest.TestCase):
 
             def verify():
                 result.write_text(json.dumps(report))
-                daemon_suite.require_comparison_result(output, "fs_directory_scanner", "published", 0)
+                daemon_suite.require_comparison_result(output, "fs_directory_scanner", "published", 0, retain_evidence=True)
 
             verify()
             del observed[case]
@@ -1087,6 +1092,28 @@ class DaemonSuite(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "output disagrees with the expected outcome"):
                 verify()
 
+    def test_live_fs_scanner_checks_loaded_official_libraries_without_image_copies(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "fs_directory_scanner" / "pinned"
+            runner_report(["--output", output, "--observe-exec"])
+            self.assertFalse(list(output.rglob("runtime-images")))
+            daemon_suite.require_comparison_result(output, "fs_directory_scanner", "pinned", 0)
+            with self.assertRaisesRegex(ValueError, "invalid Linux process image mapping"):
+                daemon_suite.require_comparison_result(output, "fs_directory_scanner", "pinned", 0, retain_evidence=True)
+
+            result = output / "result.json"
+            report = json.loads(result.read_bytes())
+            trace_ref = report["directions"]["C-to-Rust"]["process_observations"]["metadata"]
+            trace_file = output / "C-to-Rust" / trace_ref["path"]
+            trace = json.loads(trace_file.read_bytes())
+            trace["caller"]["images"]["launching_helper"]["mapped_files"].pop()
+            raw = json.dumps(trace).encode()
+            trace_file.write_bytes(raw)
+            trace_ref["sha256"] = hashlib.sha256(raw).hexdigest()
+            result.write_text(json.dumps(report))
+            with self.assertRaisesRegex(ValueError, "did not load the official scan libraries"):
+                daemon_suite.require_comparison_result(output, "fs_directory_scanner", "pinned", 0)
+
     def test_fs_scanner_depth_limit_requires_both_c_failure_and_rust_error_stream(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "fs_directory_scanner" / "published"
@@ -1101,7 +1128,7 @@ class DaemonSuite(unittest.TestCase):
 
             def verify():
                 result.write_text(json.dumps(report))
-                daemon_suite.require_comparison_result(output, "fs_directory_scanner", "published", 0)
+                daemon_suite.require_comparison_result(output, "fs_directory_scanner", "published", 0, retain_evidence=True)
 
             verify()
             for stream in (original[:-4], original + original[-4:]):
@@ -1274,7 +1301,8 @@ class DaemonSuite(unittest.TestCase):
             self.assertEqual(argv[2].name, "namecache_daemons.py")
             self.assertNotIn("--rust-statistics", argv)
             for flag, target in targets.items():
-                self.assertEqual(argv[argv.index(flag + "-build-log") + 1], target.log(args.build_logs).resolve())
+                self.assertEqual(argv[argv.index(flag) + 1].name, target.name)
+                self.assertNotIn(flag + "-build-log", argv)
 
     def test_build_isolates_each_target_and_continues_after_a_failure(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1376,7 +1404,7 @@ class DaemonSuite(unittest.TestCase):
             with (patch.object(daemon_suite, "ROOT", root),
                   patch.object(daemon_suite, "workspace_targets", return_value=owners),
                   patch.object(rust_evidence.platform, "system", return_value="Linux"),
-                  patch.object(daemon_suite.shutil, "which", return_value=compiler),
+                  patch.object(rust_evidence.shutil, "which", return_value=compiler),
                   patch.object(daemon_suite, "reviewed_source_state", side_effect=(snapshot, snapshot, snapshot, ("other", {}))),
                   patch.object(daemon_suite.subprocess, "run", side_effect=invoke),
                   contextlib.redirect_stderr(io.StringIO()) as errors):
@@ -1439,7 +1467,7 @@ class DaemonSuite(unittest.TestCase):
             with (patch.object(daemon_suite, "ROOT", root),
                   patch.object(daemon_suite, "workspace_targets", return_value=owners),
                   patch.object(rust_evidence.platform, "system", return_value="Linux"),
-                  patch.object(daemon_suite.shutil, "which", return_value=compiler),
+                  patch.object(rust_evidence.shutil, "which", return_value=compiler),
                   patch.object(daemon_suite, "reviewed_source_state", return_value=("commit", {"Cargo.lock": daemon_suite.sha256(lock)})),
                   patch.object(daemon_suite.subprocess, "run", side_effect=invoke),
                   contextlib.redirect_stderr(io.StringIO())):
@@ -1477,13 +1505,12 @@ class DaemonSuite(unittest.TestCase):
                 self.assertFalse(receipt.exists())
 
     def test_shared_actor_has_one_native_build_and_separate_reviewed_receipts(self):
-        # DATASTORE remains an unreviewed comparison in the real catalog. This
-        # fixture supplies its prospective registry entry without changing it.
         datastore = rust_evidence.Profile("datastore-sqlite", "fixture", "test-datastore-rust-build")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             args, owners = comparison_inputs(root)
-            args.profiles = args.reviewed_builds = ["datastore", "fs_metadata"]
+            args.profiles = ["datastore", "fs_metadata"]
+            args.reviewed_builds = ["all"]
             profiles = daemon_suite.REVIEWED_BUILDS | {"datastore": datastore}
             receipts = {p: profiles[p].build_path(args.build_logs) for p in args.profiles}
             actors = {p: set(daemon_suite.roles(p).values()) for p in args.profiles}
@@ -1527,7 +1554,7 @@ class DaemonSuite(unittest.TestCase):
                   patch.object(daemon_suite, "REVIEWED_BUILDS", profiles),
                   patch.object(daemon_suite, "workspace_targets", return_value=owners),
                   patch.object(rust_evidence.platform, "system", return_value="Linux"),
-                  patch.object(daemon_suite.shutil, "which", return_value=compiler),
+                  patch.object(rust_evidence.shutil, "which", return_value=compiler),
                   patch.object(daemon_suite, "reviewed_source_state", side_effect=snapshot),
                   patch.object(daemon_suite.subprocess, "run", side_effect=invoke),
                   contextlib.redirect_stderr(io.StringIO())):
@@ -1555,95 +1582,49 @@ class DaemonSuite(unittest.TestCase):
                 self.assertTrue(exclusive.log(args.build_logs).is_file())
 
     def test_recorded_build_must_be_in_selected_profiles(self):
-        args = SimpleNamespace(profiles=["core"], reviewed_builds=["fs_metadata"])
+        args = SimpleNamespace(campaign=False, profiles=["core"], reviewed_builds=["fs_metadata"])
         with self.assertRaisesRegex(ValueError, "not selected by --profile: fs_metadata"):
             daemon_suite.build(args)
 
-    def test_reviewed_resolver_builds_only_two_actors_and_keeps_a_successful_direction(self):
+    def test_campaign_uses_the_dedicated_resolver_runs(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
-            args, owners = comparison_inputs(root)
+            args, owners = comparison_inputs(Path(directory).resolve())
+            args.campaign = True
             originals = {target: target.log(args.build_logs).read_bytes() for target in owners}
-            reviewed = {direction: target for target, direction in daemon_suite.resolver_targets().items()}
-            seen = {}
+            resolver_targets = set(daemon_suite.roles("resolver").values())
+            for target in resolver_targets:
+                target.log(args.build_logs).unlink()
+            built = []
 
-            def build(command, **options):
-                self.assertEqual(command[:2], [sys.executable, "-B"])
-                self.assertEqual(command[2].name, "resolver_forward_hosts_receipt.py")
-                self.assertEqual(command[3], "build-rust")
-                self.assertEqual(command[-2:], ["--output", args.resolver_build])
-                direction = command[4]
-                self.assertNotIn(direction, seen)
-                target = reviewed[direction]
-                actor, log = reviewed_resolver_fixture(args.resolver_build / direction, target, originals[target])
-                seen[direction] = log
-                if direction == "Rust-to-C":
-                    actor = Path(json.loads(originals[target].splitlines()[0])["executable"])
-                return subprocess.CompletedProcess(command, 0, stdout=str(actor) + "\n")
+            def build(command, *, cwd, stdout, check):
+                target = next(t for t in owners if f"--{t.kind}" in command
+                              and command[command.index(f"--{t.kind}") + 1] == t.name)
+                stdout.write(originals[target])
+                built.append(target)
 
             with (patch.object(daemon_suite, "workspace_targets", return_value=owners),
-                  patch.object(daemon_suite.subprocess, "run", side_effect=build),
-                  contextlib.redirect_stderr(io.StringIO()) as errors):
-                self.assertEqual(daemon_suite.build_resolver(args), 1)
-            self.assertCountEqual(seen.keys(), reviewed.keys())
-            self.assertIn("did not return its gnunet-resolver executable", errors.getvalue())
-            for direction, target in reviewed.items():
-                log = target.log(args.build_logs)
-                if direction == "Rust-to-C":
-                    self.assertFalse(log.exists())
-                    log = log.with_suffix(".incomplete.jsonl")
-                self.assertEqual(log.read_bytes(), seen[direction].read_bytes())
-            for target in owners.keys() - reviewed.values():
-                self.assertEqual(target.log(args.build_logs).read_bytes(), originals[target])
+                  patch.object(daemon_suite.subprocess, "run", side_effect=build)):
+                self.assertEqual(daemon_suite.build(args), 0)
+            self.assertCountEqual(built, owners.keys() - resolver_targets)
 
-    def test_broad_build_reuses_exact_resolver_builds_and_keeps_independent_actors(self):
-        for altered in (None, "binary", "original-log", "consumer-log", "failed"):
-            with self.subTest(altered=altered), tempfile.TemporaryDirectory() as directory:
-                args, owners = comparison_inputs(Path(directory).resolve())
-                args.reuse_resolver_build = args.resolver_build
-                originals = {target: target.log(args.build_logs).read_bytes() for target in owners}
-                reviewed = daemon_suite.resolver_targets()
-                logs = {}
-                rejected = None
-                for target, direction in reviewed.items():
-                    binary, log = reviewed_resolver_fixture(
-                        args.resolver_build / direction, target, originals[target])
-                    logs[target] = log
-                    consumer = target.log(args.build_logs)
-                    consumer.write_bytes(log.read_bytes())
-                    if altered is not None and direction == "Rust-to-C":
-                        if altered == "failed":
-                            consumer.unlink()
-                        else:
-                            path = {"binary": binary, "original-log": log, "consumer-log": consumer}[altered]
-                            with path.open("ab") as stream:
-                                stream.write(b"\n")
-                        rejected = target
-                called = []
+            with patch.object(daemon_suite.subprocess, "run", side_effect=runner_report) as invoked:
+                self.assertEqual(daemon_suite.compare(args, owners), 0)
+            runs = {path.name for path in args.output.iterdir()}
+            self.assertEqual(runs, daemon_suite.PROFILES.keys() - {"resolver"})
+            gns, = (call.args[0] for call in invoked.call_args_list if call.args[0][2] == "gns")
+            self.assertNotIn("--capture-peer-linux-images", gns)
+            self.assertFalse((args.output / "gns" / args.origin / "runtime-images").exists())
 
-                def build(command, *, cwd, stdout, check):
-                    self.assertEqual(command[0], "cargo")
-                    target = next(t for t in owners if f"--{t.kind}" in command
-                                  and command[command.index(f"--{t.kind}") + 1] == t.name)
-                    self.assertNotIn(target, reviewed)
-                    stdout.write(originals[target])
-                    called.append(target)
+            args.campaign = False
+            args.profiles = ["resolver"]
+            with (patch.object(daemon_suite, "workspace_targets", return_value=owners),
+                  patch.object(daemon_suite.subprocess, "run", side_effect=build)):
+                self.assertEqual(daemon_suite.build(args), 0)
+            with patch.object(daemon_suite.subprocess, "run", side_effect=runner_report):
+                self.assertEqual(daemon_suite.compare(args, owners), 0)
+            self.assertTrue((args.output / "resolver" / "pinned" / "result.json").is_file())
 
-                with (patch.object(daemon_suite, "workspace_targets", return_value=owners),
-                      patch.object(daemon_suite.subprocess, "run", side_effect=build),
-                      contextlib.redirect_stderr(io.StringIO()) as errors):
-                    self.assertEqual(daemon_suite.build(args), int(rejected is not None))
-                self.assertCountEqual(called, owners.keys() - reviewed.keys())
-                for target, original in logs.items():
-                    log = target.log(args.build_logs)
-                    if target == rejected:
-                        cause = "no successful prior comparison artifact" if altered == "failed" else "Resolver build input changed"
-                        self.assertIn(cause, errors.getvalue())
-                        self.assertFalse(log.exists())
-                    else:
-                        self.assertEqual(log.read_bytes(), original.read_bytes())
-
-    def test_ci_accepts_only_the_declared_blocker_without_rewriting_the_result(self):
+    def test_only_the_declared_blocker_remains_eligible_for_release_review(self):
         for profile, code, mutate, expected in (
             ("nat_test", 1, lambda r: None, 0),
             ("nat_test", 0, lambda r: None, 1),
@@ -1671,7 +1652,12 @@ class DaemonSuite(unittest.TestCase):
                 with (patch.object(daemon_suite.subprocess, "run", side_effect=launch),
                       contextlib.redirect_stdout(io.StringIO()) as stdout, contextlib.redirect_stderr(io.StringIO())):
                     self.assertEqual(daemon_suite.compare(args, owners), expected)
-                self.assertEqual(file.read_bytes(), raw)
+                if expected == 0:
+                    self.assertEqual(file.read_bytes(), raw)
+                    self.assertFalse(file.with_name("runner-result.json").exists())
+                else:
+                    self.assertEqual(json.loads(file.read_bytes())["status"], "failed")
+                    self.assertEqual(file.with_name("runner-result.json").read_bytes(), raw)
                 self.assertEqual("upstream lifecycle blocked" in stdout.getvalue(), expected == 0)
 
     def test_nat_test_known_timeout_requires_the_observed_callback_and_actual_cleanup(self):
@@ -1780,6 +1766,7 @@ class DaemonSuite(unittest.TestCase):
             current = root / "unusual build directory"
             args, owners = comparison_inputs(root, missing={stale.name}, statistics="")
             args.origin = "published"
+            args.retain_evidence = True
             with patch.object(daemon_suite.subprocess, "run", side_effect=runner_report) as invoke, \
                     contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(daemon_suite.compare(args, owners), 1)

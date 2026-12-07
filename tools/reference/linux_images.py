@@ -86,18 +86,20 @@ def open_mapped(root, path, expected):
 
 
 class Images:
-    """One content-addressed store for native observations in a new run directory."""
+    """Observe native executable images, optionally keeping their original bytes."""
 
-    def __init__(self, output, *, with_argv=False, reuse=False):
+    def __init__(self, output, *, with_argv=False, reuse=False, retain=True):
         self.output = Path(output)
-        self.directory = self.output / "runtime-images"
+        self.directory = self.output / "runtime-images" if retain else None
         self.with_argv = with_argv
         self.reuse = reuse
         self.retained_bytes = 0
         self.retained = {}
         if reuse:
+            if not retain:
+                raise ValueError("only retained image observations can reuse a store")
             self.refresh_extent()
-        else:
+        elif retain:
             self.directory.mkdir()
 
     def refresh_extent(self):
@@ -114,7 +116,7 @@ class Images:
                     raise ValueError("retained Linux executable images exceeded the run byte bound")
         self.retained_bytes = retained
 
-    def _retain(self, stream, expected, remaining):
+    def _reference(self, stream, expected, remaining):
         before = os.fstat(stream.fileno())
         if not stat.S_ISREG(before.st_mode) or identity(before) != expected:
             raise ValueError("mapped image no longer names the original file")
@@ -123,6 +125,8 @@ class Images:
             raise ValueError("Linux executable images exceeded the capture byte bound")
 
         state = file_state(before)
+        if self.directory is None:
+            return {"sha256": stable_digest(stream, state)}, count
         known = self.retained.get(state)
         value = None
         if known is not None or self.reuse:
@@ -183,7 +187,7 @@ class Images:
                 selected = mappings(process)
                 if original not in selected:
                     raise ValueError("owned child's executable image is absent from its maps")
-                binary, size = self._retain(image, original, CAPTURE_BYTES)
+                binary, size = self._reference(image, original, CAPTURE_BYTES)
             loaded = {}
             files = [self._mapped_file(original, selected[original], binary)]
             remaining = CAPTURE_BYTES - size
@@ -193,8 +197,8 @@ class Images:
                     if key == original:
                         continue
                     with open_mapped(root, path, key) as image:
-                        reference, size = self._retain(image, key, remaining)
-                    loaded[reference["path"]] = reference["sha256"]
+                        reference, size = self._reference(image, key, remaining)
+                    loaded[reference.get("path", os.fsdecode(path))] = reference["sha256"]
                     files.append(self._mapped_file(key, path, reference))
                     remaining -= size
             finally:

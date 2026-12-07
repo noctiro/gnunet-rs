@@ -1,12 +1,11 @@
 """Build and compare the same local IPC actors on each benchmark runner."""
 import argparse
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-import subprocess
 import sys
 
-
-COMPARE = Path(__file__).resolve().parents[2] / "performance" / "compare"
+from commands import COMPARE, build_c_driver, run
 
 
 @dataclass(frozen=True)
@@ -34,6 +33,7 @@ class Profile:
     sqlite: bool = False
     heap: bool = False
     native_cases: tuple[NativeCase, ...] = ()
+    c_driver: str | None = None
 
     def cases(self):
         return self.native_cases or (NativeCase(self.name),)
@@ -60,7 +60,8 @@ PROFILES = (
         NativeCase("datastore", "datastore-reopen", ("--payload-bytes", "8192", "--retained-records", "1024")),
     )),
     Profile("peerstore"),
-    Profile("namecache", sqlite=True, native_cases=(NativeCase("namecache"), NativeCase("namecache-cycle"))),
+    Profile("namecache", sqlite=True, native_cases=(NativeCase("namecache"), NativeCase("namecache-cycle")),
+            c_driver="namecache_client"),
     Profile("namestore", sqlite=True),
     Profile("identity"),
 )
@@ -84,11 +85,9 @@ def compare(args):
 
     def invoke(script, *argv):
         nonlocal passed
-        command = [sys.executable, "-B", COMPARE / script, *argv]
-        print("Running:", *command, flush=True)
-        result = subprocess.run(command, check=False).returncode == 0
-        passed &= result
-        return result
+        success = run(COMPARE / script, *argv)
+        passed &= success
+        return success
 
     selected = [(profile, args.native) for profile in PROFILES]
     if args.nat:
@@ -102,22 +101,30 @@ def compare(args):
         if not invoke("build_actor.py", "--app", f"gnunet-service-{profile.name}", "--output", receipt, *features):
             continue
         common = ["--reference", args.reference, "--rust-service-build", receipt]
-        if native:
-            for case in profile.cases():
-                options = ["--timeout", "90", "--operations", "2000"]
-                if (client := case.client) is not None and args.hyperfine is not None:
-                    client_receipt = build_dir / f"{case.name}-cli.json"
-                    features = ["--no-default-features", "--features", ",".join(client.features)] if client.features else []
-                    if invoke("build_actor.py", "--app", client.app, "--bin", client.binary, "--output", client_receipt,
-                              *features):
-                        options.extend(("--hyperfine", args.hyperfine, "--rust-client-build", client_receipt))
-                invoke("run.py", *common, "--profile", case.workload, *options, *case.options,
-                       "--output", output / case.name)
-        if instrument:
-            invoke("run.py", *common, "--profile", profile.name,
-                   "--valgrind", args.valgrind, "--trials", "2", "--operations", "400",
-                   "--warmup", "40", "--timeout", "90", "--output", output / f"{profile.name}-allocations")
-    return 0 if passed else 1
+        driver_build = (build_c_driver(profile.c_driver, args.reference, build_dir / f"{profile.name}-driver")
+                        if profile.c_driver is not None else nullcontext())
+        with driver_build as driver:
+            if profile.c_driver is not None:
+                if driver is None:
+                    passed = False
+                    continue
+                common.extend(("--c-driver-build", driver))
+            if native:
+                for case in profile.cases():
+                    options = ["--timeout", "90", "--operations", "2000"]
+                    if (client := case.client) is not None and args.hyperfine is not None:
+                        client_receipt = build_dir / f"{case.name}-cli.json"
+                        features = ["--no-default-features", "--features", ",".join(client.features)] if client.features else []
+                        if invoke("build_actor.py", "--app", client.app, "--bin", client.binary, "--output", client_receipt,
+                                  *features):
+                            options.extend(("--hyperfine", args.hyperfine, "--rust-client-build", client_receipt))
+                    invoke("run.py", *common, "--profile", case.workload, *options, *case.options,
+                           "--output", output / case.name)
+            if instrument:
+                invoke("run.py", *common, "--profile", profile.name,
+                       "--valgrind", args.valgrind, "--trials", "2", "--operations", "400",
+                       "--warmup", "40", "--timeout", "90", "--output", output / f"{profile.name}-allocations")
+    return int(not passed)
 
 
 def main():

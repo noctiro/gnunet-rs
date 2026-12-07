@@ -71,8 +71,8 @@ in its own project for device installation. [HAR libraries](https://github.com/o
 
 ## Package checks
 
-With OHPM, Hvigor, JDK 17 and Python 3.11 or later, verify a source module
-downloaded from the workflow. The OpenHarmony SDK home must contain the
+Verify a generated source HAR with OHPM, Hvigor, JDK 17 and Python 3.11 or
+later. The OpenHarmony SDK home must contain the
 [pinned API](sdk-release.json) directory with its application build components
 and `ark_disasm`. The verifier uses this API level for the consumer project.
 
@@ -83,10 +83,10 @@ python3 tools/ci/sdk-consumers/openharmony/verify_consumer.py /path/to/source-ha
 
 Use `--check-source` instead of `--sdk-home` for a source-only check without
 application tools. The consumer expects the full [ABI profile](abis.tsv).
-Use `--source-sha256` with the digest from the packaging job when verifying
-a CI download. The `gnunet-openharmony-consumer-unsigned-hap` artifact contains
-the HAP and `consumer.json`; record its receipt digest from the original CI
-summary.
+CI builds the independent app from the generated HAR. Release qualification
+and manual SDK runs with `retain-replay` enabled also upload the source HAR
+and the `gnunet-openharmony-consumer-unsigned-hap` artifact containing the
+HAP and `consumer.json`.
 
 ## Signed consumer lifecycle
 

@@ -1,0 +1,35 @@
+name: Prepare C reference dependencies
+description: Build the pinned C dependencies and reuse their verified source archives
+inputs:
+  output:
+    description: New directory for the private dependency prefix and build tools
+    required: true
+  jobs:
+    description: Maximum number of parallel C build jobs
+    default: '4'
+runs:
+  using: composite
+  steps:
+    - name: Restore pinned source archives
+      id: cache
+      continue-on-error: true
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: target/ci/reference-archives
+        key: reference-archives-${{ hashFiles('tools/reference/bootstrap_dependencies.py') }}
+    - name: Build the private reference dependencies
+      id: bootstrap
+      shell: bash
+      env:
+        REFERENCE_OUTPUT: ${{ inputs.output }}
+        REFERENCE_JOBS: ${{ inputs.jobs }}
+      run: |
+        python3 -B tools/reference/bootstrap_dependencies.py --output "$REFERENCE_OUTPUT" \
+          --downloads target/ci/reference-archives --jobs "$REFERENCE_JOBS"
+    - name: Cache the verified source archives
+      if: ${{ !cancelled() && steps.bootstrap.outcome == 'success' && steps.cache.outputs.cache-primary-key != '' && steps.cache.outputs.cache-hit != 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+      continue-on-error: true
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: target/ci/reference-archives
+        key: ${{ steps.cache.outputs.cache-primary-key }}

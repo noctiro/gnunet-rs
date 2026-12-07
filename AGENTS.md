@@ -29,6 +29,8 @@ continue independent work.
 - Check changed behavior and its failure path with the
   [smallest applicable profile](tests/README.md#verification-commands).
   Use one local build job when resources are tight; leave heavy runs to CI.
+- Retain CI artifacts for downstream jobs, release handoffs or failure diagnosis.
+  Reuse checked inputs while their owner can guarantee they have not changed.
 - Check the affected production root's target, features and
   [lockfiles](tools/README.md#dependency-updates) for dependency changes.
   Extend the [architecture checks](tools/README.md#architecture-checks) for

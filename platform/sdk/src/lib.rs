@@ -1,6 +1,8 @@
 //! Platform application SDK for the embedded Rust GNUnet peer.
 #![cfg(any(unix, windows))]
 
+#[cfg(all(target_os = "ios", target_abi = "macabi", target_arch = "x86_64"))]
+mod catalyst_abi;
 mod config;
 #[cfg(any(
     all(target_os = "ios", not(target_abi = "macabi")),

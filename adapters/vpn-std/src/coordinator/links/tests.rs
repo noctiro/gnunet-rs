@@ -2,6 +2,7 @@ use super::*;
 use crate::coordinator::Action;
 use gnunet_cadet::client as mq;
 use gnunet_types::{AbsoluteTime, MonoInstant};
+use gnunet_wire::ip as packet;
 use tokio::time::Instant;
 
 fn channel<'id>(
@@ -65,10 +66,10 @@ fn a_pending_open_follows_its_original_flow_after_compaction() -> Result<(), Err
         udp[..2].copy_from_slice(&port.to_be_bytes());
         udp[2..4].copy_from_slice(&443u16.to_be_bytes());
         let mut raw = [0; 28];
-        let length = core::packet::build(
+        let length = packet::build(
             core::Address::V4([198, 51, 100, 12]),
             destination,
-            core::packet::UDP,
+            packet::UDP,
             &udp,
             &mut raw,
         )?;

@@ -39,7 +39,7 @@ def assemble(root, source, rust_build, statistics_build, run, output, direction,
     root = root.resolve()
     slot = ReviewedSlot.load(profile.CASE, profile.PROFILE, profile.ADAPTER, direction, source)
     inputs = slot.implementation_inputs()
-    tracked = gate.tracked_inputs(source) if source is not None else None
+    tracked = slot.pinned_inputs(source)
     receipt = {"kind": "external-boundary-receipt", "requirement": profile.CASE, "profile": profile.PROFILE,
                "adapter": profile.ADAPTER, "direction": direction, "result": "pass", "implementation_inputs": inputs,
                "observation": regular_ref(run, root), "artifacts": []}
@@ -62,7 +62,7 @@ def assemble(root, source, rust_build, statistics_build, run, output, direction,
                    artifacts=[{"path": path, "sha256": digest} for path, digest in sorted(artifacts.by_path.items())])
     arm.require(profile.statistics_record(receipt) == requirements.watch_ref, "wrong native STATISTICS build receipt")
     validate_build(artifacts, receipt, requirements)
-    arm.require(slot.implementation_inputs() == inputs and (source is None or gate.tracked_inputs(source) == tracked),
+    arm.require(slot.implementation_inputs() == inputs and slot.pinned_inputs(source) == tracked,
                 "sources changed while assembling ARM evidence")
     return export(root, output, [(receipt, slot)], record_prefix=record_prefix)
 

@@ -24,7 +24,6 @@ CONTROL = "gnunet-dns-control"
 PROVIDER = "gnunet-dns-proxy"
 MINIMUM_MACOS = "15.0"
 ARCHIVE = "gnunet-dns-unsigned.zip"
-RECEIPT = "unsigned-package.json"
 
 
 def output_of(*command):
@@ -176,25 +175,14 @@ def package(target, destination):
             raise ValueError("the ZIP did not preserve the package paths, bytes and executable modes")
         if source_revision() != revision:
             raise ValueError("source revision changed while building the unsigned package")
-        receipt = {
-            "schema": 1,
-            "kind": "macos-dns-unsigned-package",
-            "source_revision": revision,
-            "target": target,
-            "architecture": arch,
-            "archive": {"name": archive.name, "bytes": archive.stat().st_size, "sha256": sha256(archive)},
-        }
-        report = work / RECEIPT
-        report.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
         archive.rename(destination / ARCHIVE)
-        report.rename(destination / RECEIPT)
     print(f"Verified unsigned DNS application package: {destination / ARCHIVE}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", choices=ARCHITECTURES, required=True)
-    parser.add_argument("--output", type=Path, required=True, help="new directory under target/ for the ZIP and receipt")
+    parser.add_argument("--output", type=Path, required=True, help="new directory under target/ for the ZIP")
     options = parser.parse_args()
     try:
         package(options.target, options.output.resolve())

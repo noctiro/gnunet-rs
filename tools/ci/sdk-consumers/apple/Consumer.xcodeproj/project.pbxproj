@@ -34,7 +34,7 @@
             buildRules = ();
             dependencies = (000000000000000000000024, 000000000000000000000034);
             name = Consumer;
-            packageProductDependencies = (000000000000000000000008);
+            packageProductDependencies = (000000000000000000000008, 00000000000000000000004E);
             productName = Consumer;
             productReference = 00000000000000000000000C;
             productType = "com.apple.product-type.application";
@@ -54,7 +54,7 @@
         000000000000000000000007 = {
             isa = PBXFrameworksBuildPhase;
             buildActionMask = 2147483647;
-            files = (00000000000000000000000A);
+            files = (00000000000000000000000A, 00000000000000000000004F);
             runOnlyForDeploymentPostprocessing = 0;
         };
         000000000000000000000008 = {
@@ -476,6 +476,15 @@
             lastKnownFileType = text.plist.entitlements;
             path = Provider.entitlements;
             sourceTree = "<group>";
+        };
+        00000000000000000000004E = {
+            isa = XCSwiftPackageProductDependency;
+            package = 000000000000000000000003;
+            productName = GNUnetGNSClient;
+        };
+        00000000000000000000004F = {
+            isa = PBXBuildFile;
+            productRef = 00000000000000000000004E;
         };
     };
     rootObject = 000000000000000000000001;

@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import json
 import signal
+import sys
 
 from inputs import Inputs
 
@@ -11,11 +12,12 @@ def failure_message(error):
 
 
 @contextmanager
-def recording(output, report, *, complete=None):
+def recording(output, report, *, complete=None, on_success=None):
     """Bind run inputs and publish the report after their final verification.
 
     An optional completion check can fail an aggregate run whose cases
-    recorded their own failures and completed normal cleanup.
+    recorded their own failures and completed normal cleanup. The success hook
+    runs after input verification, before the report is written.
     """
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     report["status"] = "failed"
@@ -38,6 +40,7 @@ def recording(output, report, *, complete=None):
         completed = complete is None or bool(complete())
     except (Exception, KeyboardInterrupt) as error:
         report["failure"] = failure_message(error)
+        print(f"{output.name}: {report['failure']}", file=sys.stderr)
     finally:
         signal.signal(signal.SIGTERM, previous)
         if inputs is None:
@@ -47,10 +50,18 @@ def recording(output, report, *, complete=None):
                 inputs.verify()
             except (Exception, KeyboardInterrupt) as error:
                 report["input_failure"] = failure_message(error)
+                print(f"{output.name}: input verification: {report['input_failure']}", file=sys.stderr)
             else:
                 report["inputs_verified"] = True
                 if completed:
-                    report["status"] = "passed"
+                    try:
+                        if on_success is not None:
+                            on_success()
+                    except (Exception, KeyboardInterrupt) as error:
+                        report["failure"] = failure_message(error)
+                        print(f"{output.name}: {report['failure']}", file=sys.stderr)
+                    else:
+                        report["status"] = "passed"
         with (output / "result.json").open("x", encoding="utf-8") as stream:
             json.dump(report, stream, allow_nan=False, indent=2)
             stream.write("\n")

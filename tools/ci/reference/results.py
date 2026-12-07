@@ -1,5 +1,7 @@
 """Decide whether a fresh daemon comparison satisfies its CI profile."""
+from functools import partial
 import json
+import sys
 
 from reference.build_reference import BUILD_ORIGINS
 from reference.daemon_compare.gns_delegation_contract import PROFILE as GNS_DELEGATION
@@ -17,15 +19,40 @@ from gns_peer_result import require_gns_peer_result
 from nat_auto_result import require_nat_auto_result
 from nat_result import verify as verify_nat_result
 from nat_test_result import require_nat_test_result
-from peer_tcp_result import require_peer_tcp_case
+from peer_tcp_result import require_live_peer_tcp_case, require_peer_tcp_case
 from retained_linux_images import RetainedLinuxImages
+
+
+def record_failure(output, profile, origin, phase, failure, **details):
+    print(f"{profile}: {failure}", file=sys.stderr)
+    try:
+        output.mkdir(parents=True, mode=0o700, exist_ok=True)
+        result = output / "result.json"
+        if phase == "runner" and result.is_file():
+            try:
+                observed = json.loads(result.read_bytes())
+            except ValueError:
+                observed = None
+            if isinstance(observed, dict) and observed.get("status") == "failed":
+                return  # The runner already recorded the failed observation.
+            # Keep rejected observations for diagnosis, outside release intake.
+            result.rename(output / "runner-result.json")
+        report = {"kind": "daemon-comparison-" + phase, "status": "failed", "profile": profile,
+                  "origin": origin, "failure": failure, **details}
+        with result.open("x", encoding="utf-8") as stream:
+            json.dump(report, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+    except FileExistsError:
+        pass
+    except OSError as error:
+        print(f"{profile}: cannot retain failure in {output}: {error}", file=sys.stderr)
 
 
 def observation_rows(profile, case, row):
     if profile == "dht" and case == DHT_PEERS:
         field, required = "nodes", {"c", "rust"}
     elif profile == "resolver":
-        # CI always runs this profile with --private-dns.
+        # The standalone comparison runs both lookup types with --private-dns.
         field, required = "profiles", {"forward-hosts", "reverse-ptr"}
     else:
         return (("local", row),)
@@ -38,17 +65,19 @@ def observation_rows(profile, case, row):
     return children.items()
 
 
-def peer_reviewer(profile):
+def peer_reviewer(profile, images):
     if profile == PEER_TCP:
-        return require_peer_tcp_case
-    if profile == Transport.UDP.profile:
-        from peer_udp_result import require_peer_udp_case
+        live, release = require_live_peer_tcp_case, require_peer_tcp_case
+    elif profile == Transport.UDP.profile:
+        from peer_udp_result import require_live_peer_udp_case, require_peer_udp_case
 
-        return require_peer_udp_case
-    return None
+        live, release = require_live_peer_udp_case, require_peer_udp_case
+    else:
+        return None
+    return live if images is None else partial(release, images=images)
 
 
-def require_comparison_result(output, profile, origin, returncode, *, require_gns_peer_attribution=False):
+def require_comparison_result(output, profile, origin, returncode, *, retain_evidence=False):
     contract = PROFILES[profile]
     try:
         report = json.loads((output / "result.json").read_bytes())
@@ -63,10 +92,9 @@ def require_comparison_result(output, profile, origin, returncode, *, require_gn
         raise ValueError(f"{profile}: expected {contract.group} {contract.cases}")
     if profile in {"dht", "gns", GNS_DELEGATION, PEER_TCP, Transport.UDP.profile}:
         require_reference_manifest(output, report)
-    peer_replay = peer_reviewer(profile)
-    capture_images = (profile in {"dht", GNS_DELEGATION} or peer_replay is not None
-                      or (profile == "gns" and require_gns_peer_attribution))
-    images = RetainedLinuxImages(output) if capture_images else None
+    images = (RetainedLinuxImages(output) if retain_evidence
+              and profile in {"dht", "gns", PEER_TCP, Transport.UDP.profile} else None)
+    peer_replay = peer_reviewer(profile, images)
     blocked = False
     for case, row in rows.items():
         if not isinstance(row, dict) or "failure" in row:
@@ -87,7 +115,7 @@ def require_comparison_result(output, profile, origin, returncode, *, require_gn
                 if profile == "nat_auto":
                     require_nat_auto_result(output / case, case, part, observed)
                 elif profile == "fs_directory_scanner":
-                    require_fs_scan_result(output, case, part, report)
+                    require_fs_scan_result(output, case, part, report, retain_images=retain_evidence)
                 elif profile == "dht" and case in DHT_SQLITE_CASES:
                     require_dht_sqlite_result(output / case, case, part, checks, report.get("participants"))
                 elif profile == "gns" and case in GNS_PEER_CASES:
@@ -95,7 +123,7 @@ def require_comparison_result(output, profile, origin, returncode, *, require_gn
                                             images=images)
                 elif profile == GNS_DELEGATION:
                     try:
-                        require_gns_delegation_result(output / case, case, part, report, images)
+                        require_gns_delegation_result(output / case, case, part, report, images=None)
                     except (AttributeError, IndexError, KeyError, TypeError) as error:
                         raise ValueError(f"{case}: malformed GNS delegation observation") from error
         if profile != "nat_test" and (row.get("status") != "passed" or "blocker" in row):
@@ -105,7 +133,7 @@ def require_comparison_result(output, profile, origin, returncode, *, require_gn
     if peer_replay is not None:
         peers = set()
         for case, row in rows.items():
-            observed = peer_replay(output / case, case, row, report, images=images)
+            observed = peer_replay(output / case, case, row, report)
             if peers & observed:
                 raise ValueError(f"{case}: reused original private peer identity")
             peers.update(observed)
@@ -115,6 +143,6 @@ def require_comparison_result(output, profile, origin, returncode, *, require_gn
             return
     elif returncode == 0 and report.get("status") == "passed" and "blockers" not in report:
         if profile in NAT_REGISTRATION_PROFILES:
-            verify_nat_result(output, report, origin, profile=profile)
+            verify_nat_result(output, report, origin, profile=profile, require_images=retain_evidence)
         return
     raise ValueError(f"runner exited with status {returncode}, result={report.get('status')!r}")

@@ -71,16 +71,15 @@ def run(args, report):
     fixture = FIXTURES[profile]
     logs = {role: getattr(args, role + "_build_log") for role in RUST_TARGETS}
     supplied = {role for role, path in logs.items() if path is not None}
-    if supplied != (logs.keys() if args.capture_linux_images else set()):
-        raise ValueError("NAT image capture and both Rust build logs must be supplied together")
+    if supplied not in (set(), logs.keys()) or (args.capture_linux_images and not supplied):
+        raise ValueError("NAT requires both Rust build logs for image capture")
     with client_service_comparison(args, report, PROFILE) as actors:
         report.update(run_directory=str(args.output), workspace=str(ROOT), **profile_fields(profile))
         digests = {}
-        images = None
-        if args.capture_linux_images:
+        if supplied:
             rust = {role: getattr(actors, role) for role in RUST_TARGETS}
             digests = bind_build_logs(args.output, report, rust, RUST_TARGETS, logs)
-            images = Images(args.output, with_argv=True)
+        images = Images(args.output, with_argv=True) if args.capture_linux_images else None
         for direction, (client, service) in DIRECTIONS.items():
             with comparison_case(report["directions"], direction) as observation:
                 observation["actors"] = {"client": client, "service": service}

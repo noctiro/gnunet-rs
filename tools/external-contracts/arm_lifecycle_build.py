@@ -12,7 +12,7 @@ from reference.layout import CONFIG_HEADER, LIBEXEC, UTIL_LIBRARY
 from resolver_forward_hosts import absolute, successful
 from statistics_watch_initial import (
     BUILD_KIND as WATCH_BUILD_KIND, BUILD_SCHEMA as WATCH_BUILD_SCHEMA, PROFILES as WATCH_PROFILES, WatchProfile,
-    build_input, check_reference, compiler_host, decode, require,
+    build_input, check_reference, compiler_host, decode, native_actor_argv, native_actor_path, require,
 )
 
 
@@ -278,12 +278,8 @@ def validate_build(artifacts, receipt, requirements):
         target_dir = cargo.parent.parent / "target"
         profile = requirements.watch_profile
         target = watch_target(profile)
-        argv = ["cargo", "build", "--locked", "--offline", "--jobs", "1", "--package", target.package,
-                "--bin", target.program, "--target", host, "--target-dir", str(target_dir), "--message-format=json"]
-        if profile.feature is not None:
-            argv.extend(("--no-default-features", "--features", profile.feature))
-        require(watch["argv"] == argv
-                and absolute(watch["binary"]["path"]) == target_dir / host / "debug" / target.program,
+        require(watch["argv"] == native_actor_argv(target.package, target.program, target_dir, feature=profile.feature)
+                and absolute(watch["binary"]["path"]) == native_actor_path(target_dir, target.program),
                 "wrong shared STATISTICS native build command")
         raw = artifacts.read(build_input(build, watch["cargo_log"]))
         check_cargo(raw, watch["binary"], target, absolute(watch["lockfile"]["path"]).parent,

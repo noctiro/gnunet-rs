@@ -85,7 +85,7 @@ def source_tree(source):
     return entries
 
 
-def source_state(source, inputs):
+def _verify_source_inputs(source, inputs):
     release = published_target()
     if source.name != release.directory or set(inputs) != {"archive", "signature", "signing_key", "verification"}:
         raise ValueError("missing published release source or provenance inputs")
@@ -95,6 +95,11 @@ def source_state(source, inputs):
     for key in ("archive", "signature"):
         if inputs[key]["sha256"] != getattr(release, key + "_sha256"):
             raise ValueError("published release input does not match policy: " + key)
+    return release
+
+
+def source_state(source, inputs):
+    release = _verify_source_inputs(source, inputs)
     expected = archive_tree(Path(inputs["archive"]["path"]), release.directory)
     observed = source_tree(source)
     if observed != expected:
@@ -102,6 +107,12 @@ def source_state(source, inputs):
                     if observed.get(name) != expected.get(name))
         raise ValueError("extracted release tree differs from signed archive: " + name)
     return dict(release.identity(), source_tree_sha256=tree_digest(expected))
+
+
+def source_unchanged(source, inputs, verified_state):
+    """Recheck the extraction and publication files against an already verified source."""
+    release = _verify_source_inputs(source, inputs)
+    return dict(release.identity(), source_tree_sha256=tree_digest(source_tree(source))) == verified_state
 
 
 def verify_signature(release, archive, signature, key, log):

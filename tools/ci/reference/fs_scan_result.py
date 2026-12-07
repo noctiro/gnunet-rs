@@ -1,4 +1,4 @@
-"""Check that Linux FS scanner results retain the observed images and output."""
+"""Check the Linux FS scanner process trace and actual command output."""
 
 from dataclasses import dataclass
 import hashlib
@@ -11,7 +11,8 @@ from reference.daemon_compare.fs_scan_contract import (
     scan_stdout, verify_depth_wire, verify_trace,
 )
 from reference.layout import FS_LIBRARY, LIBEXEC, UTIL_LIBRARY
-from reference.linux_image_contract import CAPTURE_BYTES, IMAGE_COUNT, READ_BYTES
+from reference.linux_image_contract import CAPTURE_BYTES, READ_BYTES
+from reference.linux_image_mappings import snapshot_mappings
 
 
 PROFILE = "fs_directory_scanner"
@@ -140,34 +141,22 @@ def official_libraries(reference, probe):
     return result
 
 
-def require_retained_images(artifacts, directory, trace):
+def verify_images(artifacts, directory, trace, *, retained):
     seen = set()
     remaining = CAPTURE_BYTES
     for role in ("caller", "helper"):
         actor = trace[role]
         for phase in actor["images"].values():
-            maps = phase.get("mapped_files")
-            if not isinstance(maps, list) or not 0 < len(maps) <= IMAGE_COUNT:
-                raise ValueError(f"missing FS scanner maps: {role}")
-            loaded = {}
-            for index, entry in enumerate(maps):
-                image = entry.get("artifact") if isinstance(entry, dict) else None
-                expected = image.get("sha256") if isinstance(image, dict) else None
-                if not valid_digest(expected):
-                    raise ValueError("invalid FS scanner content-addressed image reference")
-                location = Path("runtime-images") / expected
-                if image.get("path") != location.as_posix():
-                    raise ValueError("invalid FS scanner content-addressed image reference")
-                if index:
-                    loaded[image["path"]] = expected
-                elif entry.get("mapped_path") != actor["program"] or image != phase["binary"]:
-                    raise ValueError(f"wrong executable in FS scanner maps: {role}")
+            mappings = snapshot_mappings(phase, {"path": actor["program"], "sha256": phase["binary"]["sha256"]},
+                                         retained=retained)
+            if not retained:
+                continue
+            for _, image in mappings:
+                expected = image["sha256"]
                 if expected in seen:
                     continue
-                remaining -= artifacts.image(directory / location, expected, remaining)
+                remaining -= artifacts.image(directory / image["path"], expected, remaining)
                 seen.add(expected)
-            if loaded != phase.get("loaded_files"):
-                raise ValueError(f"FS scanner dependency index disagrees with the maps: {role}")
 
 
 def command_stdout(artifacts, directory, command, expected_argv, *, code, limit, wrapped=False):
@@ -181,8 +170,8 @@ def command_stdout(artifacts, directory, command, expected_argv, *, code, limit,
     return artifacts.read(directory / name, command.get("stdout_sha256"), limit)
 
 
-def require_fs_scan_result(output, direction, row, report, *, relocated=False) -> VerifiedCapture:
-    """Verify retained files locally and the Linux process paths at capture time."""
+def require_fs_scan_result(output, direction, row, report, *, retain_images=True, relocated=False) -> VerifiedCapture:
+    """Verify process observations and, for offline review, the retained image bytes."""
     if direction != "C-to-Rust":
         raise ValueError("invalid FS scanner comparison direction")
     artifacts = _RetainedArtifacts(output)
@@ -249,8 +238,9 @@ def require_fs_scan_result(output, direction, row, report, *, relocated=False) -
         input_path = observed_path(caller_args[2])
         if input_path.parent != root / location[0]:
             raise ValueError(f"{case}: unexpected FS scanner fixture path")
-        require_retained_images(artifacts, directory / images, trace)
-        suffix = ["--output", str(root / images), "--helper", str(executable), "--", *caller_args]
+        verify_images(artifacts, directory / images, trace, retained=retain_images)
+        mode = [] if retain_images else ["--observe-only"]
+        suffix = [*mode, "--output", str(root / images), "--helper", str(executable), "--", *caller_args]
         expected = scan_stdout(case)
         command = by_case[case]
         actual = command_stdout(artifacts, directory, command, suffix, code=0, limit=len(expected), wrapped=True)

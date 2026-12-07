@@ -19,6 +19,7 @@ package or the smallest applicable verification group.
 | `cargo xtask verify runtime` | IPC, service, storage, startup and recovery scenarios |
 | `cargo xtask verify test` | Workspace tests with all native features, including runtime scenarios |
 | `cargo xtask verify embedded` | [Embedded compilation](#embedded-compilation) and 32-bit Clippy for TCP and SETU |
+| `cargo xtask verify postgres` | Storage, restart and transaction tests; set `GNUNET_TEST_POSTGRES_DSN` to a newly created disposable database |
 
 `cargo xtask verify` runs source, tool, native and embedded checks. Use the
 separate [C comparison commands](#official-c-comparisons) for reference checks.
@@ -52,15 +53,16 @@ finish. Keep generated evidence under `target/`.
 
 ## Continuous integration
 
-The [quality workflow](../.github/workflows/quality.yml) exposes the required
-`ci-complete` job. Native checks and desktop packaging share the
+The [quality workflow](../.github/workflows/quality.yml) reports its combined
+result in `ci-complete`. Native checks, macOS and FreeBSD interoperability, and
+desktop release packaging share the
 [desktop profiles](../tools/ci/desktop/profiles.json).
 
 | Target | Coverage |
 | --- | --- |
-| Linux and macOS | Native checks and workspace tests on both architectures |
-| Windows | Native checks, workspace tests and desktop tooling on both architectures |
-| FreeBSD | Native checks and tool tests in unprivileged VMs |
+| Linux and macOS | Native checks and workspace tests on x86_64 and ARM64 |
+| Windows | Native checks, workspace tests and desktop tooling on x86_64 and ARM64 |
+| FreeBSD | Native checks and tool tests as an unprivileged user in x86_64 VMs |
 | NixOS | [Package and service VM tests](../.github/workflows/nixos.yml) |
 | Embedded | [Cortex-M0, Cortex-M4 and RV32IMAC](#embedded-compilation) |
 | Android, Apple and OpenHarmony | SDK packages and [platform consumers](../platform/sdk/README.md) |
@@ -74,7 +76,7 @@ python3 -B tools/check_tools.py --list
 ```
 
 Use Python 3.11 or newer with assertions enabled. The Windows matrix runs the
-desktop group. Results are recorded under `target/tool-controls/`.
+desktop group. Failed checks leave their report and logs under `target/tool-controls/`.
 
 ## Embedded compilation
 
@@ -107,8 +109,9 @@ cargo xtask verify reference
 For installed programs, see the
 [STATISTICS daemon comparison](../tools/reference/README.md#compare-statistics-clients-and-services)
 and the [other reference profiles](../tools/reference/README.md).
-Use the [evidence guide](../tools/external-contracts/README.md#release-evidence)
-to read bundles from the [official workflow](../.github/workflows/official-reference.yml).
+The [official workflow](../.github/workflows/official-reference.yml) checks raw
+results in the comparison job. See [Release acceptance](../spec/gnunet/external/RELEASE.md)
+for candidate reports.
 
 ## Specialized profiles
 

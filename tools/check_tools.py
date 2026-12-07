@@ -18,7 +18,6 @@ EXCLUDED = {"target", ".git", "__pycache__"}
 SELF_TESTS = (
     "tools/api_inventory/check.py",
     "tools/interop/run_reference.py",
-    "tools/reference/hello_owner.py",
 )
 # These checks are standalone programs rather than unittest modules.
 SCRIPT_SUITES = {
@@ -119,7 +118,7 @@ def run_unittest_file(path):
 def run(root, sources, suites, timeout, output, group):
     output.mkdir(parents=True, exist_ok=False)
     syntax = check_syntax(root, sources)
-    results = []
+    failed = []
     for index, suite in enumerate(suites):
         started = time.monotonic()
         reason = None
@@ -151,22 +150,24 @@ def run(root, sources, suites, timeout, output, group):
                 log.seek(0, os.SEEK_END)
                 log.seek(max(0, log.tell() - 8192))
                 print(log.read().decode("utf-8", errors="replace"), file=sys.stderr)
-        result = {
-            "suite": suite[0], "argv": argv, "exit_code": status, "failure": reason,
-            "seconds": round(time.monotonic() - started, 3),
-            "log": log_path.name,
-        }
-        results.append(result)
-        print(f"{'FAIL' if reason else 'PASS'} {' '.join(suite)} ({result['seconds']:.2f}s)", flush=True)
-    failed = [row for row in results if row["failure"] is not None]
-    print(f"\nTool suites: {len(results) - len(failed)}/{len(results)} passed", flush=True)
+        if reason is None:
+            log_path.unlink()
+        elapsed = time.monotonic() - started
+        if reason is not None:
+            failed.append({"suite": suite[0], "argv": argv, "exit_code": status,
+                           "failure": reason, "seconds": round(elapsed, 3), "log": log_path.name})
+        print(f"{'FAIL' if reason else 'PASS'} {' '.join(suite)} ({elapsed:.2f}s)", flush=True)
+    passed = len(suites) - len(failed)
+    print(f"\nTool suites: {passed}/{len(suites)} passed", flush=True)
+    if not (syntax["failures"] or failed):
+        output.rmdir()
+        return 0
     for row in failed:
         print(f"FAILED {row['suite']}: {row['failure']}", file=sys.stderr)
-    passed = not (syntax["failures"] or failed)
-    report = {"status": "passed" if passed else "failed", "group": group, "syntax": syntax, "suites": results}
+    report = {"group": group, "syntax": syntax, "suites_passed": passed, "suites_failed": failed}
     (output / "result.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"Tool logs: {output}", flush=True)
-    return 0 if passed else 1
+    return 1
 
 
 def main():

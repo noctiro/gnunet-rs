@@ -18,8 +18,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && format('manual-{0}', github.run_id) || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' && !startsWith(github.ref, 'refs/tags/v') }}
 
 jobs:
   security:
@@ -35,18 +35,35 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
         with:
           persist-credentials: false
       - name: Check workflow syntax and expressions
+        timeout-minutes: 5
         run: |
           curl --fail --silent --show-error --location https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o "$RUNNER_TEMP/actionlint.tar.gz"
           echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
           "$RUNNER_TEMP/actionlint" -color
       - uses: ./.github/actions/setup-rust
+        id: rust
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         with:
           verification: 'true'
-      - run: cargo xtask verify source --log-dir target/ci/source
+      - name: Check workspace lockfiles and prepare offline policy inputs
+        id: lockfiles
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        run: sh tools/ci/cargo-locks.sh fetch
+      - name: Save Cargo inputs for Linux x64
+        if: ${{ !cancelled() && steps.lockfiles.outcome == 'success' && steps.rust.outputs.cache-save-key != '' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: &cargo-inputs
+          path: ${{ steps.rust.outputs.cache-paths }}
+          key: ${{ steps.rust.outputs.cache-save-key }}
+      - name: Check repository source policies
+        if: ${{ !cancelled() && steps.lockfiles.outcome == 'success' }}
+        run: cargo xtask verify source --log-dir target/ci/source
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
@@ -54,6 +71,7 @@ jobs:
           path: target/ci/source
           if-no-files-found: ignore
           retention-days: 7
+          overwrite: true
 
   tools:
     name: Tool controls (${{ matrix.os }})
@@ -82,19 +100,22 @@ jobs:
         with:
           name: tool-controls-${{ matrix.os }}
           path: target/tool-controls
+          if-no-files-found: ignore
           retention-days: 7
+          overwrite: true
 
   native:
-    needs: [checks, profiles]
+    needs: profiles
     name: Native workspace (${{ matrix.name }})
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.profiles.outputs.matrix) }}
+      matrix: ${{ fromJSON(needs.profiles.outputs.plan).native }}
     runs-on: ${{ matrix.runner }}
     # Leave time outside each phase for toolchain setup and failure artifacts.
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-rust
@@ -113,17 +134,11 @@ jobs:
         timeout-minutes: 5
         run: python -B tools/check_tools.py --group desktop
       - name: Check Apple DNS Proxy routes and configuration
-        if: matrix.system == 'Darwin'
-        run: |
-          xcrun swiftc -j1 -parse-as-library \
-            adapters/apple-dns-proxy/src/tcp/endpoint_interface.swift \
-            adapters/apple-dns-proxy/tests/site_tcp_endpoint.swift -o "$RUNNER_TEMP/site-tcp-endpoint"
-          "$RUNNER_TEMP/site-tcp-endpoint"
-          xcrun swiftc -j1 -swift-version 6 -parse-as-library \
-            platform/apple/Sources/GNUnetNode/DnsProxyConfiguration.swift \
-            tests/native-fixtures/apple-dns/startup_configuration.swift -o "$RUNNER_TEMP/dns-startup-configuration"
-          "$RUNNER_TEMP/dns-startup-configuration"
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && matrix.system == 'Darwin' }}
+        timeout-minutes: 5
+        run: sh tests/native-fixtures/apple-dns/check.sh
       - name: Check native feature profiles, Clippy and rustdoc
+        id: native-checks
         if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
         timeout-minutes: 50
         run: cargo xtask verify native-checks --log-dir target/ci/native
@@ -136,10 +151,19 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=lld
       - name: Run native workspace tests
+        id: native-tests
         if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
         timeout-minutes: 80
         run: cargo xtask verify test --log-dir target/ci/native
         env: *native_environment
+      - name: Save Cargo inputs outside the Linux x64 source job
+        if: >-
+          ${{ !cancelled() && steps.rust.outputs.cache-save-key != ''
+          && (matrix.system != 'Linux' || matrix.machine != 'x86_64')
+          && steps.native-checks.outcome == 'success' && steps.native-tests.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *cargo-inputs
       - uses: ./.github/actions/freebsd-vm
         if: matrix.system == 'FreeBSD'
         timeout-minutes: 130
@@ -148,8 +172,9 @@ jobs:
           arch: ${{ matrix.machine }}
           host: ${{ matrix.target }}
           workload: native
+          workload-timeout-minutes: 115
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !success() }}
+        if: failure()
         timeout-minutes: 5
         with:
           name: native-logs-${{ matrix.name }}
@@ -158,9 +183,9 @@ jobs:
             target/tool-controls
           if-no-files-found: ignore
           retention-days: 7
+          overwrite: true
 
   embedded:
-    needs: checks
     name: GNUnet no_std Cortex-M0, Cortex-M4 and RV32IMAC
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -181,12 +206,12 @@ jobs:
           path: target/ci/embedded
           if-no-files-found: ignore
           retention-days: 7
+          overwrite: true
 
   postgres:
     name: PostgreSQL storage
-    needs: checks
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     services:
       store:
         image: postgres:17-alpine
@@ -207,53 +232,67 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-rust
       - name: Exercise storage and transaction settlement
+        timeout-minutes: 20
         env:
           GNUNET_TEST_POSTGRES_DSN: postgres://gnunet_test:gnunet-test@127.0.0.1:${{ job.services.store.ports['5432'] }}/gnunet_storage_test?sslmode=disable
-        run: |
-          cargo test --locked -p gnunet-postgres-host --test session -- --ignored
-          cargo test --locked -p gnunet-datastore-host --features postgres --test postgres -- --ignored
-          cargo test --locked -p gnunet-dht-service-host --features postgres --lib ::postgres:: -- --ignored
-          cargo test --locked -p gnunet-service-namecache --test normal_process -- --ignored
-          cargo test --locked -p gnunet-namestore-host --features postgres --test native postgres_batch_monitor_writer_lease_and_restart -- --ignored
+        run: cargo xtask verify postgres --log-dir target/ci/postgres
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: postgres-logs
+          path: target/ci/postgres
+          if-no-files-found: ignore
+          retention-days: 7
+          overwrite: true
 
   android-sdk:
     name: Node SDK (Android)
-    needs: checks
     uses: ./.github/workflows/android-sdk.yml
+    with:
+      retain-replay: &release-mode ${{ startsWith(github.ref, 'refs/tags/v') || inputs.require-release == true }}
 
   apple-sdk:
     name: Node SDK (Apple)
-    needs: checks
     uses: ./.github/workflows/apple-sdk.yml
+    with:
+      retain-replay: *release-mode
 
   openharmony-sdk:
     name: Node SDK (OpenHarmony)
-    needs: checks
     uses: ./.github/workflows/openharmony-sdk.yml
+    with:
+      retain-replay: *release-mode
 
   official-reference:
-    name: Official GNUnet interoperability
-    needs: checks
+    name: Official GNUnet interoperability (Linux)
     uses: ./.github/workflows/official-reference.yml
     with:
-      compare-published: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') }}
-      require-release: &release-mode ${{ startsWith(github.ref, 'refs/tags/v') || inputs.require-release == true }}
+      require-release: *release-mode
+
+  native-reference:
+    name: Official GNUnet interoperability (macOS and FreeBSD)
+    needs: profiles
+    uses: ./.github/workflows/official-reference-native.yml
+    with:
+      reference-matrix: ${{ toJSON(fromJSON(needs.profiles.outputs.plan).reference) }}
+      require-release: *release-mode
 
   desktop-packages:
     name: Desktop release packages
-    needs: checks
+    needs: profiles
     if: *release-mode
     uses: ./.github/workflows/desktop-packages.yml
+    with:
+      plan: ${{ needs.profiles.outputs.plan }}
 
   nixos:
     name: NixOS packages
-    needs: checks
     uses: ./.github/workflows/nixos.yml
 
   ci-complete:
     name: ci-complete
     if: always()
-    needs: [checks, profiles, tools, native, embedded, postgres, android-sdk, apple-sdk, openharmony-sdk, official-reference, desktop-packages, nixos, security]
+    needs: [checks, profiles, tools, native, embedded, postgres, android-sdk, apple-sdk, openharmony-sdk, official-reference, native-reference, desktop-packages, nixos, security]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

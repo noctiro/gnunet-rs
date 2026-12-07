@@ -1,4 +1,4 @@
-"""Bind the OpenHarmony source HAR, verified consumer HAP and device evidence."""
+"""Bind the verified OpenHarmony consumer HAP to its source and SDK profile."""
 
 import argparse
 import hashlib
@@ -75,33 +75,7 @@ def abi_profile():
             for abi, target in (line.split("\t") for line in profile.splitlines())}
 
 
-def source_har_inventory(root):
-    """Hash paths and bytes so staging does not rely on artifact ZIP metadata."""
-    pending = [root]
-    files = {}
-    entries = size = 0
-    while pending:
-        for path in pending.pop().iterdir():
-            entries += 1
-            if entries > MAX_ENTRIES:
-                raise ValueError("Source HAR has too many entries")
-            info = path.lstat()
-            if stat.S_ISDIR(info.st_mode):
-                pending.append(path)
-            elif stat.S_ISREG(info.st_mode):
-                # Empty files are legitimate source inputs.
-                size += info.st_size
-                if size > MAX_ARTIFACT_BYTES:
-                    raise ValueError("Source HAR contents exceed the artifact size limit")
-                with path.open("rb") as stream:
-                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
-                files[path.relative_to(root).as_posix()] = {"bytes": info.st_size, "sha256": digest}
-            else:
-                raise ValueError(f"Expected a regular file or directory in the source HAR: {path}")
-    return files, hashlib.sha256(canonical(files)).hexdigest()
-
-
-def new_consumer_receipt(revision, sdk, source_digest, libraries, bytecode, hap):
+def new_consumer_receipt(revision, sdk, libraries, bytecode, hap):
     with hap.open("rb") as stream:
         artifact = file_identity(stream)
     return {
@@ -109,7 +83,6 @@ def new_consumer_receipt(revision, sdk, source_digest, libraries, bytecode, hap)
         "kind": CONSUMER_KIND,
         "source_revision": revision,
         "sdk": sdk,
-        "source_har_sha256": source_digest,
         "native_libraries": {
             name: {"target": target, "sha256": libraries[name]}
             for name, target in abi_profile().items()
@@ -150,8 +123,7 @@ def read_receipt(path, expected, label):
 def validate_consumer(receipt, expected, revision, unsigned):
     """Check the trusted CI receipt against current source and the unsigned HAP."""
     report = read_receipt(receipt, expected, "CI consumer")
-    fields = {"schema", "kind", "source_revision", "sdk", "source_har_sha256",
-              "native_libraries", "bytecode_sha256", "unsigned_hap"}
+    fields = {"schema", "kind", "source_revision", "sdk", "native_libraries", "bytecode_sha256", "unsigned_hap"}
     if (report.keys() != fields
             or type(report["schema"]) is not int or report["schema"] != SCHEMA
             or report["kind"] != CONSUMER_KIND or report["source_revision"] != revision
@@ -163,12 +135,12 @@ def validate_consumer(receipt, expected, revision, unsigned):
 
     libraries = report["native_libraries"]
     targets = abi_profile()
-    if (not is_digest(report["source_har_sha256"]) or not is_digest(report["bytecode_sha256"])
+    if (not is_digest(report["bytecode_sha256"])
             or not isinstance(libraries, dict) or libraries.keys() != targets.keys()
             or any(not isinstance(row, dict) or row.keys() != {"target", "sha256"}
                    or row["target"] != targets[name] or not is_digest(row["sha256"])
                    for name, row in libraries.items())):
-        raise ValueError("Consumer receipt does not contain the expected HAR, bytecode and ABI digests")
+        raise ValueError("Consumer receipt does not contain the expected bytecode and ABI digests")
     if report["unsigned_hap"] != file_identity(unsigned):
         raise ValueError("Unsigned HAP does not match the verified CI consumer artifact")
     return report

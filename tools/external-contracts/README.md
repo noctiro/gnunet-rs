@@ -1,23 +1,23 @@
 # External inventory tools
 
-`verify.py` checks the [reviewed inventory](../../spec/gnunet/external/README.md).
-To propose an inventory update, run `capture.py --source SOURCE --output NEW.json`
-and review its diff separately. The underlying scan finds source candidates;
-it does not resolve build activation or protocol semantics.
+To compare registry assignments and source references when updating the C
+baseline, run the scanner on each checkout and review the JSON diff:
+
+```sh
+mkdir -p target
+python3 -B tools/external-contracts/scan.py --source /path/to/gnunet \
+  --output target/reference-scan.json
+```
+
+The scan finds lexical candidates. Update semantic requirements in the
+[release inventory](../../spec/gnunet/external/README.md).
 
 ## Release evidence
 
-The [CI publisher](../ci/reference/release_evidence.py) checks each candidate
-independently. It uploads the verified slots as `daemon-release-evidence`, with
-an `index.json` and supporting files at `<profile>/<origin>/<direction>/`.
-The STATISTICS and RESOLVER runs upload earlier, in separate artifacts with an
-`<origin>/<direction>/` layout. The job still fails if any selected slot is
-missing or rejected. Diagnostic reports are in `official-daemon-comparisons`.
-
-To check a download, pass each directory containing `index.json` as a separate
-`--evidence-bundle ROOT` to `cargo xtask check-conformance`. The verifier reads
-the retained files; it does not need the original build directories or running
-processes. See the [release checker modes](../../spec/gnunet/external/RELEASE.md#checker-modes).
+CI checks daemon, STATISTICS and Resolver results against their original files.
+On failure, `official-daemon-diagnostics` contains the build and comparison logs.
+Use the [release checker](../../spec/gnunet/external/RELEASE.md#checker-modes)
+for self-contained bundles that need to leave the producing job.
 
 ## STATISTICS WATCH
 
@@ -49,9 +49,7 @@ python3 -B "$watch_tool" assemble \
   --evidence-root "$gnunet_ref" --reference-source "$gnunet_ref/source" \
   --capture C-to-Rust "$watch_run/C-to-Rust/result.json" "$watch_build/C-to-Rust/build-result.json" \
   --capture Rust-to-C "$watch_run/Rust-to-C/result.json" "$watch_build/Rust-to-C/build-result.json" \
-  --output target/statistics-watch-evidence || exit
-GNUNET_REFERENCE_SOURCE="$gnunet_ref/source" \
-  cargo xtask check-conformance --evidence-bundle target/statistics-watch-evidence
+  --output target/statistics-watch-evidence
 ```
 
 Assembly writes a new evidence bundle with one receipt per selected `--capture`,
@@ -60,8 +58,7 @@ directions against the [package build](../reference/README.md#signed-gnu-package
 with the same Rust binaries, then add their `--capture` entries. For a
 package-only bundle, omit `--reference-source`. Assembly selects the origin
 from the C build record. The gate checks each origin and direction separately.
-CI uploads `statistics-watch-release-evidence`. The signed package runs on
-release tags and manual workflow runs.
+The signed package runs on release tags and manual workflow runs.
 
 ## STATISTICS database exchange
 
@@ -79,7 +76,7 @@ storage_run="$gnunet_ref/storage-run"
 for direction in C-to-Rust Rust-to-C; do
   python3 -B tools/reference/statistics_daemons.py \
     --reference "$gnunet_ref/build/build-result.json" --rust-service "$rust_service" \
-    --storage-interchange "$direction" --output "$storage_run/$direction" || exit
+    --storage-interchange "$direction" --capture-linux-images --output "$storage_run/$direction" || exit
 done
 python3 -B tools/external-contracts/statistics_persistence_receipt.py \
   --evidence-root "$gnunet_ref" --reference-source "$gnunet_ref/source" \
@@ -87,16 +84,6 @@ python3 -B tools/external-contracts/statistics_persistence_receipt.py \
   --run "$storage_run/C-to-Rust/result.json" --run "$storage_run/Rust-to-C/result.json" \
   --output target/statistics-storage-evidence || exit
 ```
-
-Check the two exports in one report:
-
-```sh
-GNUNET_REFERENCE_SOURCE="$gnunet_ref/source" cargo xtask check-conformance \
-  --evidence-bundle target/statistics-watch-evidence \
-  --evidence-bundle target/statistics-storage-evidence
-```
-
-CI uploads `statistics-storage-release-evidence`.
 
 ## RESOLVER lookups
 
@@ -108,7 +95,7 @@ Both profiles retain the connected Unix socket, peer credentials, process
 images and normal daemon exits.
 
 CI [reuses the same Rust binaries](../ci/reference/resolver_evidence.py) for
-`resolver-forward-hosts-release-evidence` and `resolver-reverse-ptr-release-evidence`.
+both forward and reverse lookups.
 
 Use a clean Rust checkout and an
 [official C build](../reference/README.md#build-the-reference-programs) prepared
@@ -139,9 +126,7 @@ to `assemble` with its own output directory. Reuse the installed binaries above.
 To capture the signed GNU release, use the
 [package build](../reference/README.md#signed-gnu-package) and a new run
 directory. Supply its `result.json` as another `--run`. Omit
-`--reference-source` for a package-only export. Pass the resulting directory
-to the [release gate](../../spec/gnunet/external/RELEASE.md#checker-modes) as
-`--evidence-bundle`.
+`--reference-source` for a package-only export.
 
 ## CORE self delivery
 

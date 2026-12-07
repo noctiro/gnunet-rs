@@ -1,6 +1,5 @@
-"""Exercise the POSIX Cargo bootstrap against a temporary Git index and a stub Cargo."""
+"""Exercise lockfile checks against a temporary Git index and stub scanners."""
 
-import json
 import os
 from pathlib import Path
 import shutil
@@ -34,8 +33,8 @@ printf '%s\\0' "$@" >> "$CALLS"
 """)
         self.stub("cargo-audit", """#!/bin/sh
 printf '%s\\0' "$@" >> "$CALLS"
-printf '{"checked":true}\\n'
-[ "$1" = audit ] && [ "$6" != Cargo.lock ]
+printf 'Scanned %s\\n' "$5"
+[ "$1" = audit ] && [ "$5" != Cargo.lock ]
 """)
 
     def stub(self, name, source):
@@ -54,23 +53,21 @@ printf '{"checked":true}\\n'
             lock.touch()
             lock.with_name("Cargo.toml").touch()
         subprocess.run(["git", "add", "--", *locks], cwd=self.root, check=True)
-        subprocess.run(["git", "-c", "user.name=fixture", "-c", "user.email=fixture@localhost",
-                        "commit", "-qm", "fixture"], cwd=self.root, check=True)
         result = self.run_tool("fetch", "--offline")
         self.assertEqual(result.returncode, 0, result.stderr)
         args = self.calls.read_bytes().decode().split("\0")[:-1]
         self.assertEqual(args, [arg for lock in locks for arg in
                                 ("fetch", "--locked", "--manifest-path", lock.replace("Cargo.lock", "Cargo.toml"),
                                  "--offline")])
-        result = self.run_tool("audit", self.root, "target/audit")
+        self.calls.unlink()
+        result = self.run_tool("audit", self.root)
         self.assertNotEqual(result.returncode, 0)
-        reports = self.root / "target/audit"
-        self.assertEqual({p.relative_to(reports).as_posix() for p in reports.rglob("*.json")},
-                         {f"{lock}.json" for lock in locks})
+        args = self.calls.read_bytes().decode().split("\0")[:-1]
+        self.assertEqual(args, [arg for lock in locks for arg in
+                                ("audit", "--db", str(self.root), "--file", lock,
+                                 "--no-fetch", "--no-yanked", "--deny", "warnings")])
         for lock in locks:
-            self.assertEqual(json.loads((reports / f"{lock}.json").read_bytes()), {"checked": True})
-        self.assertEqual((reports / "database-revision.txt").read_bytes(),
-                         subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root))
+            self.assertIn(f"Scanned {lock}".encode(), result.stdout)
 
     def test_root_lock_must_be_tracked_even_if_independent_workspaces_exist(self):
         for directory in (self.root, self.root / "nested"):
@@ -97,7 +94,7 @@ printf '{"checked":true}\\n'
                     path.unlink()
                     if kind == "symlink":
                         path.symlink_to(self.root / basename)
-                    for args in (("fetch",), ("audit", self.root, "target/audit")):
+                    for args in (("fetch",), ("audit", self.root)):
                         result = self.run_tool(*args)
                         self.assertNotEqual(result.returncode, 0)
                         self.assertIn(f"expected regular workspace input: nested/{basename}".encode(), result.stderr)

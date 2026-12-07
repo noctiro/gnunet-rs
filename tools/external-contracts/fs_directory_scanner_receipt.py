@@ -40,7 +40,7 @@ def assemble(root, source, rust_build, run, output):
     root = root.resolve()
     binding = ReviewedSlot.load(fs.CASE, fs.PROFILE, fs.ADAPTER, fs.DIRECTION, source)
     inputs = binding.implementation_inputs()
-    tracked = gate.tracked_inputs(source) if source is not None else None
+    tracked = binding.pinned_inputs(source)
     observation = regular_ref(run, root)
     receipt = {"kind": "external-boundary-receipt", "requirement": fs.CASE, "profile": fs.PROFILE,
                "direction": fs.DIRECTION, "adapter": fs.ADAPTER, "result": "pass",
@@ -56,7 +56,7 @@ def assemble(root, source, rust_build, run, output):
                    processes=fs.scanner_processes(artifacts, verified),
                    artifacts=[{"path": name, "sha256": digest} for name, digest in sorted(artifacts.by_path.items())])
     fs.check_build(artifacts, receipt, report)
-    fs.require(binding.implementation_inputs() == inputs and (source is None or gate.tracked_inputs(source) == tracked),
+    fs.require(binding.implementation_inputs() == inputs and binding.pinned_inputs(source) == tracked,
                "sources changed during FS scanner receipt assembly")
     return export(root, output, [(receipt, binding)], record_prefix="fs-directory-scanner")
 

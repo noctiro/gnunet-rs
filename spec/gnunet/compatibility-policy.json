@@ -75,16 +75,5 @@
     "rust_quality": "Architecture checks, meaningful Rust correctness/resource tests and measured benchmarks; quality evidence cannot impersonate official-C interoperability.",
     "historical_reports": "Keep original source/profile/scope; a policy change does not relabel old reports or award verified status.",
     "no_automatic_completion_credit": true
-  },
-  "gate_transition": {
-    "state": "external-gate-stage2-draft-semantic-inventories-pending",
-    "legacy_gate": "Canonical check-conformance now checks external release requirements in both modes. check-legacy-conformance and check-api-inventory retain historical C catalog audits without product release authority.",
-    "required_next_steps": [
-      "Build the complete external operation/message/profile matrix independently of C helper signatures.",
-      "Independently review complete semantic inventories and real profile/direction slots. Stage2 expresses the FS38/147/18 draft without resolving734 original review obligations or granting implementation/release readiness.",
-      "Migrate all required producers and reviewed semantic evidence adapters with current source/build/profile bindings and meaningful omission/false-credit controls.",
-      "Rerun affected real interoperability evidence on the resulting implementation."
-    ],
-    "full_interoperability_verified": false
   }
 }

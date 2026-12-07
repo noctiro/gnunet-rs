@@ -243,13 +243,11 @@ def require_gns_peer_result(directory, case, row, checks, participants, *, image
     if not isinstance(witness, dict) or witness.get("path") != WITNESS_FILENAME:
         raise ValueError("missing original GNS peer wire witness")
     trace = replay_witness(retained_bytes(directory, WITNESS_FILENAME, witness.get("sha256"),
-                                          MAX_WITNESS_BYTES, PROFILE), require_credentials=images is not None)
+                                          MAX_WITNESS_BYTES, PROFILE), require_credentials=True)
 
-    uid = None
-    if images is not None:
-        uid = row.get("owned_uid")
-        if type(uid) is not int or uid <= 0:
-            raise ValueError("missing original GNS peer run UID")
+    uid = row.get("owned_uid")
+    if type(uid) is not int or uid <= 0:
+        raise ValueError("missing original GNS peer run UID")
 
     commands = Commands(directory, row.get("commands"), checks, participants, images)
     if images is not None:
@@ -274,16 +272,15 @@ def require_gns_peer_result(directory, case, row, checks, participants, *, image
         for label, side in (("source-monitor", source), ("warm-requester-monitor", reader),
                             ("cold-requester-monitor", reader))
     )
-    if images is not None:
-        require_relay_peers(trace, commands, uid, {
-            ("source", wire.PUT): (publisher, source_dht),
-            ("source", wire.MONITOR_GET): (source_monitor, source_dht),
-            ("warm", wire.MONITOR_PUT): (warm_monitor, warm),
-            ("cold", wire.GET): (remote_gns, cold),
-            ("cold", wire.RESULT): (remote_gns, cold),
-            ("cold", wire.MONITOR_GET): (cold_monitor, cold),
-            ("cold", wire.MONITOR_RESULT): (cold_monitor, cold),
-        })
+    require_relay_peers(trace, commands, uid, {
+        ("source", wire.PUT): (publisher, source_dht),
+        ("source", wire.MONITOR_GET): (source_monitor, source_dht),
+        ("warm", wire.MONITOR_PUT): (warm_monitor, warm),
+        ("cold", wire.GET): (remote_gns, cold),
+        ("cold", wire.RESULT): (remote_gns, cold),
+        ("cold", wire.MONITOR_GET): (cold_monitor, cold),
+        ("cold", wire.MONITOR_RESULT): (cold_monitor, cold),
+    })
 
     def lookup(name, side, domain, duration, *, expected=0):
         args = ("--raw", "-T", duration, "-u", f"{LABEL}.{domain}", "-t", "ANY")

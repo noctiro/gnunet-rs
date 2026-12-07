@@ -4,7 +4,6 @@ import argparse
 from contextlib import redirect_stderr
 from io import StringIO
 import json
-import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -12,8 +11,6 @@ import unittest
 from unittest.mock import patch
 
 import resolver_evidence as evidence
-from release_evidence import collect_bundles
-from test_daemon_suite import comparison_inputs
 
 
 FLAGS = {
@@ -27,127 +24,120 @@ class ResolverEvidence(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
-        comparison, self.owners = comparison_inputs(self.root)
         self.args = argparse.Namespace(evidence_root=self.root, output=self.root / "ci",
-                                       rust_build=self.root / "rust", build_logs=comparison.build_logs,
+                                       rust_build=self.root / "rust",
                                        pinned=(self.root / "git-receipt", self.root / "git-source"))
         self.refs = {"pinned": self.args.pinned[0], "published": self.root / "signed-receipt"}
-        self.directions = tuple(evidence.RESOLVER_ROLES)
+        self.directions = tuple(evidence.resolver.PROFILES)
         self.profiles = {profile.name: profile for profile in evidence.CAPTURES}
         self.expected = {(profile, origin, direction) for profile in FLAGS for origin in self.refs
                          for direction in self.directions}
-        for direction, role in evidence.RESOLVER_ROLES.items():
-            target = evidence.binary_for("resolver", role)
+        self.executables = {}
+        for direction, profile in evidence.resolver.PROFILES.items():
             build = self.args.rust_build / direction
             build.mkdir(parents=True)
-            (build / "build-result.json").touch()
-            log = target.log(self.args.build_logs)
-            row, finish = log.read_text().splitlines()
-            row = json.loads(row)
-            actor = build / target.name
-            Path(row["executable"]).rename(actor)
-            row["executable"] = str(actor)
-            log.write_text(json.dumps(row) + "\n" + finish + "\n")
+            actor = self.args.rust_build / "target" / "debug" / profile.program
+            actor.parent.mkdir(parents=True, exist_ok=True)
+            actor.write_bytes(profile.program.encode())
+            actor.chmod(0o700)
+            self.executables[direction] = actor
+            log = build / "cargo.jsonl"
+            row = {"reason": "compiler-artifact", "profile": {"test": False},
+                   "target": {"name": profile.program, "kind": ["bin"]},
+                   "manifest_path": str(evidence.ROOT / "apps" / profile.program / "Cargo.toml"),
+                   "executable": str(actor)}
+            log.write_text(json.dumps(row) + '\n{"reason":"build-finished","success":true}\n')
+            refs = {name: {"path": str(path), "sha256": evidence.resolver.sha(path.read_bytes())}
+                    for name, path in (("binary", actor), ("cargo_log", log))}
+            (build / "build-result.json").write_text(json.dumps({"kind": evidence.resolver.BUILD_KIND,
+                "schema": evidence.resolver.BUILD_SCHEMA, "exit_code": 0, **refs}))
 
-    def collect(self, *, fail=None, drift=None):
-        calls = []
+    def collect(self, *, fail=None):
+        captures, results = set(), set()
 
         def invoke(argv, **options):
-            argv = list(map(os.fspath, argv))
+            argv = list(map(str, argv))
             self.assertEqual(options["cwd"], evidence.ROOT)
             self.assertTrue(options["check"])
-            if argv[0] == "sh":
-                self.assertEqual(Path(argv[1]).name, "with-private-network.sh")
-                self.assertEqual(argv[2], "resolver")
-                self.assertTrue(Path(argv[3]).is_absolute())
-                self.assertTrue(Path(argv[5]).is_absolute())
-                self.assertEqual(argv.count("--case"), 1)
-                origin = argv[argv.index("--expect-origin") + 1]
-                direction = argv[argv.index("--case") + 1]
-                role = evidence.RESOLVER_ROLES[direction]
-                flag = f"--rust-{role}"
-                self.assertEqual([arg for arg in argv if arg.startswith("--rust-")], [flag])
-                self.assertEqual(Path(argv[argv.index(flag) + 1]).parent, self.args.rust_build / direction)
-                self.assertEqual(Path(argv[argv.index("--reference") + 1]), self.refs[origin])
-                output = Path(argv[argv.index("--output") + 1])
-                profile, = (name for name, flags in FLAGS.items() if flags <= set(argv))
-                self.assertEqual(set().union(*FLAGS.values()) & set(argv), FLAGS[profile])
-                self.assertEqual(output, self.root / self.profiles[profile].run_directory / origin / direction)
-                key = profile, origin, direction
-                calls.append(("capture", *key))
-                if fail == ("capture", *key):
-                    logs = output / direction / profile
-                    logs.mkdir(parents=True)
-                    (logs / "01-resolver-service.stdout").write_bytes(b"ready\n")
-                    (logs / "02-lookup-ipv4.stderr").write_bytes(b"failed\n")
-                    (logs / "mapped-image").write_bytes(b"image")
-                    raise subprocess.CalledProcessError(1, argv)
-                output.mkdir(parents=True)
-                (output / "result.json").write_text(json.dumps(key))
-            elif "assemble" in argv:
-                self.assertNotIn("GNUNET_REFERENCE_SOURCE", options["env"])
-                origin = "pinned" if "--reference-source" in argv else "published"
-                if origin == "pinned":
-                    self.assertEqual(Path(argv[argv.index("--reference-source") + 1]), self.args.pinned[1])
-                self.assertEqual(argv.count("--run"), 1)
-                run = Path(argv[argv.index("--run") + 1])
-                key = profile, captured_origin, direction = tuple(json.loads(run.read_text()))
-                self.assertEqual(captured_origin, origin)
-                self.assertEqual(argv[argv.index("--profile") + 1], profile)
-                self.assertEqual(Path(argv[argv.index("--rust-build") + 1]), self.args.rust_build)
-                bundle = Path(argv[argv.index("--output") + 1])
-                calls.append(("assemble", *key))
-                if fail == ("assemble", *key):
-                    raise subprocess.CalledProcessError(1, argv)
-                bundle.mkdir()
-                (bundle / "index.json").write_text(json.dumps(key))
+            self.assertEqual(argv[0], "sh")
+            self.assertEqual(Path(argv[1]).name, "with-private-network.sh")
+            self.assertEqual(argv[2], "resolver")
+            origin = argv[argv.index("--expect-origin") + 1]
+            direction = argv[argv.index("--case") + 1]
+            flag = "--" + evidence.resolver.PROFILES[direction].rust_actor.replace("_", "-")
+            self.assertEqual([arg for arg in argv if arg.startswith("--rust-")], [flag])
+            self.assertEqual(Path(argv[argv.index(flag) + 1]), self.executables[direction])
+            self.assertEqual(Path(argv[argv.index("--reference") + 1]), self.refs[origin])
+            output = Path(argv[argv.index("--output") + 1])
+            observed_flags = set().union(*FLAGS.values()) & set(argv)
+            if self.args.output is None:
+                profile, run_directory = "live", evidence.RESOLVER_RUNS
+                self.assertEqual(observed_flags, {"--private-dns"})
             else:
-                self.assertEqual(Path(argv[2]).name, "release.py")
-                self.assertNotIn("GNUNET_REFERENCE_SOURCE", options["env"])
-                self.assertIn("--independent-bundles", argv)
-                self.assertEqual(options["stdout"], subprocess.PIPE)
-                origin = "pinned" if "--reference-source" in argv else "published"
-                bundle = Path(argv[argv.index("--evidence-bundle") + 1])
-                key = profile, captured_origin, direction = tuple(json.loads((bundle / "index.json").read_text()))
-                self.assertEqual(captured_origin, origin)
-                calls.append(("gate", *key))
-                self.assertFalse((self.args.output / f"resolver-{profile}" / "bundles" / origin / direction).exists())
-                if fail == ("gate", *key):
-                    raise subprocess.CalledProcessError(1, argv)
-                spec = self.profiles["forward-hosts" if drift == key else profile].slot(direction)
-                slot = {"adapter": spec.adapter, "profile": spec.profile, "case": spec.case, "direction": direction}
-                if origin == "published":
-                    slot["published_release"] = "signed-version"
-                report = {"verified_evidence_slots": [slot], "integrity_checked_receipts": 1,
-                          "reference_source_checked": origin == "pinned"}
-                return subprocess.CompletedProcess(argv, 0, json.dumps([{
-                    "bundle": str(bundle), "report": report,
-                }]).encode())
+                profile, = (name for name, flags in FLAGS.items() if observed_flags == flags)
+                run_directory = self.profiles[profile].run_directory
+            self.assertEqual(output, self.root / run_directory / origin / direction)
+            key = profile, origin, direction
+            self.assertNotIn(key, captures)
+            captures.add(key)
+            if fail == ("capture", *key):
+                logs = output / direction / profile
+                logs.mkdir(parents=True)
+                (logs / "01-resolver-service.stdout").write_bytes(b"ready\n")
+                (logs / "02-lookup-ipv4.stderr").write_bytes(b"failed\n")
+                raise subprocess.CalledProcessError(1, argv)
+            output.mkdir(parents=True)
+            (output / "result.json").write_text(json.dumps(key))
             return subprocess.CompletedProcess(argv, 0)
 
-        with (patch.dict(os.environ, GNUNET_REFERENCE_SOURCE="unrelated"),
-              patch.object(evidence, "workspace_targets", return_value=self.owners),
-              patch.object(evidence.subprocess, "run", side_effect=invoke), redirect_stderr(StringIO())):
-            result = evidence.collect(self.args, self.refs)
-        bundles = {tuple(json.loads(index.read_text()))
-                   for index in self.args.output.glob("*/bundles/*/*/index.json")}
-        self.assertFalse(list(self.args.output.glob("*/.stage-*")))
-        return result, calls, bundles
+        def record(argv, output, slot, origin, *, evidence_root):
+            self.assertEqual(output, self.args.output)
+            self.assertEqual(evidence_root, self.root)
+            self.assertIn("assemble", argv)
+            if origin == "pinned":
+                self.assertEqual(argv[argv.index("--reference-source") + 1], self.args.pinned[1])
+            else:
+                self.assertNotIn("--reference-source", argv)
+            run = argv[argv.index("--run") + 1]
+            key = profile, captured_origin, direction = tuple(json.loads(run.read_text()))
+            self.assertEqual(captured_origin, origin)
+            self.assertEqual(argv[argv.index("--profile") + 1], profile)
+            self.assertEqual(argv[argv.index("--rust-build") + 1], self.args.rust_build)
+            self.assertEqual(slot, self.profiles[profile].slot(direction))
+            if fail == ("assemble", *key):
+                raise subprocess.CalledProcessError(1, argv)
+            self.assertNotIn(key, results)
+            results.add(key)
 
-    def test_each_profile_origin_and_direction_has_its_own_gate(self):
-        ok, calls, bundles = self.collect()
+        with (patch.object(evidence.subprocess, "run", side_effect=invoke),
+              patch.object(evidence, "record_result", side_effect=record), redirect_stderr(StringIO())):
+            result = evidence.collect(self.args, self.refs)
+        return result, captures, results
+
+    def test_each_origin_passes_both_profiles_and_directions_to_the_campaign(self):
+        ok, captures, results = self.collect()
         self.assertTrue(ok)
-        self.assertEqual(bundles, self.expected)
-        self.assertCountEqual([call[1:] for call in calls if call[0] == "gate"], self.expected)
+        self.assertEqual(captures, self.expected)
+        self.assertEqual(results, self.expected)
+
+    def test_live_runs_request_both_lookups_in_one_invocation_per_direction(self):
+        self.args.output = None
+        for direction in self.directions:
+            (self.args.rust_build / direction / "build-result.json").unlink()
+        ok, captures, results = self.collect()
+        self.assertTrue(ok)
+        self.assertEqual(captures, {("live", origin, direction)
+                                    for origin in self.refs for direction in self.directions})
+        self.assertFalse(results)
 
     def test_failed_reverse_capture_keeps_forward_and_the_opposite_direction(self):
-        first, second = self.directions
+        first = self.directions[0]
         failing = "reverse-ptr", "pinned", first
-        ok, calls, bundles = self.collect(fail=("capture", *failing))
+        ok, captures, results = self.collect(fail=("capture", *failing))
         self.assertFalse(ok)
-        self.assertEqual(bundles, self.expected - {failing})
-        self.assertIn(("gate", "reverse-ptr", "pinned", second), calls)
-        diagnostics = self.args.output / "resolver-reverse-ptr" / "reports" / "pinned" / first
+        self.assertEqual(captures, self.expected)
+        self.assertEqual(results, self.expected - {failing})
+        diagnostics = self.root / self.profiles["reverse-ptr"].run_directory / "pinned" / first
         self.assertEqual(json.loads((diagnostics / "result.json").read_text())["status"], "failed")
         logs = diagnostics / first / "reverse-ptr"
         self.assertEqual({path.name: path.read_bytes() for path in logs.iterdir()},
@@ -156,37 +146,40 @@ class ResolverEvidence(unittest.TestCase):
     def test_missing_actor_cannot_be_replaced_by_an_unreviewed_executable(self):
         first, second = self.directions
         (self.args.rust_build / first / "build-result.json").unlink()
-        ok, calls, bundles = self.collect()
+        ok, captures, results = self.collect()
         self.assertFalse(ok)
         expected = {key for key in self.expected if key[-1] == second}
-        self.assertEqual(bundles, expected)
-        self.assertCountEqual([call[1:] for call in calls if call[0] == "capture"], expected)
+        self.assertEqual(captures, expected)
+        self.assertEqual(results, expected)
+
+    def test_replaced_actor_or_changed_original_log_is_refused_before_capture(self):
+        first, second = self.directions
+        self.executables[first].write_bytes(b"other executable")
+        with (self.args.rust_build / second / "cargo.jsonl").open("a") as log:
+            log.write("\n")
+        ok, captures, results = self.collect()
+        self.assertFalse(ok)
+        self.assertFalse(captures)
+        self.assertFalse(results)
+
+    def test_explicit_target_output_is_refused_even_without_a_release_record(self):
+        direction = self.directions[0]
+        profile = evidence.resolver.PROFILES[direction]
+        actor = self.executables[direction]
+        explicit = actor.parent.parent / "x86_64-unknown-linux-gnu" / "debug" / actor.name
+        explicit.parent.mkdir(parents=True)
+        actor.rename(explicit)
+        log = self.args.rust_build / direction / "cargo.jsonl"
+        log.write_text(log.read_text().replace(json.dumps(str(actor)), json.dumps(str(explicit))))
+        with self.assertRaisesRegex(ValueError, "outside the native Cargo output"):
+            evidence.load_actor(self.args.rust_build, profile, release_record=False)
 
     def test_assembly_refusal_keeps_the_other_direction_of_the_same_origin(self):
         failing = "forward-hosts", "pinned", self.directions[0]
-        ok, calls, bundles = self.collect(fail=("assemble", *failing))
+        ok, captures, results = self.collect(fail=("assemble", *failing))
         self.assertFalse(ok)
-        self.assertEqual(bundles, self.expected - {failing})
-        self.assertNotIn(("gate", *failing), calls)
-
-    def test_gate_refusal_keeps_the_other_direction_of_the_same_origin(self):
-        failing = "reverse-ptr", "pinned", self.directions[0]
-        ok, calls, bundles = self.collect(fail=("gate", *failing))
-        self.assertFalse(ok)
-        self.assertEqual(bundles, self.expected - {failing})
-        self.assertCountEqual([call[1:] for call in calls if call[0] == "gate"], self.expected)
-
-    def test_zero_exit_without_slot_coverage_does_not_publish_the_staged_bundle(self):
-        failing = "reverse-ptr", "published", self.directions[0]
-        ok, _, bundles = self.collect(drift=failing)
-        self.assertFalse(ok)
-        self.assertEqual(bundles, self.expected - {failing})
-        downloads = self.root / "downloads"
-        downloads.mkdir()
-        for profile in FLAGS:
-            (self.args.output / f"resolver-{profile}" / "bundles").rename(downloads / f"resolver-{profile}-release-evidence")
-        self.assertEqual({tuple(json.loads((bundle / "index.json").read_text()))
-                          for bundle in collect_bundles(downloads)}, bundles)
+        self.assertEqual(captures, self.expected)
+        self.assertEqual(results, self.expected - {failing})
 
 
 if __name__ == "__main__":

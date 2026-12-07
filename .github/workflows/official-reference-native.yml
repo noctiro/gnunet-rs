@@ -1,0 +1,88 @@
+name: Official GNUnet interoperability (macOS and FreeBSD)
+
+on:
+  workflow_call:
+    inputs:
+      reference-matrix:
+        description: Native macOS and FreeBSD targets from the desktop planner
+        required: true
+        type: string
+      require-release:
+        description: Also compare against the signed GNU release
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  TMPDIR: /tmp
+  REQUIRE_RELEASE: ${{ inputs.require-release }}
+
+jobs:
+  native-reference:
+    name: STATISTICS and PILS on ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ inputs.require-release && 90 || 45 }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(inputs.reference-matrix) }}
+    env:
+      NATIVE_REFERENCE_RESULTS: ${{ matrix.system == 'FreeBSD' && 'target/ci/freebsd/native-reference' || 'target/ci/native-reference' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        if: matrix.system == 'Darwin'
+        with:
+          host: ${{ matrix.target }}
+          verification: 'true'
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: matrix.system == 'Darwin'
+        with:
+          python-version: '3.12'
+      - name: Install macOS development prerequisites for the C reference
+        if: matrix.system == 'Darwin'
+        shell: bash
+        run: bash tools/ci/reference/macos-build-environment.sh "$REQUIRE_RELEASE"
+      - name: Compare macOS STATISTICS listeners and PILS in both directions
+        if: matrix.system == 'Darwin'
+        shell: bash
+        env:
+          RUST_HOST: ${{ matrix.target }}
+          PKG_CONFIG_PATH: ${{ env.REFERENCE_PKG_CONFIG_PATH }}
+          CPPFLAGS: ${{ env.REFERENCE_CPPFLAGS }}
+          LDFLAGS: ${{ env.REFERENCE_LDFLAGS }}
+        run: |
+          origins=()
+          if [[ $REQUIRE_RELEASE == true ]]; then origins+=(--include-published); fi
+          python3 -B tools/ci/reference/native_daemons.py --output "$NATIVE_REFERENCE_RESULTS" \
+            --host "$RUST_HOST" --jobs 1 "${origins[@]}"
+      - uses: ./.github/actions/freebsd-vm
+        if: matrix.system == 'FreeBSD'
+        timeout-minutes: ${{ inputs.require-release && 85 || 40 }}
+        with:
+          release: ${{ matrix.release }}
+          arch: ${{ matrix.machine }}
+          host: ${{ matrix.target }}
+          workload: native-reference
+          workload-timeout-minutes: ${{ inputs.require-release && 70 || 30 }}
+          compare-published: ${{ inputs.require-release }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.require-release
+        with:
+          name: native-reference-${{ matrix.name }}
+          path: ${{ env.NATIVE_REFERENCE_RESULTS }}/result.json
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: native-reference-diagnostics-${{ matrix.name }}
+          path: |
+            ${{ env.NATIVE_REFERENCE_RESULTS }}
+            target/ci/freebsd/resources.log
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 7

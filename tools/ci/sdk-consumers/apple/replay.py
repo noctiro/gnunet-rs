@@ -1,66 +1,24 @@
 """Check downloaded Apple SDK evidence against the original CI summary digests."""
 
 import argparse
-from dataclasses import dataclass
 import hashlib
 from pathlib import Path
 import re
 import subprocess
 
 from artifacts import EvidenceFiles, file_sha256
-from receipt import REPO, checkout_state, consumer_receipt, receipt_bytes, verify_link_coverage, verify_run_coverage
+from ci_profiles import NODE_ARCHIVE, WATCH_ARCHIVE, link_profiles, read_profiles
+from receipt import checkout_state, consumer_receipt, receipt_bytes, verify_link_coverage, verify_run_coverage
 from runtime_evidence import verify_runtime_evidence
 
 
-FIXTURE = Path(__file__).resolve().parent
-SDK_BUILDER = REPO / "platform/apple/build-sdk.sh"
 ARTIFACT_PREFIX = "apple-sdk-consumer-evidence-"
-NODE_ARCHIVE = "GNUnetNode.zip"
-WATCH_ARCHIVE = "GNUnetGNSClient.zip"
 ARCHIVE_BYTES = 2 << 30
 DIGEST = re.compile(r"[0-9a-f]{64}")
 REVISION = re.compile(r"[0-9a-f]{40}")
 
 
-@dataclass(frozen=True)
-class Job:
-    family: str
-    native_arch: str = ""
-
-    @property
-    def archive(self):
-        return WATCH_ARCHIVE if self.family == "watchos" else NODE_ARCHIVE
-
-    def link_keys(self, node_profiles, watch_keys):
-        if self.family == "watchos":
-            return watch_keys
-        keys = []
-        for profile, arch, _, _, family in node_profiles:
-            if family != self.family or (self.native_arch and arch != self.native_arch):
-                continue
-            keys.append((profile, arch))
-            if profile == "macosx":
-                keys.append(("macos-system-extension", arch))
-        return keys
-
-
-JOBS = {
-    "ios": Job("ios"),
-    "visionos": Job("visionos"),
-    "tvos": Job("tvos"),
-    "watchos": Job("watchos"),
-    "mac-arm64": Job("mac", "arm64"),
-    "mac-x86_64": Job("mac", "x86_64"),
-}
-
-
-def link_profiles():
-    # This query exits before the SDK builder invokes Rust or Xcode.
-    rows = subprocess.check_output(
-        ["sh", SDK_BUILDER, "--all-platforms", "--link-profiles"], text=True,
-    ).splitlines()
-    watch = (FIXTURE / "watch-profiles.tsv").read_text(encoding="utf-8").splitlines()
-    return [row.split() for row in rows], [tuple(row.split("\t")[:2]) for row in watch]
+JOBS = read_profiles()
 
 
 def summary_digests(pairs):
@@ -115,7 +73,7 @@ def verify_downloads(downloads, revision, node_archive, watch_archive, digest_pa
             receipt = consumer_receipt(directory, archive, digest, revision, True)
             verify_link_coverage(receipt, job.link_keys(profiles, watch))
             verify_run_coverage(
-                receipt, simulator=not job.native_arch, native_arch=job.native_arch or None,
+                receipt, simulator=not job.native_arch, native_arch=job.native_arch,
                 use_simulator_overrides=False,
             )
             if receipt_bytes(receipt) != original:

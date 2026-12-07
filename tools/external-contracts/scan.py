@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Versioned protocol discovery; source tokens do not prove an active protocol."""
+"""Scan a GNUnet checkout for protocol registry names and C source references."""
+import argparse
 import hashlib
+import json
 import re
+import subprocess
 from pathlib import Path
 
+from inventory import FOUNDATIONS, SUBSYSTEMS
+
 PREFIX = "GNUNET_MESSAGE_TYPE_"
-REVISION = "346358e26d4dcc2dc4f51bef5d52dca29c7d8165"
-SUBSYSTEMS = tuple("util statistics testbed arm peerstore nat nat-auto pils transport core nse hostlist topology dns identity namecache namestore datacache datastore dht cadet seti setu regex revocation vpn gns zonemaster fs exit pt reclaim messenger rest".split())
-FOUNDATIONS = tuple("wire crypto hello block gnsrecord service-runtime storage-contracts reference-harness".split())
 
 
 def digest(path):
@@ -144,7 +146,6 @@ def discover(source, extra_inputs=()):
     return {
         "schema": 1,
         "kind": "official-message-discovery-candidates",
-        "reference_revision": REVISION,
         "scan_policy": {
             "C_scope": "src/**/*.c excluding file names starting test_ or perf_",
             "preprocessor_conditions_evaluated": False,
@@ -161,3 +162,29 @@ def discover(source, extra_inputs=()):
         "unregistered_source_tokens": {name: facts for name, facts in sorted(references.items())
                                        if name not in assignments},
     }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", type=Path, required=True, help="official GNUnet Git checkout")
+    parser.add_argument("--output", type=Path, required=True, help="new JSON file")
+    parser.add_argument("--include", action="append", default=[], metavar="PATH",
+                        help="also record a checkout-relative source file (repeatable)")
+    args = parser.parse_args()
+    source = args.source.resolve()
+    checkout = subprocess.run(["git", "-C", source, "rev-parse", "--show-toplevel", "--verify", "HEAD"],
+                              check=True, capture_output=True, text=True).stdout
+    root, revision = checkout.rstrip("\n").rsplit("\n", 1)
+    if Path(root).resolve() != source:
+        parser.error("--source must name the Git checkout root")
+    scan = discover(source, args.include)
+    with args.output.open("x", encoding="utf-8") as output:
+        json.dump({**scan, "reference_revision": revision}, output, indent=2)
+        output.write("\n")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+        raise SystemExit(f"GNUnet source scan: {error}") from error

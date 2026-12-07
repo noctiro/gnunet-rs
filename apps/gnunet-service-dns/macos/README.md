@@ -104,7 +104,6 @@ python3 -B tools/ci/desktop/macos_dns_app.py --target "$(rustc --print host-tupl
 `gnunet-dns-unsigned.zip` contains the app, the two signing inputs and license
 notices. The build checks the single native slice and exact contents of each
 executable, the app and provider metadata, and the archive after extraction.
-`unsigned-package.json` records the source revision, target and archive digest.
 The archive uses example identifiers. For signing and deployment, pass its two
 extracted executables to the [bundle command](#containing-application) with the
 provisioned identifiers.

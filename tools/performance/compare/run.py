@@ -288,7 +288,7 @@ def run(args):
         reference_profile = profile.reference_service[0] if profile.reference_service is not None else args.profile
         inputs = bind(args.reference, reference_profile,
                       targets=targets, receipts=receipts, extra=extra,
-                      build_probe=profile.build_probe)
+                      build_probe=profile.build_probe, driver_build=args.c_driver_build)
         with tempfile.TemporaryDirectory(prefix="gn-perf-") as directory:
             runtime = Path(directory)
             with Harness(args.output, {}, report=report) as harness:
@@ -319,6 +319,7 @@ def arguments(argv=None):
     parser.add_argument("--reference", type=Path, required=True, help="official C build-result.json")
     parser.add_argument("--rust-service-build", type=Path, required=True, help="Rust service build_actor.py receipt")
     parser.add_argument("--rust-client-build", type=Path, help="selected profile's public command build_actor.py receipt")
+    parser.add_argument("--c-driver-build", type=Path, help="reuse the selected profile's C driver build receipt")
     parser.add_argument("--hyperfine", type=Path, help="optional Hyperfine executable for the CLI comparison")
     parser.add_argument("--valgrind", type=Path, help="measure the primary service's heap instead of native timing")
     parser.add_argument("--output", type=Path, required=True, help="new result directory")
@@ -341,6 +342,8 @@ def arguments(argv=None):
     if (args.hyperfine is None) != (args.rust_client_build is None):
         parser.error("--hyperfine and --rust-client-build must be selected together")
     profile = PROFILES[args.profile]
+    if args.c_driver_build is not None and profile.build_probe is None:
+        parser.error("the selected profile does not use a C driver")
     if args.hyperfine is not None and profile.command is None:
         parser.error("the selected profile does not have a CLI comparison")
     if args.valgrind is not None and (sys.platform != "linux" or args.hyperfine is not None):

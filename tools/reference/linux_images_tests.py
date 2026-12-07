@@ -33,13 +33,13 @@ class ImageControls(unittest.TestCase):
             with source.open("rb") as stream:
                 dev, minor, inode = identity(os.fstat(stream.fileno()))
                 with self.assertRaisesRegex(ValueError, "original file"):
-                    store._retain(stream, (dev, minor, inode + 1), 1024)
+                    store._reference(stream, (dev, minor, inode + 1), 1024)
                 with self.assertRaisesRegex(ValueError, "byte bound"):
-                    store._retain(stream, (dev, minor, inode), 1)
-                reference, count = store._retain(stream, (dev, minor, inode), 1024)
+                    store._reference(stream, (dev, minor, inode), 1)
+                reference, count = store._reference(stream, (dev, minor, inode), 1024)
                 stream.seek(0)
                 with patch("linux_images.tempfile.NamedTemporaryFile", side_effect=AssertionError):
-                    duplicate, _ = store._retain(stream, (dev, minor, inode), 1024)
+                    duplicate, _ = store._reference(stream, (dev, minor, inode), 1024)
             self.assertEqual(duplicate, reference)
             self.assertEqual(store.retained_bytes, count)
             image = (output / reference["path"]).read_bytes()
@@ -55,7 +55,7 @@ class ImageControls(unittest.TestCase):
 
             def retain(store, path):
                 with path.open("rb") as stream:
-                    return store._retain(stream, identity(os.fstat(stream.fileno())), 5)
+                    return store._reference(stream, identity(os.fstat(stream.fileno())), 5)
 
             reference = retain(Images(output), first)
             observer = Images(output, reuse=True)
@@ -85,6 +85,11 @@ class ImageControls(unittest.TestCase):
             self.assertTrue(observation["mapped_files"])
             for path, digest in observation["loaded_files"].items():
                 self.assertEqual(hashlib.sha256((output / path).read_bytes()).hexdigest(), digest)
+            live = Images(output / "live", retain=False).capture(Running(), executable)
+            self.assertEqual(live["binary"], {"sha256": binary["sha256"]})
+            self.assertEqual(live["loaded_files"], {item["mapped_path"]: item["artifact"]["sha256"]
+                                                    for item in observation["mapped_files"][1:]})
+            self.assertFalse((output / "live").exists())
 
 
 if __name__ == "__main__":

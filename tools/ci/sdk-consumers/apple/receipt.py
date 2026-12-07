@@ -1,4 +1,4 @@
-"""Record linkage and lifecycle evidence for a distributed Apple SDK."""
+"""Check link and runtime results and optionally export an Apple SDK receipt."""
 
 import argparse
 from collections import Counter
@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 
-from artifacts import DIRECTORY_ENTRIES, EvidenceFiles, identity, METADATA_BYTES
+from artifacts import DIRECTORY_ENTRIES, EvidenceFiles, identity, LOG_BYTES, METADATA_BYTES
 from run_native import NATIVE_PROFILES
 from run_simulator import Probe, SIMULATOR_PLATFORMS
 from runtime_evidence import verify_runtime_evidence
@@ -30,20 +30,24 @@ def receipt_bytes(receipt):
     return (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
 
-def consumer_receipt(root, archive, digest, revision, clean):
-    files = EvidenceFiles(root)
+def collect_results(files, *, retain_replay=False):
+    def artifact(path, limit=LOG_BYTES, *, contents=None):
+        if not retain_replay:
+            return {"path": path.as_posix()}
+        if contents is not None:
+            return identity(path, hashlib.sha256(contents).hexdigest())
+        return files.identity(path, limit)
 
     def record(path):
         raw = files.read(path)
         report = json.loads(raw)
         if not isinstance(report, dict):
             raise ValueError(f"Expected an Apple SDK runtime record: {path}")
-        return report, identity(path, hashlib.sha256(raw).hexdigest())
+        return report, artifact(path, contents=raw)
 
-    def launches(output, receipt, console, count=2):
+    def launches(output, receipt, count=2):
         return [
-            {"receipt": files.identity(output / receipt.format(stage), METADATA_BYTES),
-             "console": files.identity(output / console.format(stage))}
+            artifact(output / receipt.format(stage), METADATA_BYTES)
             for stage in range(1, count + 1)
         ]
 
@@ -66,14 +70,10 @@ def consumer_receipt(root, archive, digest, revision, clean):
             "minimum_os": minimum,
             "dns_proxy_minimum_os": None if dns_minimum == "-" else dns_minimum,
             "extensions": extensions.split(),
-            "log": files.identity(links / f"{profile}-{arch}.log"),
         })
     devices = []
-    setup_logs = []
     for path, directory in files.children(Path("simulator")):
         if not directory:
-            if path.name.startswith("setup") and path.suffix == ".log":
-                setup_logs.append(files.identity(path))
             continue
         device, record_identity = record(path / "device.json")
         https = SIMULATOR_PLATFORMS[device["platform"]].probe is Probe.HTTPS
@@ -82,8 +82,8 @@ def consumer_receipt(root, archive, digest, revision, clean):
         devices.append({
             "device": device,
             "record": record_identity,
-            "command_log": files.identity(path / "simulator.log"),
-            "launches": launches(path, "simulator-receipt-{}.json", "simulator-app-{}.log", count=1 if https else 2),
+            "command_log": artifact(path / "simulator.log"),
+            "launches": launches(path, "simulator-receipt-{}.json", count=1 if https else 2),
         })
     native = []
     for path, directory in files.children(Path("native")):
@@ -93,19 +93,21 @@ def consumer_receipt(root, archive, digest, revision, clean):
         native.append({
             "host": host,
             "record": record_identity,
-            "launches": launches(path, "receipt-{}.json", "app-{}.log"),
+            "launches": launches(path, "receipt-{}.json"),
         })
+    return {"link_profiles": profiles, "simulator_apps": devices, "native_apps": native}
+
+
+def consumer_receipt(root, archive, digest, revision, clean):
+    files = EvidenceFiles(root)
     return {
-        "schema": 6,
+        "schema": 7,
         "kind": "apple-sdk-consumer",
         "consumer_revision": revision,
         "consumer_clean": clean,
         "sdk_archive": {"name": archive.name, "sha256": digest},
         "xcode": files.read(Path("xcode.txt")).decode("utf-8").splitlines(),
-        "link_profiles": profiles,
-        "simulator_apps": devices,
-        "simulator_setup_logs": setup_logs,
-        "native_apps": native,
+        **collect_results(files, retain_replay=True),
     }
 
 
@@ -162,22 +164,28 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("root", type=Path)
-    parser.add_argument("archive", type=Path)
-    parser.add_argument("digest")
+    parser.add_argument("--replay-archive", nargs=2, metavar=("ARCHIVE", "SHA256"))
     parser.add_argument("--expect-link", action="append", required=True, type=link_key)
     parser.add_argument("--run-simulator", action="store_true")
     parser.add_argument("--native-arch", choices=("arm64", "x86_64"))
     args = parser.parse_args()
     try:
-        revision, clean = checkout_state()
-        receipt = consumer_receipt(args.root, args.archive, args.digest, revision, clean)
-        verify_link_coverage(receipt, args.expect_link)
-        verify_run_coverage(receipt, simulator=args.run_simulator, native_arch=args.native_arch)
-        verify_runtime_evidence(args.root, receipt)
+        if args.replay_archive:
+            archive, digest = args.replay_archive
+            revision, clean = checkout_state()
+            if not clean:
+                raise ValueError("Apple SDK release replay requires a clean source checkout")
+            results = consumer_receipt(args.root, Path(archive), digest, revision, clean)
+        else:
+            results = collect_results(EvidenceFiles(args.root))
+        verify_link_coverage(results, args.expect_link)
+        verify_run_coverage(results, simulator=args.run_simulator, native_arch=args.native_arch)
+        verify_runtime_evidence(args.root, results)
+        if args.replay_archive:
+            with (args.root / "consumer.json").open("xb") as stream:
+                stream.write(receipt_bytes(results))
     except (KeyError, OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
         raise SystemExit(str(error)) from error
-    with (args.root / "consumer.json").open("xb") as stream:
-        stream.write(receipt_bytes(receipt))
 
 
 if __name__ == "__main__":

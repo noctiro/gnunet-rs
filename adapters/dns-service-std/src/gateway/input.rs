@@ -117,6 +117,7 @@ impl<'id> Gateway<'id> {
                     self.report.route_observation_failures.saturating_add(1);
                 Ok(GatewayProgress::RouteObservationFailed { reason })
             }
+            #[cfg(any(dns_raw_sources, apple_dns_proxy))]
             SourceEvent::Activity => Ok(GatewayProgress::Activity),
             #[cfg(any(windows, target_os = "linux"))]
             SourceEvent::Suspended(reason) => {

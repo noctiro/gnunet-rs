@@ -1,8 +1,8 @@
 name: Repository Rust environment
-description: Install the repository toolchain and cache downloaded Cargo inputs
+description: Install the repository toolchain and restore downloaded Cargo inputs
 inputs:
   host:
-    description: Expected native Rust host triple (fail if the runner architecture changes)
+    description: Native Rust host triple required by this workload
     default: ''
   targets:
     description: Additional Rust targets, separated by commas
@@ -10,6 +10,13 @@ inputs:
   verification:
     description: Apply repository verification settings to this job
     default: 'false'
+outputs:
+  cache-paths:
+    description: Cargo input paths restored by this action
+    value: ${{ steps.toolchain.outputs.cache-paths }}
+  cache-save-key:
+    description: Cache key to save after fetching locked inputs on the default branch, if missing
+    value: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.restore.outputs.cache-hit != 'true' && steps.restore.outputs.cache-primary-key || '' }}
 runs:
   using: composite
   steps:
@@ -24,21 +31,22 @@ runs:
           'CARGO_PROFILE_DEV_DEBUG=0' 'CARGO_PROFILE_TEST_DEBUG=0' 'RUSTDOCFLAGS=-D warnings' \
           'PYTHONDONTWRITEBYTECODE=1' 'PYTHONOPTIMIZE=' >> "$GITHUB_ENV"
     - name: Install and verify the repository toolchain
+      id: toolchain
       shell: bash
       env:
         EXPECTED_RUST_HOST: ${{ inputs.host }}
+        GNUNET_CI_RUNNER_ARCH: ${{ runner.arch }}
         EXTRA_RUST_TARGETS: ${{ inputs.targets }}
+        CACHE_PREFIX: cargo-inputs-v2-${{ runner.os }}-${{ runner.arch }}-
+        LOCKFILES_HASH: ${{ hashFiles('**/Cargo.lock') }}
       run: |
         sh tools/ci/setup-rust.sh
-    - name: Cache downloaded dependencies
-      uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        printf '%s\n' "cache-key=$CACHE_PREFIX$LOCKFILES_HASH" "cache-prefix=$CACHE_PREFIX" >> "$GITHUB_OUTPUT"
+    - name: Restore the Cargo input cache
+      id: restore
+      continue-on-error: true
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: |
-          ~/.cargo/registry/index
-          ~/.cargo/registry/cache
-          ~/.cargo/git/db
-        key: cargo-inputs-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/Cargo.lock') }}
-        restore-keys: cargo-inputs-v1-${{ runner.os }}-${{ runner.arch }}-
-    - name: Fetch locked dependency inputs
-      shell: bash
-      run: sh tools/ci/cargo-locks.sh fetch
+        path: ${{ steps.toolchain.outputs.cache-paths }}
+        key: ${{ steps.toolchain.outputs.cache-key }}
+        restore-keys: ${{ steps.toolchain.outputs.cache-prefix }}

@@ -2,33 +2,36 @@ name: Desktop node packages
 
 on:
   workflow_call:
+    inputs:
+      plan:
+        description: Native and macOS DNS packaging matrices from the desktop planner
+        required: true
+        type: string
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: desktop-packages-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   profiles:
+    if: inputs.plan == ''
     uses: ./.github/workflows/desktop-profiles.yml
 
   packages:
     name: Desktop archive (${{ matrix.name }})
     needs: profiles
+    if: &plan-available ${{ !cancelled() && (inputs.plan != '' || needs.profiles.result == 'success') }}
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.profiles.outputs.matrix) }}
+      matrix: ${{ fromJSON(inputs.plan || needs.profiles.outputs.plan).native }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.system == 'FreeBSD' && 150 || 120 }}
     env:
       CARGO_PROFILE_RELEASE_STRIP: symbols
-      DESKTOP_TARGET: ${{ matrix.target }}
       DESKTOP_ARCHIVE: ${{ matrix.path }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-rust
@@ -37,33 +40,24 @@ jobs:
           host: ${{ matrix.target }}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         if: matrix.system != 'FreeBSD'
-        with:
+        with: &native-python
           python-version: '3.14'
           architecture: ${{ matrix.machine == 'aarch64' && 'arm64' || 'x64' }}
-      - name: Build and exercise the desktop archive
+      - name: Build the desktop archive and exercise its foreground and service modes
         if: matrix.system != 'FreeBSD'
+        timeout-minutes: 105
         shell: bash
         run: python -I -B tools/ci/desktop package --output "$DESKTOP_ARCHIVE"
-      - name: Exercise the shipped service recipe
-        if: matrix.system != 'FreeBSD'
-        shell: bash
-        run: python -I -B tools/ci/desktop qualify-service "$DESKTOP_ARCHIVE"
       - uses: ./.github/actions/freebsd-vm
         if: matrix.system == 'FreeBSD'
+        timeout-minutes: 135
         with:
           release: ${{ matrix.release }}
           arch: ${{ matrix.machine }}
           host: ${{ matrix.target }}
           workload: package
+          workload-timeout-minutes: 105
           archive: ${{ matrix.archive }}
-      - name: Upload desktop qualification evidence
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() }}
-        with:
-          name: desktop-evidence-${{ matrix.name }}
-          path: ${{ env.DESKTOP_ARCHIVE }}.evidence
-          if-no-files-found: ${{ job.status == 'success' && 'error' || 'warn' }}
-          overwrite: true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.archive }}
@@ -71,59 +65,82 @@ jobs:
           archive: false
           if-no-files-found: error
           overwrite: true
+      - name: Upload the native profile result
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-profile-${{ matrix.name }}
+          path: ${{ env.DESKTOP_ARCHIVE }}.profile.json
+          if-no-files-found: error
+          overwrite: true
+      - name: Upload desktop failure logs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: desktop-logs-${{ matrix.name }}
+          path: |
+            ${{ env.DESKTOP_ARCHIVE }}.logs
+            target/ci/freebsd/resources.log
+          if-no-files-found: ignore
+          retention-days: 7
+          overwrite: true
+
+  dns-app:
+    name: Unsigned macOS DNS application (${{ matrix.name }})
+    needs: profiles
+    if: *plan-available
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(inputs.plan || needs.profiles.outputs.plan).dns_app }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+      DESKTOP_TARGET: ${{ matrix.target }}
+    steps:
+      - *checkout
+      - uses: ./.github/actions/setup-rust
+        with:
+          host: ${{ matrix.target }}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: *native-python
       - name: Assemble the unsigned macOS DNS application
-        if: matrix.system == 'Darwin'
+        timeout-minutes: 45
         shell: bash
-        run: python -B tools/ci/desktop/macos_dns_app.py --target "$DESKTOP_TARGET" --output target/ci/macos-dns-app
+        run: python -I -B tools/ci/desktop/macos_dns_app.py --target "$DESKTOP_TARGET" --output target/ci/macos-dns-app
       - name: Upload the unsigned macOS DNS application
-        if: matrix.system == 'Darwin'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-dns-unsigned-${{ matrix.name }}
-          path: |
-            target/ci/macos-dns-app/gnunet-dns-unsigned.zip
-            target/ci/macos-dns-app/unsigned-package.json
+          path: target/ci/macos-dns-app/gnunet-dns-unsigned.zip
+          compression-level: 0
           if-no-files-found: error
           overwrite: true
 
   candidate:
-    name: Verify desktop release candidate
+    name: Assemble desktop release candidate
     needs: packages
+    # A failed archive rerun may still have profile artifacts from the previous attempt.
+    if: ${{ !cancelled() && needs.packages.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
       DESKTOP_CANDIDATE_MANIFEST: target/ci/candidate/desktop-candidate.json
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *checkout
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: gnunet-node-*
-          path: target/ci/candidate/archives
+          pattern: desktop-profile-*
+          path: target/ci/candidate/profiles
           merge-multiple: true
-          skip-decompress: true
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: desktop-evidence-*
-          path: target/ci/candidate/evidence
-      - name: Match every required archive to both native receipts
+      - name: Assemble the candidate from all required profiles
         shell: bash
         run: |
-          revision=$(git rev-parse --verify HEAD)
-          python3 -I -B tools/ci/desktop verify-candidate \
-            --revision "$revision" \
-            --archives target/ci/candidate/archives \
-            --evidence target/ci/candidate/evidence \
-            > "$DESKTOP_CANDIDATE_MANIFEST"
+          python3 -I -B tools/ci/desktop assemble-candidate target/ci/candidate/profiles > "$DESKTOP_CANDIDATE_MANIFEST"
+          digest=$(sha256sum < "$DESKTOP_CANDIDATE_MANIFEST")
+          printf "Desktop candidate manifest SHA-256: \`%s\`\n" "${digest%% *}" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: desktop-candidate
           path: ${{ env.DESKTOP_CANDIDATE_MANIFEST }}
           if-no-files-found: error
           overwrite: true
-      - name: Record the verified desktop manifest digest
-        shell: bash
-        run: |
-          digest=$(sha256sum < "$DESKTOP_CANDIDATE_MANIFEST")
-          printf "Desktop candidate manifest SHA-256: \`%s\`\n" "${digest%% *}" >> "$GITHUB_STEP_SUMMARY"

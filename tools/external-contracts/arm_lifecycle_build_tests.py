@@ -129,13 +129,13 @@ class Fixture:
     def add_watch(self, workspace, role, watch_profile):
         directory = self.original / "watch" / watch_profile.direction
         target_dir, target = directory.parent / "target", arm.watch_target(watch_profile)
-        binary, raw = self.cargo(workspace, target, target_dir / self.host / "debug" / target.program)
+        binary, raw = self.cargo(workspace, target, target_dir / "debug" / target.program)
         self.report["participants"][role] = binary
         names = ("Cargo.lock", target.owner + "/Cargo.toml", target.owner + "/" + target.source)
         watch = {"schema": arm.WATCH_BUILD_SCHEMA, "kind": arm.WATCH_BUILD_KIND, "exit_code": 0,
                  "host": self.rust["host"], "lockfile": self.lock, "source_inputs": {name: self.inputs[name] for name in names},
                  "argv": ["cargo", "build", "--locked", "--offline", "--jobs", "1", "--package", target.package,
-                          "--bin", target.program, "--target", self.host, "--target-dir", str(target_dir), "--message-format=json"],
+                          "--bin", target.program, "--target-dir", str(target_dir), "--message-format=json"],
                  "binary": binary, "compiler": self.put(directory / "rustc-info.txt", self.compiler),
                  "cargo_log": self.put(directory / "cargo.jsonl", raw), "cargo_stderr": self.put(directory / "cargo.stderr", b"")}
         if watch_profile.feature:

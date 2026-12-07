@@ -10,7 +10,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from reference.daemon_compare.peer_topology import CASES, Transport
-from peer_udp_result import replay_peer_udp_case, require_peer_udp_case
+from peer_udp_result import replay_peer_udp_case, require_live_peer_udp_case, require_peer_udp_case
 from retained_linux_images import RetainedLinuxImages
 from test_peer_tcp_result import fixture, retain
 
@@ -24,6 +24,20 @@ class RetainedPeerUdp(unittest.TestCase):
                     directory, row, report = fixture(root, case, Transport.UDP)
                     self.assertEqual(require_peer_udp_case(directory, case, row, report, images=RetainedLinuxImages(root)),
                                      {item["peer"] for item in row["peers"].values()})
+
+    def test_live_case_requires_original_udp_bindings_without_retained_images(self):
+        case = "ipv6-c-dials"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            directory, row, report = fixture(root, case, Transport.UDP, capture_images=False)
+            self.assertEqual(require_live_peer_udp_case(directory, case, row, report),
+                             {item["peer"] for item in row["peers"].values()})
+            with self.assertRaisesRegex(ValueError, "malformed original .* evidence"):
+                require_peer_udp_case(directory, case, row, report, images=RetainedLinuxImages(root))
+            sweep = row["udp_evidence"]["ready"]["before"]
+            sweep["c"] = retain(directory, sweep["c"]["path"], b"[[3,999]]")
+            with self.assertRaisesRegex(ValueError, "mixed UDP peer"):
+                require_live_peer_udp_case(directory, case, row, report)
 
     def test_replay_projects_only_the_case_files_it_verified(self):
         case = "ipv6-rust-dials"

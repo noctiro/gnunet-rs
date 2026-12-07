@@ -5,7 +5,7 @@ import re
 import socket
 from urllib.parse import parse_qsl
 
-from .identity import GNUNET_BASE32, parse_peer_line
+from .identity import GNUNET_BASE32, parse_peer_line, unix_service_options
 
 
 class Transport(StrEnum):
@@ -127,8 +127,7 @@ def configuration(root, family, port, *, rust, transport=Transport.TCP, auxiliar
     values[f"communicator-{transport}"] = communicator
     values["dhtu-ip"] = {"ENABLED": "NO"}
     for name, path in sockets.items():
-        values.setdefault(name, {}).update(UNIXPATH=path, HOSTNAME="localhost", PORT=0,
-                                          START_ON_DEMAND="NO", UNIX_MATCH_UID="YES", UNIX_MATCH_GID="NO")
+        values.setdefault(name, {}).update(unix_service_options(path))
     return values, sockets
 
 

@@ -15,7 +15,7 @@ import time
 TOOLS = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(TOOLS / "reference"), str(TOOLS)]
 
-from build_core_traffic import build as build_driver
+from build_core_traffic import PROBES as CORE_DRIVERS
 from daemon_compare.identity import read_peer
 from daemon_compare.network import require_private_network
 from daemon_compare.peer_credentials import prepare_quic_credentials
@@ -197,6 +197,7 @@ def run_family(output, family, family_row, args, inputs, rust, seen):
                     raise
                 row["failure"] = failure_message(error)
                 family_row.setdefault("failure", row["failure"])
+                print(f"{output.name}/{name}: {row['failure']}", file=sys.stderr)
         if "failure" in family_row:
             return
     if args.valgrind is not None:
@@ -247,7 +248,7 @@ def run(args):
         inputs = bind(args.reference, args.transport.profile, targets=RUST_TARGETS,
                       receipts={"rust_node": args.rust_node_build, "rust_hello": args.rust_hello_build},
                       extra={"valgrind": args.valgrind.resolve(strict=True)} if args.valgrind is not None else None,
-                      build_probe=(build_driver, "core-traffic"))
+                      build_probe=CORE_DRIVERS[args.transport.profile], driver_build=args.c_driver_build)
         rust = {role: inputs.programs[role] for role in RUST_TARGETS}
 
         seen = set()
@@ -264,6 +265,7 @@ def arguments(argv=None):
                         help="matching official --with-peer-{tcp,udp,quic} build receipt")
     parser.add_argument("--rust-node-build", type=Path, required=True, help="gnunet-node build_actor.py receipt")
     parser.add_argument("--rust-hello-build", type=Path, required=True, help="gnunet-hello build_actor.py receipt")
+    parser.add_argument("--c-driver-build", type=Path, help="reuse a CORE traffic driver build receipt")
     parser.add_argument("--output", type=Path, required=True, help="new result directory")
     parser.add_argument("--transport", choices=tuple(Transport), type=Transport, default=Transport.TCP)
     parser.add_argument("--pairing", choices=("homogeneous", "mixed"), default="homogeneous",

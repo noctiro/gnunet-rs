@@ -46,5 +46,5 @@ transport them and rejects that profile. The fixed C ATTR header has an
 unpacked uint64_t and requires explicit target layout4/8. The record-text plugin
 exists in contrib source but is not installed by the active fixed Meson chain.
 
-GNS/namestore collection and native client/service/CLI composition remain
-required. No complete ABD or whole-library credit is granted.
+The [native service](../../apps/gnunet-service-abd/README.md) supplies the
+GNS and NAMESTORE sources used for proof and credential collection.

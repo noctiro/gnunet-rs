@@ -4,7 +4,7 @@ Run these commands from the repository root.
 
 ## Checks and tests
 
-Use the [test guide](../tests/README.md) to choose a verification profile.
+Use the [test guide](../tests/README.md#verification-commands) to choose a verification profile.
 [xtask](xtask/src/) runs Rust builds and workspace checks. Python handles C
 builds, cross-language comparisons and evidence, using [shared helpers](rust_build/)
 for Cargo outputs and source inputs. [Desktop CI tools](ci/desktop/) qualify
@@ -17,7 +17,6 @@ Run `cargo xtask check-deps` after changing dependencies and
 `cargo xtask check-features` after changing feature wiring. To check one
 production root, use `cargo xtask check-deps --package gnunet-node`: this
 checks all declarations, then resolves only that root's profiled builds.
-`cargo xtask verify source` runs the full policy and its regression tests.
 
 | Check | What it enforces | Rule source |
 | --- | --- | --- |
@@ -48,9 +47,8 @@ features and weak forwarding (`dep?/feature`). `Selected` checks named consumers
 request a subset of a common profile, as in the
 [PILS rules](xtask/src/checks/production/policy/pils.rs).
 
-`cargo xtask verify profiles` builds each capability in the
-[isolated library inventory](xtask/src/profiles.rs) on its own. `check-features`
-rejects missing or stale entries.
+`check-features` rejects missing or stale entries in the
+[isolated library inventory](xtask/src/profiles.rs).
 
 The [image rules](xtask/src/checks/production/policy/image.rs), staging and license
 collection share the [node image selection](xtask/node/README.md#stage-a-system-image-input).
@@ -70,16 +68,18 @@ supplies the arguments for checks, builds and licenses.
 ## Dependency updates
 
 After changing a dependency declaration or workspace dependency, run the same
-locked input check as CI: `sh tools/ci/cargo-locks.sh fetch`. Add `--offline` when
-the dependencies are cached. If a lockfile is out of date, refresh it with
-`cargo fetch --manifest-path <manifest>` for the reported manifest and rerun
-the check. This includes the independent consumer and tool workspaces.
+locked input check as the CI source job: `sh tools/ci/cargo-locks.sh fetch`. Add
+`--offline` when the dependencies are cached. If a lockfile is out of date,
+run `cargo fetch --manifest-path <manifest>` for the reported manifest and check
+again. This includes the independent consumer and tool workspaces.
 Use `cargo update` for intentional registry version upgrades.
 [Cargo configuration](../.cargo/config.toml) sets a three-day minimum publish
 age for newly resolved registry versions. Existing lockfile entries remain
 eligible, and CI uses `--locked` to build the reviewed versions.
-`sh tools/ci/cargo-locks.sh audit DATABASE OUTPUT` runs Cargo Audit against each
-tracked lockfile and saves its report and the RustSec database revision.
+`sh tools/ci/cargo-locks.sh audit DATABASE` checks each tracked lockfile for
+RustSec advisories against a local [advisory database](https://github.com/RustSec/advisory-db)
+checkout. CI fetches a fresh snapshot for the audit. Registry yanks are outside
+this gate; Cargo applies them when resolving new dependencies.
 
 ## Official reference software
 

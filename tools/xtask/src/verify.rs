@@ -22,6 +22,7 @@ enum Stage {
     Runtime,
     Test,
     Embedded,
+    Postgres,
     Reference,
     DaemonReference,
 }
@@ -37,9 +38,26 @@ const DEFAULT: &[Stage] = &[
 ];
 const SOURCE: &[Stage] = &[Stage::Format, Stage::Policy];
 const NATIVE_CHECKS: [Stage; 3] = [Stage::Portable, Stage::Profiles, Stage::Lint];
+const RUNTIME_STARTUP_TESTS: &[&str] = &[
+    "cargo",
+    "test",
+    "-p",
+    "gnunet-service-runtime",
+    "-p",
+    "gnunet-service-startup",
+    "-p",
+    "gnunet-statistics-host",
+    "-p",
+    "gnunet-statistics-store",
+    "-p",
+    "gnunet-service-statistics",
+    "--all-targets",
+    "--all-features",
+    "--locked",
+];
 // One 32-bit target complements the desktop Clippy coverage for layout-dependent lints.
 const EMBEDDED_LAYOUT_TARGET: &str = "thumbv7em-none-eabi";
-const USAGE: &str = "expected verify [all|source|native|native-checks|format|lint|tools|profiles|portable|runtime|test|embedded|reference|daemon-reference] [--log-dir PATH]; reference requires GNUNET_REFERENCE_SOURCE and GNUNET_CONFIG_REFERENCE_SOURCE; daemon-reference requires GNUNET_REFERENCE_BUILD";
+const USAGE: &str = "expected verify [all|source|native|native-checks|format|lint|tools|profiles|portable|runtime|test|embedded|postgres|reference|daemon-reference] [--log-dir PATH]; postgres requires GNUNET_TEST_POSTGRES_DSN; reference requires GNUNET_REFERENCE_SOURCE and GNUNET_CONFIG_REFERENCE_SOURCE; daemon-reference requires GNUNET_REFERENCE_BUILD";
 
 impl Stage {
     const fn name(self) -> &'static str {
@@ -53,6 +71,7 @@ impl Stage {
             Self::Runtime => "runtime",
             Self::Test => "test",
             Self::Embedded => "embedded",
+            Self::Postgres => "postgres",
             Self::Reference => "reference",
             Self::DaemonReference => "daemon-reference",
         }
@@ -101,6 +120,7 @@ fn stages(group: Option<&str>) -> CheckResult<Vec<Stage>> {
         Some("runtime") => vec![Stage::Runtime],
         Some("test") => vec![Stage::Test],
         Some("embedded") => vec![Stage::Embedded],
+        Some("postgres") => vec![Stage::Postgres],
         Some("reference") => vec![Stage::Reference],
         Some("daemon-reference") => vec![Stage::DaemonReference],
         Some(_) => return Err(USAGE.into()),
@@ -290,23 +310,6 @@ fn commands(stage: Stage) -> Vec<Vec<&'static str>> {
                 "cargo",
                 "test",
                 "-p",
-                "gnunet-service-runtime",
-                "-p",
-                "gnunet-service-startup",
-                "-p",
-                "gnunet-statistics-host",
-                "-p",
-                "gnunet-statistics-store",
-                "-p",
-                "gnunet-service-statistics",
-                "--all-targets",
-                "--all-features",
-                "--locked",
-            ],
-            vec![
-                "cargo",
-                "test",
-                "-p",
                 "gnunet-client-host",
                 "--lib",
                 "--test",
@@ -372,6 +375,41 @@ fn commands(stage: Stage) -> Vec<Vec<&'static str>> {
             "--locked",
             "--no-fail-fast",
         ]],
+        Stage::Postgres => [
+            &["gnunet-postgres-host", "--test", "session"][..],
+            &[
+                "gnunet-datastore-host",
+                "--features",
+                "postgres",
+                "--test",
+                "postgres",
+            ],
+            &[
+                "gnunet-dht-service-host",
+                "--features",
+                "postgres",
+                "--lib",
+                "::postgres::",
+            ],
+            &["gnunet-service-namecache", "--test", "normal_process"],
+            &[
+                "gnunet-namestore-host",
+                "--features",
+                "postgres",
+                "--test",
+                "native",
+                "postgres_batch_monitor_writer_lease_and_restart",
+            ],
+        ]
+        .into_iter()
+        .map(|selection| {
+            ["cargo", "test", "--locked", "-p"]
+                .into_iter()
+                .chain(selection.iter().copied())
+                .chain(["--", "--ignored"])
+                .collect()
+        })
+        .collect(),
         Stage::Tools => vec![vec!["python3", "-B", "tools/check_tools.py"]],
         Stage::Portable => {
             let packages: Vec<_> = crate::checks::portable_packages().collect();
@@ -469,65 +507,120 @@ pub(crate) fn verify_matrix(args: &[String]) -> CheckResult<()> {
     let result = (|| {
         let selected = stages(Some(options.group))?;
         check_platform(&selected, cfg!(unix))?;
+        let mut result = Ok(());
         for stage in selected {
-            recorder.begin_stage(stage.name())?;
-            writeln!(io::stdout().lock(), "verify {stage:?}")?;
-            verify_stage(stage, &mut recorder)?;
+            let ready = recorder.begin_stage(stage.name()).and_then(|()| {
+                writeln!(io::stdout().lock(), "verify {stage:?}")?;
+                Ok(())
+            });
+            if ready.is_err() {
+                return combine(result, ready);
+            }
+            result = result.and(verify_stage(stage, &mut recorder));
         }
-        Ok(())
+        result
     })();
     let reported = recorder.finish(&result);
     combine(result, reported)
 }
 
+fn run_independent<T>(
+    checks: impl IntoIterator<Item = T>,
+    check: impl FnMut(T) -> CheckResult<()>,
+) -> CheckResult<()> {
+    // Record every result, keeping the first failure as the group error.
+    checks.into_iter().map(check).fold(Ok(()), Result::and)
+}
+
 fn verify_stage(stage: Stage, recorder: &mut Recorder) -> CheckResult<()> {
+    let run_commands = |recorder: &mut Recorder| {
+        run_independent(commands(stage), |argv| run_command(recorder, &argv, None))
+    };
     match stage {
         Stage::Format => {
             // A workspace manifest selects its members; --all would revisit path dependencies.
-            for manifest in crate::worktree::workspace_manifests(Path::new("."))? {
+            let manifests = crate::worktree::workspace_manifests(Path::new("."))?;
+            run_independent(manifests, |manifest| {
                 recorder.run(
                     Command::new("cargo")
                         .args(["fmt", "--manifest-path"])
                         .arg(manifest)
                         .arg("--check"),
-                )?;
-            }
-            return Ok(());
+                )
+            })
         }
-        Stage::Reference => return reference::components(recorder),
-        Stage::DaemonReference => return reference::statistics(recorder),
-        _ => {}
+        Stage::Reference => reference::components(recorder),
+        Stage::DaemonReference => reference::statistics(recorder),
+        Stage::Policy => {
+            let policy = verify_policy(recorder);
+            policy.and(run_commands(recorder))
+        }
+        Stage::Runtime => {
+            let focused = run_commands(recorder);
+            focused.and(run_with_arm_helper(recorder, [RUNTIME_STARTUP_TESTS]))
+        }
+        Stage::Test => {
+            let commands = commands(stage);
+            run_with_arm_helper(recorder, commands.iter().map(Vec::as_slice))
+        }
+        Stage::Postgres => {
+            recorder.check("postgres-database", || {
+                if std::env::var("GNUNET_TEST_POSTGRES_DSN").is_ok_and(|dsn| !dsn.trim().is_empty())
+                {
+                    return Ok(());
+                }
+                Err("set GNUNET_TEST_POSTGRES_DSN to a newly created disposable database".into())
+            })?;
+            run_commands(recorder)
+        }
+        _ => run_commands(recorder),
     }
-    if stage == Stage::Policy {
-        recorder.check("dependencies", || crate::checks::check_deps(None))?;
-        recorder.check("features", crate::checks::check_features)?;
-        recorder.check("noalloc-graph", crate::checks::check_noalloc)?;
-        recorder.check("lint-policy", crate::checks::check_lints)?;
-        recorder.check("implementation-paths", || {
+}
+
+fn verify_policy(recorder: &mut Recorder) -> CheckResult<()> {
+    use crate::checks;
+    type PolicyCheck = (&'static str, fn() -> CheckResult<()>);
+    let checks: [PolicyCheck; 6] = [
+        ("dependencies", || checks::check_deps(None)),
+        ("features", checks::check_features),
+        ("noalloc-graph", checks::check_noalloc),
+        ("lint-policy", checks::check_lints),
+        ("implementation-paths", || {
             crate::conformance::check_implementation_paths(Path::new("."))
-        })?;
-        recorder.check("external-status", || {
-            crate::external_contracts::check_external_release([])
-        })?;
-    }
+        }),
+        (
+            "external-status",
+            crate::external_contracts::check_recorded_status,
+        ),
+    ];
+    run_independent(checks, |(name, check)| recorder.check(name, check))
+}
+
+fn run_with_arm_helper<'a>(
+    recorder: &mut Recorder,
+    commands: impl IntoIterator<Item = &'a [&'static str]>,
+) -> CheckResult<()> {
     #[cfg(unix)]
-    let arm_helper = matches!(stage, Stage::Test | Stage::Runtime)
-        .then(|| binaries::build(recorder, [binaries::ARM_HELPER], &[]))
-        .transpose()?;
-    for command in commands(stage) {
-        let (program, args) = command.split_first().ok_or("empty matrix command")?;
-        let mut command = Command::new(program);
-        command.args(args);
-        #[cfg(unix)]
-        if let Some([helper]) = &arm_helper {
-            command.env("GNUNET_TEST_ARM_SPAWN_HELPER", helper);
-        }
-        recorder.run(&mut command)?;
+    let [arm_helper] = binaries::build(recorder, [binaries::ARM_HELPER], &[])?;
+    #[cfg(unix)]
+    let helper = Some(arm_helper.as_path());
+    #[cfg(not(unix))]
+    let helper = None;
+    run_independent(commands, |argv| run_command(recorder, argv, helper))
+}
+
+fn run_command(
+    recorder: &mut Recorder,
+    argv: &[&str],
+    arm_helper: Option<&Path>,
+) -> CheckResult<()> {
+    let (program, args) = argv.split_first().ok_or("empty matrix command")?;
+    let mut command = Command::new(program);
+    command.args(args);
+    if let Some(helper) = arm_helper {
+        command.env("GNUNET_TEST_ARM_SPAWN_HELPER", helper);
     }
-    if stage == Stage::Embedded {
-        recorder.check("noalloc", crate::checks::check_noalloc)?;
-    }
-    Ok(())
+    recorder.run(&mut command)
 }
 
 #[cfg(test)]
@@ -627,6 +720,7 @@ mod tests {
             ("runtime", Stage::Runtime),
             ("test", Stage::Test),
             ("embedded", Stage::Embedded),
+            ("postgres", Stage::Postgres),
             ("reference", Stage::Reference),
             ("daemon-reference", Stage::DaemonReference),
         ] {

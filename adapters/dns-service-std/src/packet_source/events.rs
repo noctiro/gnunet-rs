@@ -189,6 +189,7 @@ pub(crate) enum SourceEvent<'id> {
     #[cfg(any(windows, target_os = "linux"))]
     Attached,
     /// A bounded read, reject or stop transition without packet delivery.
+    #[cfg(any(dns_raw_sources, apple_dns_proxy))]
     Activity,
     /// Original transport failed; it must be retired without replay.
     Failed(io::Error),

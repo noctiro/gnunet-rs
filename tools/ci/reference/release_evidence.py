@@ -1,12 +1,10 @@
-"""Publish reviewed comparison evidence and check downloaded release bundles."""
+"""Record daemon comparison results for the release checker."""
 
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack, contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from enum import Enum
-import json
 import os
 from pathlib import Path
 import subprocess
@@ -21,12 +19,13 @@ from reference.daemon_compare.nat_contract import PROFILE as NAT
 from reference.daemon_compare.peer_topology import Transport
 from rust_evidence import PROFILES as REVIEWED_BUILDS, Profile
 
+CONTRACTS = TOOLS / "external-contracts"
+sys.path.insert(0, str(CONTRACTS))
+from release import (LOCAL_INPUT_ROOT, LOCAL_RESULT_ENV, load_json, local_result_name, receipt_origin, regular)
+
 ROOT = TOOLS.parent
-GATE = TOOLS / "external-contracts" / "release.py"
-ORIGINS = {"pinned", "published"}
-DIRECTIONS = {"C-to-Rust", "Rust-to-C"}
-DAEMON_ARTIFACT = "daemon-release-evidence"
-PUBLICATION_ERRORS = (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
+GATE = CONTRACTS / "release.py"
+RESULT_ERRORS = (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
 
 
 class StatisticsActor(Enum):
@@ -49,7 +48,7 @@ BOTH = (C_TO_RUST, RUST_TO_C)
 
 @dataclass(frozen=True)
 class EvidenceSlot:
-    """The reviewed operation a single bundle must establish."""
+    """The reviewed operation a comparison must establish."""
 
     adapter: str
     profile: str
@@ -67,21 +66,16 @@ class Publication:
     build: Profile
     assembler: str
     assembler_args: tuple[str, ...] = ()
-    output_name: str | None = None
-
-    @property
-    def directory(self):
-        return self.output_name or self.adapter.removesuffix("-linux")
 
     def slot(self, direction: Direction) -> EvidenceSlot:
         return EvidenceSlot(self.adapter, self.profile, self.case, direction.name)
 
     @classmethod
     def for_comparison(cls, comparison, adapter, profile, case, directions=BOTH, *,
-                       assembler=None, assembler_args=(), output_name=None):
+                       assembler=None, assembler_args=()):
         build = REVIEWED_BUILDS[comparison]
         return cls(adapter, profile, case, directions, comparison, build, assembler or build.receipt,
-                   assembler_args, output_name)
+                   assembler_args)
 
 
 PUBLICATIONS = {
@@ -138,13 +132,13 @@ PUBLICATIONS = {
         f"nat_test_{protocol}": Publication.for_comparison(
             "nat_test", "nat-test-direct-linux", f"nat-test-private-linux-ipv4-{protocol}",
             f"nat-test.direct-reachability:case:{protocol}", (RUST_TO_C,),
-            assembler_args=("--protocol", protocol), output_name=f"nat-test-{protocol}")
+            assembler_args=("--protocol", protocol))
         for protocol in ("tcp", "udp")
     },
     **{
         f"{transport.profile}_ipv{family}": Publication.for_comparison(
             transport.profile, f"peer-{transport}-linux", f"{transport}-private-linux-ipv{family}-peer",
-            case, assembler_args=("--family", str(family)), output_name=f"peer-{transport}-ipv{family}")
+            case, assembler_args=("--family", str(family)))
         for transport, case in ((Transport.TCP, "tcp.handshake-stream:case:1"),
                                 (Transport.UDP, "communicator.udp:case:1"))
         for family in (4, 6)
@@ -155,184 +149,55 @@ PUBLICATIONS = {
     "pils": Publication.for_comparison(
         "pils", "pils-operations-linux", "pils-private-unix-operations", "pils.key-operations:case:1"),
 }
-DAEMON_DIRECTORIES = {publication.directory for publication in PUBLICATIONS.values()}
 
 
-def directories(root, accepts):
-    return [require_directory(child, accepts) for child in sorted(root.iterdir())]
-
-
-def require_directory(path, accepts):
-    if not accepts(path.name) or path.is_symlink() or not path.is_dir():
-        raise ValueError(f"unexpected release evidence directory: {path}")
-    return path
-
-
-def profile_bundles(root):
-    origins = directories(root, ORIGINS.__contains__)
-    if not origins:
-        raise ValueError(f"empty release evidence profile: {root}")
-    for origin in origins:
-        directions = directories(origin, DIRECTIONS.__contains__)
-        if not directions:
-            raise ValueError(f"no release evidence directions under: {origin}")
-        for bundle in directions:
-            index = bundle / "index.json"
-            if index.is_symlink() or not index.is_file():
-                raise ValueError(f"missing regular release evidence index: {index}")
-            yield bundle
-
-
-def daemon_bundles(root):
-    profiles = directories(root, DAEMON_DIRECTORIES.__contains__)
-    if not profiles:
-        raise ValueError(f"empty daemon release evidence artifact: {root}")
-    for profile in profiles:
-        yield from profile_bundles(profile)
-
-
-def collect_bundles(root):
-    """Accept an extracted artifact or the named directories of a workflow download."""
-    if not root.exists() and not root.is_symlink():
-        return []
-    require_directory(root, lambda _: True)
-    names = {child.name for child in root.iterdir()}
-    if names & ORIGINS:
-        return list(profile_bundles(root))
-    if names & DAEMON_DIRECTORIES:
-        return list(daemon_bundles(root))
-    bundles = []
-    for artifact in directories(root, lambda name: name.endswith("-release-evidence")):
-        collect = daemon_bundles if artifact.name == DAEMON_ARTIFACT else profile_bundles
-        bundles.extend(collect(artifact))
-    return bundles
-
-
-def gate_command(bundles, *, reference_source=None, strict=False, independent=False):
-    argv = [sys.executable, "-B", GATE]
-    if strict:
-        argv.append("--strict")
-    if independent:
-        argv.append("--independent-bundles")
-    if reference_source is not None:
-        argv.extend(("--reference-source", reference_source))
-    if bundles:
-        for bundle in bundles:
-            argv.extend(("--evidence-bundle", bundle))
-    else:
-        argv.append("--no-evidence")
-    return argv
-
-
-def check_published_slot(report, origin, slot: EvidenceSlot):
-    (verified,) = report["verified_evidence_slots"]
-    expected = asdict(slot)
-    if origin == "published":
-        # The canonical gate has checked the release version against the pinned catalog.
-        expected["published_release"] = verified.get("published_release")
-    if (verified != expected or report["integrity_checked_receipts"] != 1
-            or report["reference_source_checked"] is not (origin == "pinned")):
-        raise ValueError(f"release gate did not verify {slot.profile} {slot.case} {origin} {slot.direction}")
-
-
-def publication_env():
+def record_result(command, output, slot, origin, *, evidence_root):
+    """Run one assembler and publish its receipt only for the requested slot."""
+    filename = local_result_name(slot.case, slot.profile, slot.direction, origin)
+    root = str(evidence_root.resolve())
+    output.parent.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     env.pop("GNUNET_REFERENCE_SOURCE", None)
-    return env
+    env[LOCAL_RESULT_ENV] = "1"
+    with tempfile.TemporaryDirectory(dir=output.parent) as directory:
+        path = Path(directory) / "receipt.json"
+        subprocess.run([*command, "--evidence-root", root, "--output", path], cwd=ROOT, env=env, check=True)
+        receipt = load_json(regular(path.parent, path.name))
+        if (receipt["requirement"], receipt["profile"], receipt["direction"], receipt["adapter"],
+                receipt_origin(receipt)) != (slot.case, slot.profile, slot.direction, slot.adapter, origin):
+            raise ValueError(f"assembler returned the wrong result for {filename}")
+
+        output.mkdir(exist_ok=True)
+        root_path = output / LOCAL_INPUT_ROOT
+        try:
+            with root_path.open("x") as stream:
+                stream.write(root)
+        except FileExistsError:
+            if regular(output, LOCAL_INPUT_ROOT).read_text() != root:
+                raise ValueError(f"comparison inputs use a different root: {output}")
+        destination = output / filename
+        if destination.exists() or destination.is_symlink():
+            raise ValueError(f"duplicate comparison result: {destination}")
+        path.rename(destination)
 
 
-@dataclass(frozen=True)
-class StagedBundle:
-    root: Path
-    bundles: Path
-    reports: Path
-    slot: EvidenceSlot
-
-
-@contextmanager
-def stage_bundle(assembler, output, env):
-    with tempfile.TemporaryDirectory(prefix=".stage-", dir=output) as staging:
-        bundle = Path(staging) / "bundle"
-        subprocess.run([*assembler, "--output", bundle], cwd=ROOT, env=env, check=True)
-        yield bundle
-
-
-def verify_staged(staged, reference_source, env):
-    roots = [bundle.root for bundle in staged]
-    output = subprocess.run(gate_command(roots, reference_source=reference_source, independent=True),
-                            cwd=ROOT, env=env, stdout=subprocess.PIPE, check=True).stdout
-    results = json.loads(output)
-    if [row["bundle"] for row in results] != [str(root) for root in roots]:
-        raise ValueError("release gate did not return results for the staged bundles in order")
-    return results
-
-
-def publish_checked(bundle, origin, result):
-    if "error" in result:
-        raise ValueError(result["error"])
-    report = result["report"]
-    report_path = bundle.reports / f"{origin}-{bundle.slot.direction}.json"
-    with report_path.open("x", encoding="utf-8") as stream:
-        json.dump(report, stream, sort_keys=True)
-        stream.write("\n")
-    check_published_slot(report, origin, bundle.slot)
-    destination = bundle.bundles / origin / bundle.slot.direction
-    if destination.exists() or destination.is_symlink():
-        raise ValueError(f"release evidence destination already exists: {destination}")
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    bundle.root.rename(destination)
-
-
-def publish_bundle(assembler, output, origin, reference_source, slot: EvidenceSlot):
-    env = publication_env()
-    with stage_bundle(assembler, output, env) as root:
-        bundle = StagedBundle(root, output / "bundles", output / "reports", slot)
-        (result,) = verify_staged([bundle], reference_source, env)
-        publish_checked(bundle, origin, result)
-
-
-def publish_evidence(args, origins):
+def record_daemon_results(args, origins):
     evidence_root = Path(os.path.commonpath([args.comparisons, args.build_logs, args.reference_root]))
     if evidence_root == Path(evidence_root.anchor):
         raise ValueError("Rust and official inputs need a common evidence directory")
-    env = publication_env()
-    with ExitStack() as staging:
-        staged, complete = stage_publications(args, evidence_root, origins, env, staging)
-        for origin, bundles in staged.items():
-            if not bundles:
-                continue
-            try:
-                results = verify_staged(bundles, origins[origin], env)
-            except PUBLICATION_ERRORS as error:
-                print(f"{origin} release evidence: {error}", file=sys.stderr)
-                complete = False
-                continue
-            for bundle, result in zip(bundles, results, strict=True):
-                try:
-                    publish_checked(bundle, origin, result)
-                except PUBLICATION_ERRORS as error:
-                    print(f"{bundle.bundles.name} {origin} {bundle.slot.direction}: {error}", file=sys.stderr)
-                    complete = False
-    return int(not complete)
-
-
-def stage_publications(args, evidence_root, origins, env, staging):
-    staged = {origin: [] for origin in origins}
     complete = True
+    missing = set()
     for profile in dict.fromkeys(args.profile or PUBLICATIONS):
         spec = PUBLICATIONS[profile]
-        reports = args.output / "reports" / spec.directory
-        bundles = args.output / "bundles" / spec.directory
-        try:
-            reports.mkdir(parents=True)
-        except OSError as error:
-            print(f"{spec.directory}: {error}", file=sys.stderr)
-            complete = False
-            continue
         for origin, source in origins.items():
             run = args.comparisons / spec.comparison / origin / "result.json"
-            assembler = [sys.executable, "-B", GATE.with_name(spec.assembler + ".py"), "assemble",
-                         "--evidence-root", evidence_root, "--run", run,
+            if not run.is_file():
+                if run not in missing:
+                    print(f"{spec.comparison} {origin}: missing comparison result: {run}", file=sys.stderr)
+                    missing.add(run)
+                complete = False
+                continue
+            assembler = [sys.executable, "-B", CONTRACTS / (spec.assembler + ".py"), "assemble", "--run", run,
                          "--rust-build", spec.build.build_path(args.build_logs), *spec.assembler_args]
             if source is not None:
                 assembler.extend(("--reference-source", source))
@@ -348,16 +213,15 @@ def stage_publications(args, evidence_root, origins, env, staging):
                             raise ValueError(f"the original native STATISTICS {direction.statistics.value} build "
                                              "receipt is required")
                         command.extend(("--rust-statistics-build", statistics_build))
-                    root = staging.enter_context(stage_bundle(command, args.output, env))
-                    staged[origin].append(StagedBundle(root, bundles, reports, spec.slot(direction)))
-                except PUBLICATION_ERRORS as error:
-                    print(f"{spec.directory} {origin} {direction.name}: {error}", file=sys.stderr)
+                    record_result(command, args.output, spec.slot(direction), origin, evidence_root=evidence_root)
+                except RESULT_ERRORS as error:
+                    print(f"{spec.profile} {origin} {direction.name}: {error}", file=sys.stderr)
                     complete = False
-    return staged, complete
+    return int(not complete)
 
 
-def publish_main(argv):
-    parser = argparse.ArgumentParser(description="Export checked bundles from existing daemon comparisons.")
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
     def path(value):
         return Path(value).resolve()
 
@@ -380,24 +244,8 @@ def publish_main(argv):
     if not origins:
         parser.error("select --pinned, --published, or both")
     try:
-        return publish_evidence(args, origins)
+        return record_daemon_results(args, origins)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        print(f"Release evidence: {error}", file=sys.stderr)
-        return 1
-
-
-def main(argv=None):
-    argv = sys.argv[1:] if argv is None else argv
-    if argv[:1] == ["publish"]:
-        return publish_main(argv[1:])
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--downloads", required=True, type=Path)
-    parser.add_argument("--reference-source", required=True, type=Path)
-    args = parser.parse_args(argv)
-    try:
-        bundles = collect_bundles(args.downloads)
-        return subprocess.run(gate_command(bundles, reference_source=args.reference_source, strict=True)).returncode
-    except (OSError, ValueError) as error:
         print(f"Release evidence: {error}", file=sys.stderr)
         return 1
 

@@ -20,7 +20,7 @@ class CommandCases(TestCase):
 
         args = Namespace(workload=selection, reference=Path("reference.json"),
                          hyperfine=Path("hyperfine"), output=Path("results"))
-        with mock.patch("cli_cases.subprocess.run", side_effect=run), mock.patch("builtins.print"):
+        with mock.patch("commands.subprocess.run", side_effect=run), mock.patch("builtins.print"):
             status = compare(args)
         return status, calls
 

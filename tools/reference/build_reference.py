@@ -20,15 +20,18 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from reference import build_targets, layout
+from reference.build_process import run_build_command
 from reference.build_targets import (BUILD_TYPES, DEFAULT_BUILD_TYPE, OPTIONAL_ACTORS, PLUGIN_DIR, QUIC_PROFILE, STATISTICS_CONFIGS,
-                                     STATISTICS_LIBRARIES, STATISTICS_TARGETS, build_commands)
-from reference.layout import CONFIG_HEADER
+                                     STATISTICS_LIBRARIES, STATISTICS_TARGETS, build_commands, meson_compile, meson_setup,
+                                     profile_targets)
+from reference.layout import CONFIG_HEADER, HELLO_LIBRARY
 from reference.policy import POLICY, published_target, reference_target
 
 TAG, REVISION = reference_target()
 GIT_BUILD = "unmodified-official-c-reference-build"
 PUBLISHED_BUILD = "unmodified-signed-gnu-c-reference-build"
 BUILD_ORIGINS = {"pinned": GIT_BUILD, "published": PUBLISHED_BUILD}
+QUALIFICATION_PROFILES = ("resolver",)
 
 
 def sha256(path):
@@ -131,9 +134,8 @@ def run_logged(output, name, argv, env, timeout=1200):
     log = output / (name + ".log")
     started = time.monotonic()
     with log.open("wb") as stream:
-        process = subprocess.run(argv, env=env, stdout=stream, stderr=subprocess.STDOUT,
-                                 stdin=subprocess.DEVNULL, timeout=timeout)
-    row = {"name": name, "argv": [str(value) for value in argv], "exit_code": process.returncode,
+        exit_code = run_build_command(argv, env=env, stdout=stream, timeout=timeout)
+    row = {"name": name, "argv": [str(value) for value in argv], "exit_code": exit_code,
            "elapsed_seconds": round(time.monotonic() - started, 6), "log": str(log), "log_sha256": sha256(log)}
     return row
 
@@ -236,8 +238,63 @@ def verify_quiche_link(output, executable, library, prefix):
     return row
 
 
+def verify_build_inputs(report):
+    if (recorded_source_state(report) != report["upstream"] or sha256(POLICY) != report["reference_policy_sha256"]
+            or sha256(build_targets.__file__) != report["build_targets_sha256"]
+            or sha256(layout.__file__) != report["build_layout_sha256"]):
+        raise ValueError("reference source, target selection or compatibility policy changed during build")
+
+
+def build_scope(profiles):
+    scope = "Upstream STATISTICS executables and their normal shared libraries."
+    if profiles:
+        names = ", ".join(name.replace("_", "-") for name in profiles)
+        scope += f" Additional build profiles: {names}."
+    return scope
+
+
+def require_command(row):
+    if row["exit_code"]:
+        raise ValueError("reference command failed: " + row["name"] + "; see " + row["log"])
+
+
+def stage_build(report, build, prefix, profiles):
+    generated = build / CONFIG_HEADER
+    check_reference_config(generated, reference_version(report))
+    prefix.mkdir(parents=True, exist_ok=False)
+    report["artifacts"] = stage_executables(build, prefix, STATISTICS_TARGETS)
+    report["libraries"] = stage_libraries(build, prefix, STATISTICS_LIBRARIES)
+    report["default_configurations"] = stage_configurations(build, prefix, STATISTICS_CONFIGS)
+    for name in profiles:
+        report[name] = stage_optional_outputs(build, prefix, name)
+    report["generated_config"] = {"path": str(generated), "sha256": sha256(generated)}
+
+
+def mark_built(report, prefix):
+    verify_build_inputs(report)
+    report.update(source_unchanged=True, runtime_environment=loader_environment(prefix), status="passed")
+
+
+def compile_profiles(output, meson, build, jobs, profiles, env):
+    return run_logged(output, "meson-build", meson_compile(meson, build, jobs, profile_targets(profiles)), env)
+
+
+def prepare_hello_build(output, report, meson, build, jobs, env, profiles):
+    if report["status"] == "passed" and any(HELLO_LIBRARY in OPTIONAL_ACTORS[name].libraries for name in profiles):
+        return build
+    if report["status"] != "passed":
+        verify_build_inputs(report)
+    # A successful named target builds both libraries consumed by the oracle.
+    row = run_logged(output, "meson-hello", meson_compile(meson, build, jobs, ("gnunethello",)), env)
+    if row["exit_code"]:
+        raise ValueError("HELLO target failed; see " + row["log"])
+    check_reference_config(build / CONFIG_HEADER, reference_version(report))
+    verify_build_inputs(report)
+    return build
+
+
 def build_reference(*, output, prefix, meson, ninja, jobs, deps_prefix, source=None, published_inputs=None, profiles=(),
-                    build_type=DEFAULT_BUILD_TYPE, quiche_provider=None):
+                    build_type=DEFAULT_BUILD_TYPE, quiche_provider=None, prepare_hello=False, recover_qualification=False):
     if (source is None) == (published_inputs is None):
         raise ValueError("choose exactly one official C source")
     selected = frozenset(profiles)
@@ -248,7 +305,11 @@ def build_reference(*, output, prefix, meson, ninja, jobs, deps_prefix, source=N
     experimental = QUIC_PROFILE in selected
     if experimental != (quiche_provider is not None):
         raise ValueError("the peer-quic profile and its libquiche provider receipt must be selected together")
+    if recover_qualification and (experimental or selected.issubset(QUALIFICATION_PROFILES)):
+        raise ValueError("qualification recovery requires a larger nonexperimental daemon build")
     published = published_inputs is not None
+    if prepare_hello and published:
+        raise ValueError("the HELLO oracle requires a pinned checkout")
     source = None if published else source.resolve()
     output, prefix = output.resolve(), prefix.resolve()
     protected = [path.resolve() for path in (source, published_inputs, deps_prefix) if path is not None]
@@ -263,18 +324,17 @@ def build_reference(*, output, prefix, meson, ninja, jobs, deps_prefix, source=N
         raise ValueError("output and staging prefix must both be new directories")
     output.mkdir(parents=True)
     build = output / "build"
+    optional = [name for name in OPTIONAL_ACTORS if name in selected]
     report = {"schema": 1, "kind": PUBLISHED_BUILD if published else GIT_BUILD, "status": "failed",
               "builder_sha256": sha256(__file__),
               "build_targets_sha256": sha256(build_targets.__file__),
               "build_layout_sha256": sha256(layout.__file__),
               "source": str(source) if source is not None else None,
               "prefix": str(prefix), "build": str(build), "build_type": build_type, "commands": [],
-              "host": {"system": platform.system(), "machine": platform.machine()},
-              "scope": "Upstream STATISTICS executables and their normal shared libraries."}
-    optional = [name for name in OPTIONAL_ACTORS if name in selected]
-    if optional:
-        names = ", ".join(name.replace("_", "-") for name in optional)
-        report["scope"] += f" Additional build profiles: {names}."
+              "host": {"system": platform.system(), "machine": platform.machine()}, "scope": build_scope(optional)}
+    receipt = output / "build-result.json"
+    tree_ready = False
+    qualification = None
     try:
         policy_sha256 = sha256(POLICY)
         if published:
@@ -300,26 +360,20 @@ def build_reference(*, output, prefix, meson, ninja, jobs, deps_prefix, source=N
             report["tool_versions"].append(row)
             if row["exit_code"]:
                 raise ValueError("cannot record actual build tool version: " + name)
-        executables = list(STATISTICS_TARGETS.values())
-        for name in optional:
-            executables.extend(OPTIONAL_ACTORS[name].executables.values())
-        plugins = [plugin for name in optional for plugin in OPTIONAL_ACTORS[name].plugins]
-        compile_targets = [target for name in optional for target in OPTIONAL_ACTORS[name].compile_targets]
-        for name, command in build_commands(meson, build, source, prefix, jobs, executables,
-                                            plugins=plugins, compile_targets=compile_targets, published=published,
-                                            build_type=build_type, experimental=experimental):
-            row = run_logged(output, name, command, env)
-            report["commands"].append(row)
-            if row["exit_code"]:
-                raise ValueError("reference command failed: " + name + "; see " + row["log"])
-        generated = build / CONFIG_HEADER
-        check_reference_config(generated, reference_version(report))
-        prefix.mkdir(parents=True, exist_ok=False)
-        report["artifacts"] = stage_executables(build, prefix, STATISTICS_TARGETS)
-        report["libraries"] = stage_libraries(build, prefix, STATISTICS_LIBRARIES)
-        report["default_configurations"] = stage_configurations(build, prefix, STATISTICS_CONFIGS)
-        for name in optional:
-            report[name] = stage_optional_outputs(build, prefix, name)
+        setup = meson_setup(meson, build, source, prefix, published=published,
+                            build_type=build_type, experimental=experimental)
+        configured = run_logged(output, "meson-setup", setup, env)
+        report["commands"].append(configured)
+        require_command(configured)
+        compiled = compile_profiles(output, meson, build, jobs, optional, env)
+        tree_ready = True
+        report["commands"].append(compiled)
+        if recover_qualification and compiled["exit_code"]:
+            # The successful subset uses the configured prefix and canonical build log.
+            compiled["log"] = str(Path(compiled["log"]).rename(output / "meson-full-build.log"))
+            qualification = {**report, "scope": build_scope(QUALIFICATION_PROFILES), "commands": [configured]}
+        require_command(compiled)
+        stage_build(report, build, prefix, optional)
         if quiche is not None:
             staged = quiche.stage(prefix)
             # Verify the chosen shared library under the same loader settings as the benchmark.
@@ -329,20 +383,35 @@ def build_reference(*, output, prefix, meson, ninja, jobs, deps_prefix, source=N
             report["commands"].append(verify_quiche_link(output, communicator, library, prefix))
             if load_provider(quiche_provider).inputs != quiche.inputs:
                 raise ValueError("libquiche provider changed during reference build")
-        report["generated_config"] = {"path": str(generated), "sha256": sha256(generated)}
-        report["source_unchanged"] = recorded_source_state(report) == report["upstream"]
-        if (not report["source_unchanged"] or sha256(POLICY) != policy_sha256
-                or sha256(build_targets.__file__) != report["build_targets_sha256"]
-                or sha256(layout.__file__) != report["build_layout_sha256"]):
-            raise ValueError("reference source, target selection or compatibility policy changed during build")
-        report["runtime_environment"] = loader_environment(prefix)
-        report["status"] = "passed"
+        mark_built(report, prefix)
     except Exception as error:
         report["failure"] = type(error).__name__ + ": " + str(error)
     finally:
-        save(output / "build-result.json", report)
-    print(json.dumps({"status": report["status"], "receipt": str(output / "build-result.json"), "failure": report.get("failure")}))
-    return 0 if report["status"] == "passed" else 1
+        save(receipt, report)
+    result = {"status": report["status"], "receipt": str(receipt), "failure": report.get("failure")}
+    if qualification is not None:
+        result["qualification_status"] = "failed"
+        try:
+            verify_build_inputs(qualification)
+            compiled = compile_profiles(output, meson, build, jobs, QUALIFICATION_PROFILES, env)
+            qualification["commands"].append(compiled)
+            require_command(compiled)
+            stage_build(qualification, build, prefix, QUALIFICATION_PROFILES)
+            mark_built(qualification, prefix)
+            qualified_receipt = output / "qualification-result.json"
+            save(qualified_receipt, qualification)
+            result.update(qualification_status="passed", qualification_receipt=str(qualified_receipt))
+        except Exception as error:
+            result["qualification_failure"] = str(error)
+            # An interrupted build can leave incomplete outputs in the tree.
+            tree_ready = not isinstance(error, subprocess.TimeoutExpired)
+    if prepare_hello and tree_ready:
+        try:
+            result["hello_build"] = str(prepare_hello_build(output, report, meson, build, jobs, env, optional))
+        except Exception as error:
+            result["hello_failure"] = str(error)
+    print(json.dumps(result))
+    return 0 if report["status"] == "passed" and (not prepare_hello or "hello_build" in result) else 1
 
 
 def main():
@@ -358,6 +427,9 @@ def main():
                             help=f"also build the official {profile} profile")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--prefix", type=Path)
+    parser.add_argument("--prepare-hello", action="store_true", help="also prepare the pinned Meson tree for the HELLO oracle")
+    parser.add_argument("--recover-qualification", action="store_true",
+                        help="try STATISTICS and Resolver in the same Meson tree after a full compile failure")
     parser.add_argument("--deps-prefix", type=Path)
     parser.add_argument("--quiche-provider", type=Path, help="verified private libquiche receipt for --with-peer-quic")
     parser.add_argument("--meson", default=shutil.which("meson") or "meson", type=Path)
@@ -366,7 +438,7 @@ def main():
     parser.add_argument("--build-type", choices=BUILD_TYPES, default=DEFAULT_BUILD_TYPE,
                         help="Meson build type (use release for benchmarks)")
     args = parser.parse_args()
-    if args.print_target and (args.with_all or args.profiles or args.quiche_provider):
+    if args.print_target and (args.with_all or args.profiles or args.quiche_provider or args.prepare_hello or args.recover_qualification):
         parser.error("--print-target does not build programs")
     if args.print_target:
         if args.print_target in ("release", "revision"):
@@ -383,10 +455,13 @@ def main():
         profiles.update(name for name in OPTIONAL_ACTORS if name != QUIC_PROFILE)
     if (QUIC_PROFILE in profiles) != (args.quiche_provider is not None):
         parser.error("--with-peer-quic and --quiche-provider must be used together")
+    if args.prepare_hello and args.published_inputs is not None:
+        parser.error("--prepare-hello requires --source")
     return build_reference(output=args.output, prefix=args.prefix, meson=args.meson, ninja=args.ninja,
                            jobs=args.jobs, deps_prefix=args.deps_prefix, source=args.source,
                            published_inputs=args.published_inputs, profiles=profiles,
-                           build_type=args.build_type, quiche_provider=args.quiche_provider)
+                           build_type=args.build_type, quiche_provider=args.quiche_provider, prepare_hello=args.prepare_hello,
+                           recover_qualification=args.recover_qualification)
 
 
 if __name__ == "__main__":

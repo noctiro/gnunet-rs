@@ -23,7 +23,7 @@ def assemble(root, source, rust_build, run, output, direction):
     root = root.resolve()
     slot = ReviewedSlot.load(datastore.CASE, datastore.PROFILE, datastore.ADAPTER, direction, source)
     inputs = slot.implementation_inputs()
-    tracked = gate.tracked_inputs(source) if source is not None else None
+    tracked = slot.pinned_inputs(source)
     receipt = {"kind": "external-boundary-receipt", "requirement": datastore.CASE,
                "profile": datastore.PROFILE, "adapter": datastore.ADAPTER, "direction": direction,
                "result": "pass", "implementation_inputs": inputs, "observation": regular_ref(run, root), "artifacts": []}
@@ -47,7 +47,7 @@ def assemble(root, source, rust_build, run, output, direction):
                           "receipt": rust_record}, processes=processes,
                    artifacts=[{"path": path, "sha256": digest} for path, digest in sorted(artifacts.by_path.items())])
     datastore.validate_build(artifacts, receipt, build)
-    datastore.require(slot.implementation_inputs() == inputs and (source is None or gate.tracked_inputs(source) == tracked),
+    datastore.require(slot.implementation_inputs() == inputs and slot.pinned_inputs(source) == tracked,
                       "sources changed while assembling DATASTORE evidence")
     return export(root, output, [(receipt, slot)], record_prefix="datastore-sqlite")
 

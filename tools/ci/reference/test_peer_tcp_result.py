@@ -17,7 +17,7 @@ from reference.daemon_compare.base32 import GNUNET_BASE32, RFC4648_BASE32
 from reference.daemon_compare.identity import write_peer_config
 from reference.daemon_compare.peer_tcp_contract import CASES, CHECKS, C_IPC_SERVICES, LOOPBACK, SIDES, configuration, endpoint
 from reference.daemon_compare.peer_topology import PEER_CHECKS, Transport
-from peer_tcp_result import DAEMONS, LISTENERS, PROBES, peer_tcp_case_refs, require_peer_tcp_case
+from peer_tcp_result import DAEMONS, LISTENERS, PROBES, peer_tcp_case_refs, require_live_peer_tcp_case, require_peer_tcp_case
 from retained_linux_images import RetainedLinuxImages
 
 
@@ -35,11 +35,12 @@ def address(host, port):
     return "".join(f"{int.from_bytes(packed[i:i + 4], 'little'):08X}" for i in range(0, len(packed), 4)) + f":{port:04X}"
 
 
-def fixture(root, case, transport=Transport.TCP):
+def fixture(root, case, transport=Transport.TCP, *, capture_images=True):
     directory = root / case
     directory.mkdir()
     store = root / "runtime-images"
-    store.mkdir(exist_ok=True)
+    if capture_images:
+        store.mkdir(exist_ok=True)
     family, dialer = CASES[case]
     listener = "rust" if dialer == "c" else "c"
     host = LOOPBACK[family]
@@ -74,14 +75,14 @@ def fixture(root, case, transport=Transport.TCP):
             result[channel], result[channel + "_sha256"] = ref["path"], ref["sha256"]
         if daemon:
             result["stop_signal"] = "SIGTERM"
-        if daemon or probe:
+        if capture_images and (daemon or probe):
             saved = retain(store, digest, program_bytes)
             saved["path"] = "runtime-images/" + digest
             snapshot = {"argv": argv, "binary": saved, "loaded_files": {}, "mapped_files": [
                 {"mapped_path": program, "artifact": saved, "device": [0, 5], "inode": 9875},
             ]}
             result.update(ready_images=snapshot, pre_stop_images=snapshot)
-        else:
+        if not (daemon or probe):
             result["timed_out"] = False
         if stdin is not None:
             result["stdin"] = stdin
@@ -188,6 +189,19 @@ class RetainedPeerTcp(unittest.TestCase):
                     self.assertEqual(require_peer_tcp_case(directory, case, row, report, images=RetainedLinuxImages(root)),
                                      {item["peer"] for item in row["peers"].values()})
                     self.assertEqual({ref["path"] for ref in peer_tcp_case_refs(row)}, {file.name for file in directory.iterdir()})
+
+    def test_live_case_requires_the_original_peer_circuit_without_retained_images(self):
+        case = "ipv6-rust-dials"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            directory, row, report = fixture(root, case, capture_images=False)
+            self.assertEqual(require_live_peer_tcp_case(directory, case, row, report),
+                             {item["peer"] for item in row["peers"].values()})
+            with self.assertRaisesRegex(ValueError, "malformed original .* evidence"):
+                require_peer_tcp_case(directory, case, row, report, images=RetainedLinuxImages(root))
+            row["tcp_evidence"]["circuit"]["owners"]["rust-node"]["pid"] += 1
+            with self.assertRaisesRegex(ValueError, "mixed TCP peer"):
+                require_live_peer_tcp_case(directory, case, row, report)
 
     def test_refuses_passing_flags_with_wrong_transcript_or_circuit(self):
         case = "ipv6-rust-dials"

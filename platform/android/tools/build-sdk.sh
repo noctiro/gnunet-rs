@@ -2,7 +2,6 @@
 # Build and package the Android library from current Rust, JNI and Kotlin sources.
 # NDK target/API mapping: https://developer.android.com/ndk/guides/other_build_systems
 # Gradle/JDK compatibility: https://developer.android.com/build/releases/agp-8-13-0-release-notes
-# Gradle distribution hash: https://gradle.org/release-checksums/#v8.13
 set -euo pipefail
 
 tools_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -13,12 +12,14 @@ case "${1:-}" in
     --rust-targets)
         exec python3 -B "$profile" rust-targets ;;
     --help|-h)
-        printf '%s\n' 'Usage: bash platform/android/tools/build-sdk.sh [--verify-consumer | --verify-consumer-runtime] [--check-image-products]' \
+        printf '%s\n' 'Usage: bash platform/android/tools/build-sdk.sh [--verify-consumer | --verify-consumer-runtime | --verify-ci-consumer-runtime] [--retain-replay] [--check-image-products]' \
             'Requires Linux x86_64 or macOS, Python3.11+, JDK17, ANDROID_HOME and packages from --sdk-packages.' \
             'Install the targets from --rust-targets first. Downloads a verified Gradle distribution.' \
             'Publishes a flat AAR and a ZIP with its Maven dependency metadata.' \
             '--verify-consumer also builds an app from the published Maven ZIP.' \
             '--verify-consumer-runtime also runs it on a managed Android emulator.' \
+            '--verify-ci-consumer-runtime requires the managed-device ABI in the SDK profile.' \
+            '--retain-replay exports the consumer APKs and results for runtime replay.' \
             '--check-image-products checks the system image binaries for each ABI.' \
             'GNUNET_ANDROID_OUTPUT selects output (default target/android-sdk).' \
             'GNUNET_BOOTSTRAP_HELLO_DIR optionally supplies local bootstrap HELLO files.' \
@@ -27,15 +28,25 @@ case "${1:-}" in
 esac
 consumer_mode=
 check_images=false
+retain_replay=false
 for option in "$@"; do
     case "$option" in
-        --verify-consumer|--verify-consumer-runtime)
+        --verify-consumer|--verify-consumer-runtime|--verify-ci-consumer-runtime)
             if [[ -n $consumer_mode ]]; then printf 'Select one consumer mode\n' >&2; exit 2; fi
-            if [[ $option == --verify-consumer ]]; then consumer_mode=build; else consumer_mode=runtime; fi ;;
+            case "$option" in
+                --verify-consumer) consumer_mode=build ;;
+                --verify-consumer-runtime) consumer_mode=runtime ;;
+                --verify-ci-consumer-runtime) consumer_mode=ci-runtime ;;
+            esac ;;
         --check-image-products) check_images=true ;;
+        --retain-replay) retain_replay=true ;;
         *) printf 'Unknown build-sdk option: %s\n' "$option" >&2; exit 2 ;;
     esac
 done
+if "$retain_replay" && [[ $consumer_mode != *runtime ]]; then
+    printf '%s\n' '--retain-replay requires a runtime consumer mode' >&2
+    exit 2
+fi
 
 repo=$(CDPATH='' cd -- "$tools_dir/../../.." && pwd)
 cd "$repo"
@@ -46,7 +57,7 @@ sdk=$(CDPATH='' cd -- "$sdk" && pwd)
 for tool in cargo rustup python3 curl unzip; do command -v "$tool" >/dev/null; done
 python3 -B -c 'import sys; assert sys.version_info >= (3, 11), "Python3.11 or later is required"'
 plan=$(python3 -B "$profile" build-plan)
-read -r min_sdk compile_sdk build_tools ndk_version cmake_version gradle_version gradle_sha <<< "$plan"
+read -r min_sdk compile_sdk build_tools ndk_version cmake_version gradle_version <<< "$plan"
 targets=${plan#*$'\n'}
 version=$(sh "$repo/platform/sdk/package-assets.sh" version)
 jobs=${GNUNET_ANDROID_BUILD_JOBS:-1}
@@ -121,16 +132,7 @@ run_log() {
     fi
 }
 
-zip="$work/gradle-$gradle_version-bin.zip"
-run_log gradle-download curl --fail --silent --show-error --location --retry 3 \
-    "https://services.gradle.org/distributions/gradle-$gradle_version-bin.zip" -o "$zip"
-run_log gradle-check python3 -B - "$zip" "$gradle_sha" <<'PY'
-import hashlib, sys
-from pathlib import Path
-with Path(sys.argv[1]).open('rb') as distribution:
-    if hashlib.file_digest(distribution, 'sha256').hexdigest() != sys.argv[2]:
-        raise SystemExit('Gradle distribution checksum mismatch')
-PY
+zip=$(python3 -B "$tools_dir/gradle_distribution.py" --prepare "$output")
 run_log gradle-unpack unzip -q "$zip" -d "$work"
 gradle="$work/gradle-$gradle_version/bin/gradle"
 
@@ -178,7 +180,7 @@ run_log aar "$gradle" --no-daemon --console plain --max-workers "$jobs" -p "$pro
 
 publish=(python3 -B "$tools_dir/verify_aar.py" "$project" "$bin/llvm-readelf" "$logs" "$output" "$version")
 if [[ -n $consumer_mode ]]; then
-    publish+=("$work/consumer" "$gradle" "$sdk_build_tools" "$jobs" "$consumer_mode")
+    publish+=("$work/consumer" "$gradle" "$sdk_build_tools" "$jobs" "$consumer_mode" "$retain_replay")
 fi
 run_log package env ANDROID_HOME="$sdk" ANDROID_SDK_ROOT="$sdk" "${publish[@]}" </dev/null
 printf 'Android SDK artifacts: %s\n' "$output"

@@ -60,24 +60,32 @@ With `--tvos` the verifier runs on an Apple TV simulator, using
 An unavailable or incompatible choice fails the probe. Use the native Mac
 probe for Catalyst.
 
-CI uses a separate job for each simulator family and each Mac architecture.
-The watchOS job uses the standalone GNS archive; the other jobs share the node
-archive. With `--install-missing-simulator-runtimes`,
-the verifier uses Xcode to install a missing arm64 runtime and rechecks its
-inventory before linking. Explicit runtime or device overrides must already
-be available. Without the flag, use installed runtimes.
+The [consumer profile table](ci-profiles.tsv) supplies the workflow matrix,
+live verification and replay. The watchOS job packages and tests the standalone
+GNS archive. The node jobs share one package archive. Ordinary Quality runs
+keep it for seven days; rerun all jobs to rebuild it if it expires before a retry.
 
-The simulator runs the app without extensions. The verifier writes lifecycle
-receipts and command logs under `simulator/` and writes `consumer.json` after
-all selected checks pass. Test extension lifecycles on a signed deployment.
+With `--install-missing-simulator-runtimes`, the verifier uses Xcode to install
+a missing arm64 runtime and rechecks its inventory before linking. Explicit
+runtime or device overrides must already be available. Without the flag, use
+installed runtimes.
+
+The simulator runs the app without extensions. Lifecycle receipts and command
+logs are under `simulator/`. Pass `--retain-replay` to also record the archive
+and results in `consumer.json` after all checks pass. Test extension lifecycles
+on a signed deployment.
+If device deletion fails, use the reported workspace path with
+`xcrun simctl --set "$workspace/Devices" shutdown all` and
+`xcrun simctl --set "$workspace/Devices" delete all` before removing it.
 
 ## Replay the CI evidence
 
-Download both archives and extract the six successful
-`apple-sdk-consumer-evidence-*` artifacts into separate directories named
-after their artifacts. Copy each receipt SHA-256 from its original CI job
-summary. From a clean checkout of the candidate commit, run with Python 3 and
-a POSIX shell:
+Use a strict Quality run or a manual Apple native SDK run with
+`retain-replay` enabled. Download `GNUnetNode.zip` and `GNUnetGNSClient.zip`
+as-is. Extract each `apple-sdk-consumer-evidence-*` artifact into a directory
+named after its artifact. Copy each receipt SHA-256 from its CI job summary.
+If a job's archive has expired, start a new run to rebuild it. From a clean
+checkout of the candidate commit, run with Python 3.11 or newer and a POSIX shell:
 
 ```sh
 python3 -B tools/ci/sdk-consumers/apple/replay.py \

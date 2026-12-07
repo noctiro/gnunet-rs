@@ -3,11 +3,10 @@
 import argparse
 from dataclasses import dataclass
 from pathlib import Path
-import subprocess
 import sys
 
+from commands import COMPARE, build_c_driver, run
 
-TOOLS = Path(__file__).resolve().parents[2]
 TRANSPORTS = ("tcp", "udp")
 PEER_WORKLOADS = (
     *(f"{transport}-{mode}" for mode in ("peers", "paced", "mixed") for transport in TRANSPORTS),
@@ -57,38 +56,42 @@ def cases(workload, transport):
     return tuple(groups)
 
 
-def run_case(args, case, options):
-    argv = ["sh", TOOLS / "ci/reference/with-private-network.sh", f"peer_{args.transport}",
-            sys.executable, "-B", TOOLS / "performance/compare/peer.py",
-            "--reference", args.reference, "--transport", args.transport, "--family", "both",
-            "--rust-node-build", args.rust_node_build, "--rust-hello-build", args.rust_hello_build,
-            "--output", args.output / case.report(args.transport), *options]
-    print("Running:", *argv, flush=True)
-    return subprocess.run(argv, check=False).returncode
+def selected_cases(workload):
+    return tuple((transport, case) for transport in TRANSPORTS for case in cases(workload, transport))
 
 
 def compare(args):
-    selected = cases(args.workload, args.transport)
+    selected = selected_cases(args.workload)
     if not selected:
-        raise ValueError(f"no {args.transport} peer workloads selected")
-    status = 0
-    for case in selected:
-        options = case.options()
-        if case.heap:
-            if args.valgrind is None:
-                print(f"{case.report(args.transport)} requires Valgrind", file=sys.stderr)
-                status = 1
-                continue
-            options += ("--valgrind", args.valgrind)
-        if run_case(args, case, options) != 0:
-            status = 1
-    return status
+        raise ValueError(f"no peer cases for {args.workload}")
+    runnable = []
+    for transport, case in selected:
+        if case.heap and args.valgrind is None:
+            print(f"{case.report(transport)} requires Valgrind", file=sys.stderr)
+        else:
+            runnable.append((transport, case))
+    if not runnable:
+        return 1
+
+    # A combined peer reference links the same CORE driver for TCP and UDP.
+    first_transport = runnable[0][0]
+    with build_c_driver("core_traffic", args.reference, args.output / "build/core-traffic",
+                        "--transport", first_transport, network=f"peer_{first_transport}") as driver:
+        if driver is None:
+            return 1
+        passed = len(runnable) == len(selected)
+        for transport, case in runnable:
+            options = case.options() + (("--valgrind", args.valgrind) if case.heap else ())
+            passed &= run(COMPARE / "peer.py", "--reference", args.reference, "--c-driver-build", driver,
+                          "--transport", transport, "--family", "both", "--rust-node-build", args.rust_node_build,
+                          "--rust-hello-build", args.rust_hello_build, "--output", args.output / case.report(transport),
+                          *options, network=f"peer_{transport}")
+    return int(not passed)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workload", required=True, choices=("all", *PEER_WORKLOADS))
-    parser.add_argument("--transport", required=True, choices=TRANSPORTS)
     for name in ("reference", "rust-node-build", "rust-hello-build", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--valgrind", type=Path)

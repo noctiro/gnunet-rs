@@ -54,7 +54,7 @@ class Node:
 
         self.config_path = None
         roles = daemon_roles(side)
-        if row.get("linux_image_capture") != {"status": "matched", "matched": roles}:
+        if images is not None and row.get("linux_image_capture") != {"status": "matched", "matched": roles}:
             raise ValueError(f"incomplete DHT peer image capture: {side}")
         self.epochs = {}
         for name, role in roles.items():
@@ -138,11 +138,13 @@ class Node:
         command = self.command(index, name, role, (), True)
         observed = [check.get("observation") for check in checks if check.get("name") == f"{name}-owns-listener"]
         pid = command["pid"]
-        before, after = (command.get(phase) for phase in ("ready_images", "pre_stop_images"))
-        if (observed != [{"pid": pid, "uid": self.uid}] or not isinstance(before, dict)
-                or before != after or before.get("argv") != command["argv"]):
+        if observed != [{"pid": pid, "uid": self.uid}]:
             raise ValueError(f"unbound original DHT peer daemon: {self.side}/{name}")
-        images.require_snapshot(before, self.actor(role))
+        if images is not None:
+            before, after = (command.get(phase) for phase in ("ready_images", "pre_stop_images"))
+            if not isinstance(before, dict) or before != after or before.get("argv") != command["argv"]:
+                raise ValueError(f"changed original DHT peer daemon image: {self.side}/{name}")
+            images.require_snapshot(before, self.actor(role))
         return index
 
     def log(self, key, name, role, args=(), *, daemon=False):

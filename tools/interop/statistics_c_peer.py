@@ -11,7 +11,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import tempfile
 import time
@@ -300,6 +299,7 @@ def main():
               "p2p_peer_interoperation": False, "status": "failed", "cases": [],
               "scope": "Real Rust CLI and compiled official C message structures, tokenizer and validators over Unix sockets; no GNUnet scheduler, persistent statistics database or P2P daemon is implemented by the endpoint."}
     try:
+        binary_digest = sha(binary)
         revision = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
         if revision != REVISION:
             raise ValueError("upstream source revision does not match compatibility baseline")
@@ -311,11 +311,9 @@ def main():
         version = subprocess.run([str(binary), "--version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
         if version.returncode or b"official GNUnet v0.29.1" not in version.stdout:
             raise ValueError("binary is not the new official GNUnet Rust CLI")
-        snapshot = output / "gnunet-cli.snapshot"
-        shutil.copyfile(binary, snapshot)
-        snapshot.chmod(0o700)
-        report["rust"] = {"input_binary": str(binary), "snapshot": str(snapshot),
-                          "sha256": sha(snapshot), "version": version.stdout.decode().strip()}
+        # The component suite supplies its retained CLI; run that same image.
+        report["rust"] = {"input_binary": str(binary), "sha256": binary_digest,
+                          "version": version.stdout.decode().strip()}
         c_file, endpoint = output / "statistics-reference.c", output / "statistics-reference"
         c_file.write_text(c_program(source))
         compile_command = ["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
@@ -330,12 +328,12 @@ def main():
         with tempfile.TemporaryDirectory(prefix="gni-", dir="/tmp") as work:
             for case, success in (("get", True), ("set", True), ("get-no-end", False),
                                   ("get-truncated", False), ("set-wrong-confirm", False), ("get-deadline", False)):
-                report["cases"].append(run_case(output, Path(work), endpoint, snapshot, case, success))
-        report["rust"]["snapshot_unchanged"] = sha(snapshot) == report["rust"]["sha256"]
+                report["cases"].append(run_case(output, Path(work), endpoint, binary, case, success))
+        report["rust"]["input_unchanged"] = sha(binary) == binary_digest
         report["upstream"]["inputs_unchanged"] = all(sha(source / row["path"]) == row["sha256"] for row in report["upstream"]["inputs"])
         report["case_count"] = len(report["cases"])
         report["failed"] = sum(not case["passed"] for case in report["cases"])
-        if report["case_count"] != 6 or report["failed"] or not report["rust"]["snapshot_unchanged"] or not report["upstream"]["inputs_unchanged"]:
+        if report["case_count"] != 6 or report["failed"] or not report["rust"]["input_unchanged"] or not report["upstream"]["inputs_unchanged"]:
             raise AssertionError("component interoperation failed or inputs changed")
         report["status"] = "passed"
     except BaseException as error:

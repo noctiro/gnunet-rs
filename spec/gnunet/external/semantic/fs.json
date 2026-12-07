@@ -3339,8 +3339,7 @@
         "fs:cadet-transfer"
       ],
       "proposed_boundary": "CADET",
-      "review_state": "draft",
-      "unknown_obligation": "registry:FS_CADET_QUERY"
+      "review_state": "draft"
     },
     {
       "id": "FS_CADET_REPLY",
@@ -3349,8 +3348,7 @@
         "fs:cadet-transfer"
       ],
       "proposed_boundary": "CADET",
-      "review_state": "draft",
-      "unknown_obligation": "registry:FS_CADET_REPLY"
+      "review_state": "draft"
     },
     {
       "id": "FS_GET",
@@ -3359,8 +3357,7 @@
         "fs:p2p-get"
       ],
       "proposed_boundary": "CORE peer protocol",
-      "review_state": "draft",
-      "unknown_obligation": "registry:FS_GET"
+      "review_state": "draft"
     },
     {
       "id": "FS_INDEX_LIST_END",
@@ -3369,8 +3366,7 @@
         "fs:ipc-index-list"
       ],
       "proposed_boundary": "FS local IPC",
-      "review_state": "draft",
-      "unknown_obligation": "registry:FS_INDEX_LIST_END"
+      "review_state": "draft"
     },
     {
       "id": "FS_INDEX_LIST_ENTRY",
@@ -3379,8 +3375,7 @@
         "fs:ipc-index-list"
       ],
       "proposed_boundary": "FS local IPC",
-      "review_state": "draft",
-      "unknown_obligation": "registry:FS_INDEX_LIST_ENTRY"
+      "review_state": "draft"
     },
     {
       "id": "FS_INDEX_LIST_GET",
@@ -3389,8 +3384,7 @@
         "fs:ipc-index-list"
       ],
       "proposed_boundary": "FS local IPC",
-      "review_state": "draft",
-      "unknown_obligation": "registry:FS_INDEX_LIST_GET"
+      "review_state": "draft"
     },
     {
       "id": "FS_INDEX_START",
@@ -3399,8 +3393,7 @@
         "fs:ipc-index"
       ],
       "proposed_boundary": "FS local IPC",
-      "review_state": "draft",
-      "unknown_obligation": "registry:FS_INDEX_START"
+      "review_state": "draft"
     },
     {
       "id": "FS_INDEX_START_FAILED",
@@ -3409,8 +3402,7 @@
         "fs:ipc-index"
       ],
       "proposed_boundary": "FS local IPC",
-      "review_state": "draft",
-      "unknown_obligation": "registry:FS_INDEX_START_FAILED"
+      "review_state": "draft"
     },
     {
       "id": "FS_INDEX_START_OK",
@@ -3419,8 +3411,7 @@
         "fs:ipc-index"
       ],
       "proposed_boundary": "FS local IPC",
-      "review_state": "draft",
-      "unknown_obligation": "registry:FS_INDEX_START_OK"
+      "review_state": "draft"
     },
     {
       "id": "FS_MIGRATION_STOP",
@@ -3429,8 +3420,7 @@
         "fs:migration"
       ],
       "proposed_boundary": "CORE peer protocol",
-      "review_state": "draft",
-      "unknown_obligation": "registry:FS_MIGRATION_STOP"
+      "review_state": "draft"
     },
     {
       "id": "FS_PUBLISH_HELPER_COUNTING_DONE",
@@ -3439,8 +3429,7 @@
         "fs:optional-helper-ipc"
       ],
       "proposed_boundary": "Optional official publish-helper IPC",
-      "review_state": "draft",
-      "unknown_obligation": "registry:FS_PUBLISH_HELPER_COUNTING_DONE"
+      "review_state": "draft"
     },
     {
       "id": "FS_PUBLISH_HELPER_ERROR",
@@ -3449,8 +3438,7 @@
         "fs:optional-helper-ipc"
       ],
       "proposed_boundary": "Optional official publish-helper IPC",
-      "review_state": "draft",
-      "unknown_obligation": "registry:FS_PUBLISH_HELPER_ERROR"
+      "review_state": "draft"
     },
     {
       "id": "FS_PUBLISH_HELPER_FINISHED",
@@ -3459,8 +3447,7 @@
         "fs:optional-helper-ipc"
       ],
       "proposed_boundary": "Optional official publish-helper IPC",
-      "review_state": "draft",
-      "unknown_obligation": "registry:FS_PUBLISH_HELPER_FINISHED"
+      "review_state": "draft"
     },
     {
       "id": "FS_PUBLISH_HELPER_META_DATA",
@@ -3469,8 +3456,7 @@
         "fs:optional-helper-ipc"
       ],
       "proposed_boundary": "Optional official publish-helper IPC",
-      "review_state": "draft",
-      "unknown_obligation": "registry:FS_PUBLISH_HELPER_META_DATA"
+      "review_state": "draft"
     },
     {
       "id": "FS_PUBLISH_HELPER_PROGRESS_DIRECTORY",
@@ -3479,8 +3465,7 @@
         "fs:optional-helper-ipc"
       ],
       "proposed_boundary": "Optional official publish-helper IPC",
-      "review_state": "draft",
-      "unknown_obligation": "registry:FS_PUBLISH_HELPER_PROGRESS_DIRECTORY"
+      "review_state": "draft"
     },
     {
       "id": "FS_PUBLISH_HELPER_PROGRESS_FILE",
@@ -3489,8 +3474,7 @@
         "fs:optional-helper-ipc"
       ],
       "proposed_boundary": "Optional official publish-helper IPC",
-      "review_state": "draft",
-      "unknown_obligation": "registry:FS_PUBLISH_HELPER_PROGRESS_FILE"
+      "review_state": "draft"
     },
     {
       "id": "FS_PUBLISH_HELPER_SKIP_FILE",
@@ -3499,8 +3483,7 @@
         "fs:optional-helper-ipc"
       ],
       "proposed_boundary": "Optional official publish-helper IPC",
-      "review_state": "draft",
-      "unknown_obligation": "registry:FS_PUBLISH_HELPER_SKIP_FILE"
+      "review_state": "draft"
     },
     {
       "id": "FS_PUT",
@@ -3510,8 +3493,7 @@
         "fs:ipc-result"
       ],
       "proposed_boundary": "Two role-specific layouts: CORE peer and FS local IPC",
-      "review_state": "draft",
-      "unknown_obligation": "registry:FS_PUT"
+      "review_state": "draft"
     },
     {
       "id": "FS_REQUEST_LOC_SIGN",
@@ -3520,8 +3502,7 @@
         "fs:ipc-loc-sign"
       ],
       "proposed_boundary": "FS local IPC",
-      "review_state": "draft",
-      "unknown_obligation": "registry:FS_REQUEST_LOC_SIGN"
+      "review_state": "draft"
     },
     {
       "id": "FS_REQUEST_LOC_SIGNATURE",
@@ -3530,8 +3511,7 @@
         "fs:ipc-loc-sign"
       ],
       "proposed_boundary": "FS local IPC",
-      "review_state": "draft",
-      "unknown_obligation": "registry:FS_REQUEST_LOC_SIGNATURE"
+      "review_state": "draft"
     },
     {
       "id": "FS_START_SEARCH",
@@ -3540,8 +3520,7 @@
         "fs:ipc-search"
       ],
       "proposed_boundary": "FS local IPC",
-      "review_state": "draft",
-      "unknown_obligation": "registry:FS_START_SEARCH"
+      "review_state": "draft"
     },
     {
       "id": "FS_UNINDEX",
@@ -3550,8 +3529,7 @@
         "fs:ipc-unindex"
       ],
       "proposed_boundary": "FS local IPC",
-      "review_state": "draft",
-      "unknown_obligation": "registry:FS_UNINDEX"
+      "review_state": "draft"
     },
     {
       "id": "FS_UNINDEX_OK",
@@ -3560,8 +3538,7 @@
         "fs:ipc-unindex"
       ],
       "proposed_boundary": "FS local IPC",
-      "review_state": "draft",
-      "unknown_obligation": "registry:FS_UNINDEX_OK"
+      "review_state": "draft"
     }
   ],
   "review_state": "draft",

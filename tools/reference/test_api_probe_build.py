@@ -16,7 +16,7 @@ import build_dv_core_client as dv
 import build_fs_metadata_reader as fs
 import build_reference as builder
 import build_secretsharing_singleton_client as singleton
-from daemon_compare.inputs import ReferenceBuild
+from daemon_compare.inputs import ReferenceBuild, verify_digests
 import fs_directory_scanner as scanner
 from reference.build_targets import (
     CORE_LIBRARY, DATACACHE_LIBRARY, DATASTORE_LIBRARY, DNS_LIBRARY, NAT_LIBRARY, PEERSTORE_LIBRARY,
@@ -124,12 +124,28 @@ class CallerBuild(unittest.TestCase):
                 self.assertIn(path, reference.digests)
             probe_output = root / "probe"
             executable = probe.build(reference, probe_output)
-            result = json.loads((probe_output / "build-result.json").read_bytes())
+            probe_receipt = probe_output / "build-result.json"
+            result = json.loads(probe_receipt.read_bytes())
             self.assertEqual(result["status"], "passed")
             self.assertEqual(result["reference_receipt"], reference.receipt_identity())
             for path in direct:
                 self.assertEqual(result["inputs"][str(path)], reference.digests[path])
             self.assertEqual(result["executable"], {"path": str(executable), "sha256": builder.sha256(executable)})
+
+            loaded, digests = probe.load_build(reference, probe_receipt)
+            self.assertEqual(loaded, executable)
+            self.assertTrue(digests.keys().isdisjoint(reference.digests))
+            verify_digests(digests)
+
+            other_receipt = receipt.with_name("other-build-result.json")
+            other_receipt.write_bytes(reference.raw)
+            other_reference = ReferenceBuild.load(other_receipt, profile, expected_origin="pinned")
+            with self.assertRaisesRegex(ValueError, "does not match the selected reference inputs"):
+                probe.load_build(other_reference, probe_receipt)
+
+            executable.write_bytes(b"changed driver")
+            with self.assertRaisesRegex(ValueError, "daemon comparison input changed"):
+                verify_digests(digests)
 
             (additional or direct)[0].write_bytes(b"unbound library")
             with self.assertRaisesRegex(ValueError, "(official reference inputs changed|daemon comparison input changed)"):

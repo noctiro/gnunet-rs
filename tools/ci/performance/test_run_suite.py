@@ -1,0 +1,106 @@
+"""Check that a failed measurement does not suppress independent comparisons."""
+
+from contextlib import redirect_stderr
+from io import StringIO
+from pathlib import Path
+from subprocess import CompletedProcess
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from dht_cases import compare as compare_dht
+from matrix import matrix
+from run_suite import run_and_summarize, run_job
+
+
+LINUX = {"system": "Linux", "machine": "x86_64", "name": "linux", "runner": "linux",
+         "target": "x86_64-unknown-linux-gnu"}
+
+
+def arguments(workload, suite, *, hyperfine="/test/hyperfine"):
+    [job] = [job for job in matrix(workload, {"include": [LINUX]})["include"] if job["suite"] == suite]
+    return SimpleNamespace(job=job, workload=workload, output=Path("out"), reference=Path("c-build.json"),
+                           hyperfine=hyperfine, valgrind=None, jobs="2")
+
+
+class SuiteExecution(unittest.TestCase):
+    def test_dht_cases_share_one_driver_and_continue_after_a_failed_case(self):
+        codes = iter((0, 1, 0, 0, 0))
+
+        def invoke(argv, **_options):
+            if "--c-driver-build" not in argv:
+                build = argv[argv.index("--output") + 1]
+                build.mkdir()
+                for name in ("build-result.json", "compile.log", "dht-cache-traffic"):
+                    (build / name).touch()
+            else:
+                driver = argv[argv.index("--c-driver-build") + 1]
+                self.assertTrue(driver.with_name("dht-cache-traffic").is_file())
+            return CompletedProcess(argv, next(codes))
+
+        with TemporaryDirectory() as scratch:
+            output = Path(scratch)
+            args = SimpleNamespace(workload="all", output=output, reference=Path("c-build.json"),
+                                   rust_service_build=Path("dht.json"), rust_pils_build=Path("pils.json"))
+            with patch("commands.subprocess.run", side_effect=invoke) as run, patch("builtins.print"):
+                self.assertEqual(compare_dht(args), 1)
+            build, *cases = [call.args[0] for call in run.call_args_list]
+            self.assertEqual({path.name for path in (output / "build/dht-cache-traffic").iterdir()},
+                             {"build-result.json", "compile.log"})
+        self.assertEqual(build[2], "dht")
+        self.assertEqual(build[5].name, "build_dht_cache_traffic.py")
+        driver = build[build.index("--output") + 1] / "build-result.json"
+        self.assertFalse(driver.parent.exists())
+        self.assertEqual([case[-1].name for case in cases],
+                         ["dht-cache-heap", "dht-cache-memory", "dht-cache-temporary", "dht-put-get-heap"])
+        for case in cases:
+            self.assertEqual(case[2], "dht")
+            self.assertEqual(case[case.index("--c-driver-build") + 1], driver)
+
+    def test_ipc_and_first_resolver_failure_still_run_second_resolver_case(self):
+        with patch("run_suite.run", side_effect=[False, True, False, True]) as run:
+            self.assertFalse(run_job(arguments("ipc", "ipc")))
+        ipc, build, forward, reverse = run.call_args_list
+        self.assertEqual(ipc.args[0].name, "local_ipc.py")
+        self.assertIn("gnunet-service-resolver", build.args)
+        self.assertIn(Path("out/resolver"), forward.args)
+        self.assertIn(Path("out/resolver-dns"), reverse.args)
+        self.assertEqual(forward.kwargs, reverse.kwargs)
+        self.assertEqual(reverse.kwargs["network"], "resolver")
+
+    def test_missing_timer_leaves_delegated_gns_eligible(self):
+        errors = StringIO()
+        with redirect_stderr(errors), patch("run_suite.run", return_value=True) as run:
+            self.assertFalse(run_job(arguments("all", "gns", hyperfine="")))
+        build, delegated = run.call_args_list
+        self.assertEqual(build.args[1], "build-actors")
+        self.assertNotIn("--with-cli", build.args)
+        self.assertIn("gns-delegated", delegated.args)
+        self.assertNotIn("--hyperfine", delegated.args)
+        self.assertEqual(delegated.kwargs["network"], "gns_local")
+        self.assertIn("gns-local requires Hyperfine", errors.getvalue())
+
+    def test_failed_suite_without_measurements_has_no_summary(self):
+        args = arguments("ecc", "cli")
+        with TemporaryDirectory() as scratch:
+            args.output = Path(scratch)
+            summary = args.output / "summary.md"
+            summary.write_text("stale summary", encoding="utf-8")
+            with patch("run_suite.run_job", return_value=False):
+                self.assertFalse(run_and_summarize(args))
+            self.assertFalse(summary.exists())
+
+    def test_successful_suite_still_requires_every_measurement(self):
+        args = arguments("ecc", "cli")
+        with TemporaryDirectory() as scratch:
+            args.output = Path(scratch)
+            with patch("run_suite.run_job", return_value=True):
+                self.assertFalse(run_and_summarize(args))
+            report = (args.output / "summary.md").read_text(encoding="utf-8")
+        self.assertIn("ecc-1: No result file", report)
+        self.assertIn("ecc-1024: No result file", report)
+
+
+if __name__ == "__main__":
+    unittest.main()

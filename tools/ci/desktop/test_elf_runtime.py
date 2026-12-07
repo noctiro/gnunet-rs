@@ -15,7 +15,7 @@ import unittest
 from unittest.mock import patch
 
 import elf_runtime
-from package_layout import ARCHIVE_ROOT, EXECUTABLE_DIRECTORIES, archive_programs
+from package_layout import ARCHIVE_ROOT, EXECUTABLE_DIRECTORIES, archive_programs, extract_tar
 
 
 class ElfRuntime(unittest.TestCase):
@@ -52,7 +52,7 @@ class ElfRuntime(unittest.TestCase):
             interpreter.touch()
 
             cases = (
-                ("FreeBSD", f"libc.so.7\t{library}\n", [str(library)]),
+                ("FreeBSD", f"libc.so.7\t{library}\n[vdso]\t[vdso]\n", [str(library)]),
                 ("Linux", f"\tlinux-vdso.so.1 (0x7fffd)\n"
                           f"\tlibc.so.6 => {library} (0x7f520)\n"
                           f"\t{interpreter} (0x7f521)\n", sorted([str(library), str(interpreter)])),
@@ -99,13 +99,34 @@ class ElfRuntime(unittest.TestCase):
         )
         with TemporaryDirectory() as temporary:
             archive = Path(temporary) / "node.tar.gz"
-            for invalid, error in cases:
+            for index, (invalid, error) in enumerate(cases):
                 with self.subTest(path=invalid.name, kind=invalid.type):
                     with tarfile.open(archive, "w:gz") as bundle:
                         for entry in (member("bin/gnunet-node"), invalid):
                             bundle.addfile(entry, io.BytesIO(b"x") if entry.isfile() else None)
                     with self.assertRaisesRegex(ValueError, error):
                         archive_programs(archive, "FreeBSD")
+                    with self.assertRaisesRegex(ValueError, error):
+                        extract_tar(archive, Path(temporary) / str(index), "FreeBSD")
+
+    def test_extracts_elf_programs_and_data_in_one_pass(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            archive = root / "node.tar.gz"
+            files = {"bin/gnunet-node": b"executable", "share/gnunet/config.d/default.conf": b"config",
+                     "lib/gnunet/libexec/gnunet-service-arm": b"service"}
+            with tarfile.open(archive, "w:gz") as bundle:
+                for path, data in files.items():
+                    entry = tarfile.TarInfo(f"{ARCHIVE_ROOT}/{path}")
+                    entry.mode = 0o644 if path.startswith("share/") else 0o755
+                    entry.size = len(data)
+                    bundle.addfile(entry, io.BytesIO(data))
+            output = root / "installed"
+            programs = extract_tar(archive, output, "Linux")
+            self.assertEqual(programs, {"bin/gnunet-node", "lib/gnunet/libexec/gnunet-service-arm"})
+            self.assertEqual(programs, archive_programs(archive, "Linux"))
+            for path, data in files.items():
+                self.assertEqual((output / ARCHIVE_ROOT / path).read_bytes(), data)
 
     @unittest.skipUnless(os.name == "posix", "requires POSIX executable file modes")
     def test_rejects_failed_traces_even_when_ldd_exits_successfully(self):
@@ -115,6 +136,8 @@ class ElfRuntime(unittest.TestCase):
             (prefix / "bin/gnunet-node").touch(mode=0o755)
             cases = (
                 ("FreeBSD", "libmissing.so.1\tnot found\n", "", "unresolved shared object.*libmissing.so.1"),
+                ("FreeBSD", "[vdso]\tnot found\n", "", "unresolved shared object.*vdso"),
+                ("FreeBSD", "[vdso]\t[vdso]\n", "", "ldd returned no shared objects"),
                 ("Linux", "libmissing.so.1 => not found\n", "", "unresolved shared object.*libmissing.so.1"),
                 ("Linux", "not a dynamic executable\n", "", "unresolved shared object"),
                 ("Linux", "linux-vdso.so.1 (0x7fffd)\n", "", "ldd returned no shared objects"),

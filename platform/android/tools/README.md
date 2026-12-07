@@ -20,7 +20,8 @@ bash platform/android/tools/build-sdk.sh
 
 Install the packages and Rust targets printed by the first two commands before
 building. The builder verifies the Gradle distribution against the profile's
-SHA-256 and runs it with the [staged Gradle project](../build.gradle.kts).
+SHA-256 and runs it with the [staged Gradle project](../build.gradle.kts). The
+verified ZIP is kept by digest in the output directory for subsequent builds.
 [Gradle checksums](https://gradle.org/release-checksums/) ·
 [AGP compatibility](https://developer.android.com/build/releases/agp-8-13-0-release-notes#compatibility)
 
@@ -48,14 +49,18 @@ Use `build-sdk.sh --verify-consumer` to build a Java app from the Maven ZIP and
 check that the APK carries the exact JNI libraries, uncompressed with
 [16 KiB alignment](https://developer.android.com/guide/practices/page-sizes).
 `--verify-consumer-runtime` also checks listening, port release and same-identity
-outbound restart on a managed x86_64 API 30 emulator. It requires the emulator,
-platform tools, system image and hardware acceleration. Retain both APKs,
-`consumer.json` and the JUnit report for replay. See the
+outbound restart on a managed emulator, using a supported 64-bit ABI. It requires
+the emulator, platform tools, system image and hardware acceleration. CI uses
+`--verify-ci-consumer-runtime` to require the API and ABI in the SDK profile.
+On a clean checkout, add `--retain-replay` to export the APKs and runtime results under
+`build.*/consumer/evidence/` in the output directory. See the
 [release criteria](../../../spec/gnunet/external/RELEASE.md#native-and-sdk-qualification)
 for device checks.
 
 ## Replay the CI evidence
 
+Use a strict Quality run or a manual Android native SDK run with
+`retain-replay` enabled.
 Download and extract `node-sdk-android` and `node-sdk-android-consumer` from
 the same [Android CI run](../../../.github/workflows/android-sdk.yml). Copy
 the consumer receipt SHA-256 from that job's summary. From the clean candidate
@@ -68,5 +73,7 @@ python3 -B platform/android/tools/replay_consumer.py \
   --revision "$candidate_commit" --receipt-sha256 "$ci_receipt_sha256"
 ```
 
-Replay requires the runtime receipt and checks the retained results without
-building or running the app.
+Replay verifies the AAR inside the Maven ZIP and checks the retained runtime
+results without building or running the app. To publish or use the standalone
+AAR, add `--output-aar /path/to/gnunet-node-android.aar` to write the verified
+bytes to a new file.

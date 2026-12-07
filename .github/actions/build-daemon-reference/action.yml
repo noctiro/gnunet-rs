@@ -26,9 +26,15 @@ outputs:
   receipt:
     description: Successful build-result.json for the selected origin and scope
     value: ${{ steps.build.outputs.receipt }}
-  publication:
-    description: Verified archive, signature, key and verification log for the published origin
-    value: ${{ steps.build.outputs.publication }}
+  hello-build:
+    description: Pinned Meson build directory ready for the HELLO oracle when requested
+    value: ${{ steps.build.outputs.hello-build }}
+  qualification-receipt:
+    description: Successful STATISTICS and Resolver recovery receipt
+    value: ${{ steps.build.outputs.qualification-receipt }}
+  qualification-status:
+    description: Result of an attempted in-place qualification build
+    value: ${{ steps.build.outputs.qualification-status }}
 runs:
   using: composite
   steps:
@@ -51,13 +57,18 @@ runs:
         esac
         read -r -a options <<< "$REFERENCE_OPTIONS"
         root="$RUNNER_TEMP/gnunet-c-daemons/$REFERENCE_ORIGIN/$REFERENCE_SCOPE"
-        python3 -B tools/reference/build_reference.py "$source_flag" "$REFERENCE_SOURCE" "${options[@]}" \
+        status=0
+        result=$(python3 -B tools/reference/build_reference.py "$source_flag" "$REFERENCE_SOURCE" "${options[@]}" \
           --build-type "$REFERENCE_BUILD_TYPE" \
           --output "$root/result" --prefix "$root/prefix" \
           --deps-prefix "$REFERENCE_DEPENDENCIES/prefix" \
           --meson "$REFERENCE_DEPENDENCIES/venv/bin/meson" \
-          --ninja "$REFERENCE_DEPENDENCIES/venv/bin/ninja" --jobs "$REFERENCE_JOBS"
-        printf 'receipt=%s/result/build-result.json\n' "$root" >> "$GITHUB_OUTPUT"
-        if [[ "$REFERENCE_ORIGIN" == published ]]; then
-          printf 'publication=%s/result/publication\n' "$root" >> "$GITHUB_OUTPUT"
+          --ninja "$REFERENCE_DEPENDENCIES/venv/bin/ninja" --jobs "$REFERENCE_JOBS") || status=$?
+        if [[ -n $result ]]; then
+          printf '%s\n' "$result"
+          jq -r '(select(.status == "passed") | "receipt=\(.receipt)"),
+                 (.hello_build // empty | "hello-build=\(.)"),
+                 (.qualification_receipt // empty | "qualification-receipt=\(.)"),
+                 (.qualification_status // empty | "qualification-status=\(.)")' <<< "$result" >> "$GITHUB_OUTPUT"
         fi
+        exit "$status"

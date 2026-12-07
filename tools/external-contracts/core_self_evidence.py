@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import shlex
 
-from reference.daemon_compare.identity import parse_peer_line
+from reference.daemon_compare.identity import parse_peer_line, unix_service_options
 from reference.layout import CONFIG_HEADER, LIBEXEC, PUBLIC_CONFIG_HEADER, UTIL_LIBRARY
 from resolver_forward_hosts import absolute, check_images, successful
 from statistics_watch_initial import (
@@ -150,8 +150,7 @@ def check_configuration(raw, original):
     for name in (*SERVICES, "transport"):
         endpoint = str(runtime / (name + ".sock"))
         require(len(endpoint.encode()) < 108, "invalid original CORE Unix endpoint")
-        expected[name] = {"unixpath": endpoint, "port": "0", "start_on_demand": "NO",
-                          "unix_match_uid": "YES", "unix_match_gid": "NO"}
+        expected[name] = {option.lower(): str(value) for option, value in unix_service_options(endpoint).items()}
     expected["statistics"]["database"] = str(runtime / "statistics.db")
     require(not cfg.defaults() and {name: dict(cfg[name]) for name in cfg.sections()} == expected,
             "wrong private CORE Unix configuration")

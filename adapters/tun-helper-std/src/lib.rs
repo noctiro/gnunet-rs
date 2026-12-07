@@ -100,7 +100,7 @@ fn run_linux(profile: Profile) -> Result<(), failure::Failure> {
     }
     // The official order requires real TUN/address/link configuration first.
     // Every error path still attempts permanent reduction before diagnostics.
-    let credential_drop = helper_process::drop_to_real_ids();
+    let credential_drop = helper_process::drop_to_real_ids().map(|_| ());
     let code = if credential_drop.is_err() { 2 } else { 1 };
     result = cleanup.after(result, "credential drop", credential_drop);
     let mut report = Report::default();

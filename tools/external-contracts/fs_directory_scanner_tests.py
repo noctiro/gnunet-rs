@@ -158,21 +158,20 @@ class ScannerAdapterTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.control = ScannerControl(Path(temporary.name).resolve())
 
-    def test_isolated_adapter_preloads_only_the_pinned_support(self):
+    def test_isolated_adapter_preloads_only_declared_support(self):
         control = self.control
         receipt = control.write("receipt.json", encoded(control.receipt))
         support = [
             ("reference.layout", "tools/reference/layout.py"),
             ("reference.linux_image_contract", "tools/reference/linux_image_contract.py"),
+            ("reference.linux_image_mappings", "tools/reference/linux_image_mappings.py"),
             ("reference.daemon_compare.fs_scan_contract", "tools/reference/daemon_compare/fs_scan_contract.py"),
             ("fs_scan_result", "tools/ci/reference/fs_scan_result.py"),
             ("statistics_watch_initial", "tools/external-contracts/statistics_watch_initial.py"),
         ]
         script = "tools/external-contracts/fs_directory_scanner_evidence.py"
-        review = {"id": adapter.ADAPTER, "script": script, "sha256": gate.sha(gate.ROOT / script),
-                  "review": "synthetic control only",
-                  "support": [{"module": name, "path": path, "sha256": gate.sha(gate.ROOT / path)}
-                              for name, path in support]}
+        review = {"id": adapter.ADAPTER, "script": script, "review": "synthetic control only",
+                  "support": [{"module": name, "path": path} for name, path in support]}
         argv = [sys.executable, "-I", "-S", "-B", "-", "--receipt", str(control.root / receipt["path"]),
                 "--evidence-root", str(control.root)]
         result = subprocess.run(argv, input=gate.adapter_stdin(gate.read_adapter(review)), capture_output=True,

@@ -2,6 +2,7 @@
 """Run the archive-linked app on each selected Apple simulator."""
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 import json
@@ -15,7 +16,7 @@ import shutil
 import signal
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import mkdtemp
 import time
 from uuid import UUID, uuid4
 
@@ -27,6 +28,9 @@ DEVICE_PREFIX = "com.apple.CoreSimulator.SimDeviceType."
 RUNTIME_PREFIX = "com.apple.CoreSimulator.SimRuntime."
 PROBE_STATE = ("Library", "Caches", "gnunet-probe-state")
 PROBE_ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
+SIMCTL_SERVICE_TIMEOUT = 120
+SIMCTL_BOOT_TIMEOUT = 240
+RECEIPT_TIMEOUT = 45
 
 
 class NoCompatibleSimulator(ValueError):
@@ -36,6 +40,10 @@ class NoCompatibleSimulator(ValueError):
 class Probe(Enum):
     LIFECYCLE = "lifecycle"
     HTTPS = "https"
+
+    @property
+    def option(self):
+        return f"--gnunet-{self.value}-probe"
 
     def validate(self, text, token):
         if self is Probe.LIFECYCLE:
@@ -140,7 +148,9 @@ def run(log, *args, timeout=30):
 
 def installed_simulators(log, simctl, platform_name, minimum):
     profile = SIMULATOR_PLATFORMS[platform_name]
-    inventory = json.loads(run(log, *simctl, "list", "runtimes", "--json"))
+    inventory = json.loads(run(
+        log, *simctl, "list", "runtimes", "--json", timeout=SIMCTL_SERVICE_TIMEOUT,
+    ))
     return select_simulators(inventory["runtimes"], minimum, *profile.selectors(), platform_name=platform_name)
 
 
@@ -162,32 +172,28 @@ def launch(log, output, simctl, device, bundle, state, mode, argument_value, sta
     receipt = state / f"gnunet-{mode.value}-{token}.json"
     if receipt.exists():
         raise RuntimeError(f"Refusing an existing receipt for launch {stage}")
-    args = (*simctl, "launch", "--console", device, bundle,
-            f"--gnunet-{mode.value}-probe", token, state, argument_value)
-    print(f"$ {shlex.join(map(str, args))}", file=log, flush=True)
-    console_log = output / f"simulator-app-{stage}.log"
-    with console_log.open("w", encoding="utf-8") as console:
-        process = subprocess.Popen(
-            args, stdin=subprocess.DEVNULL, stdout=console, stderr=subprocess.STDOUT,
-        )
+    stdout = output / f"simulator-app-{stage}.stdout.log"
+    stderr = output / f"simulator-app-{stage}.stderr.log"
+    # Get a launch result without waiting for a CoreSimulator console attachment.
+    run(log, *simctl, "launch", f"--stdout={stdout}", f"--stderr={stderr}", device, bundle,
+        mode.option, token, state, argument_value, timeout=SIMCTL_SERVICE_TIMEOUT)
+    try:
+        deadline = time.monotonic() + RECEIPT_TIMEOUT
+        while time.monotonic() < deadline:
+            if receipt.is_file():
+                text = receipt.read_text(encoding="utf-8")
+                (output / f"simulator-receipt-{stage}.json").write_text(text, encoding="utf-8")
+                return mode.validate(text, token)
+            time.sleep(0.25)
+        raise TimeoutError(f"App launch {stage} did not publish a receipt; see {stdout} and {stderr}")
+    finally:
+        probe_failed = sys.exc_info()[0] is not None
         try:
-            deadline = time.monotonic() + 45
-            while time.monotonic() < deadline:
-                status = process.poll()
-                if status is not None:
-                    raise RuntimeError(f"App launch {stage} exited early ({status}); see {console_log}")
-                if receipt.is_file():
-                    text = receipt.read_text(encoding="utf-8")
-                    (output / f"simulator-receipt-{stage}.json").write_text(text, encoding="utf-8")
-                    result = mode.validate(text, token)
-                    run(log, *simctl, "terminate", device, bundle)
-                    return result
-                time.sleep(0.25)
-            raise TimeoutError(f"App launch {stage} did not publish a receipt; see {console_log}")
-        finally:
-            if process.poll() is None:
-                process.kill()
-            process.wait(timeout=5)
+            run(log, *simctl, "terminate", device, bundle, timeout=SIMCTL_SERVICE_TIMEOUT)
+        except (OSError, subprocess.SubprocessError) as error:
+            if not probe_failed:
+                raise
+            print(f"Simulator app termination: {error}", file=log, flush=True)
 
 
 def prepare(app, log, scratch, platform_name):
@@ -212,13 +218,59 @@ def prepare(app, log, scratch, platform_name):
     return staged, info["CFBundleIdentifier"], simctl, selected
 
 
-def probe(log, output, staged, bundle, simctl, family, runtime, model, scratch, mode):
-    scratch.mkdir(mode=0o700)
-    device = str(UUID(run(log, *simctl, "create", f"GNUnet {family}", model, runtime))).upper()
+@contextmanager
+def simulator_device(log, simctl, name, model, runtime, pending):
+    # A timed-out create can still leave CoreSimulator writing to its set.
+    pending.add(name)
+    device = str(UUID(run(
+        log, *simctl, "create", name, model, runtime, timeout=SIMCTL_SERVICE_TIMEOUT,
+    ))).upper()
     try:
-        run(log, *simctl, "bootstatus", device, "-b", timeout=180)
-        run(log, *simctl, "install", device, staged, timeout=60)
-        container = Path(run(log, *simctl, "get_app_container", device, bundle, "data"))
+        yield device
+    finally:
+        failed = sys.exc_info()[0] is not None
+        try:
+            run(log, *simctl, "shutdown", device, timeout=SIMCTL_SERVICE_TIMEOUT)
+        except (OSError, subprocess.SubprocessError) as error:
+            # The device may already be shut down. Deletion certifies retirement.
+            print(f"Simulator shutdown: {error}", file=log, flush=True)
+        try:
+            run(log, *simctl, "delete", device, timeout=SIMCTL_SERVICE_TIMEOUT)
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f"Simulator delete: {error}", file=log, flush=True)
+            if not failed:
+                raise
+        else:
+            pending.remove(name)
+
+
+@contextmanager
+def simulator_workspace():
+    scratch = Path(mkdtemp(prefix="gnunet-sim.", dir="/private/tmp"))
+    pending = set()
+    try:
+        yield scratch, pending
+    finally:
+        failed = sys.exc_info()[0] is not None
+        if pending:
+            print(f"CoreSimulator still owns devices under {scratch}: {', '.join(sorted(pending))}",
+                  file=sys.stderr)
+        else:
+            try:
+                shutil.rmtree(scratch)
+            except OSError as error:
+                if not failed:
+                    raise
+                print(f"Simulator workspace cleanup: {error}", file=sys.stderr)
+
+
+def probe(log, output, staged, bundle, simctl, family, runtime, model, scratch, mode, pending):
+    scratch.mkdir(mode=0o700)
+    with simulator_device(log, simctl, f"GNUnet {family}", model, runtime, pending) as device:
+        run(log, *simctl, "bootstatus", device, "-b", timeout=SIMCTL_BOOT_TIMEOUT)
+        run(log, *simctl, "install", device, staged, timeout=SIMCTL_SERVICE_TIMEOUT)
+        container = Path(run(log, *simctl, "get_app_container", device, bundle, "data",
+                             timeout=SIMCTL_SERVICE_TIMEOUT))
         if not container.is_absolute() or not container.is_dir():
             raise RuntimeError("Simulator did not provide an app data container")
         state = container.joinpath(*PROBE_STATE)
@@ -236,23 +288,6 @@ def probe(log, output, staged, bundle, simctl, family, runtime, model, scratch, 
         second = launch(log, output, simctl, device, bundle, state, mode, scratch, 2)
         if first != second:
             raise RuntimeError("The simulator restart changed GNUnet's peer identity")
-    finally:
-        probe_failed = sys.exc_info()[0] is not None
-        try:
-            run(log, *simctl, "shutdown", device, timeout=30)
-        except subprocess.SubprocessError as error:
-            # The device may already have shut down after a boot failure.
-            if not probe_failed:
-                raise
-            print(f"Simulator shutdown: {error}", file=log, flush=True)
-        finally:
-            cleanup_failed = sys.exc_info()[0] is not None
-            try:
-                run(log, *simctl, "delete", device, timeout=30)
-            except subprocess.SubprocessError as error:
-                if not cleanup_failed:
-                    raise
-                print(f"Simulator deletion: {error}", file=log, flush=True)
     return first
 
 
@@ -260,8 +295,9 @@ def interrupted(signum, _frame):
     raise KeyboardInterrupt(f"Simulator probe interrupted by signal {signum}")
 
 
-def probe_simulators(app, output, scratch, platform_name):
+def probe_simulators(app, output, scratch, platform_name, pending):
     mode = SIMULATOR_PLATFORMS[platform_name].probe
+    output = output.resolve()
     output.mkdir(mode=0o700, exist_ok=True)
     setup_log = output / ("setup.log" if platform_name == "iOS" else f"setup-{platform_name.lower()}.log")
     try:
@@ -278,10 +314,10 @@ def probe_simulators(app, output, scratch, platform_name):
         try:
             with log_path.open("w", encoding="utf-8") as log:
                 peer = probe(log, device_output, staged, bundle, simctl, family, runtime, model,
-                             scratch / family.lower(), mode)
+                             scratch / family.lower(), mode, pending)
             # The original app launches may have left receipts even if native
             # simulator retirement failed. Publish the model result only once
-            # the app identity check, shutdown and deletion all succeeded.
+            # the app identity check and device deletion both succeeded.
             with (device_output / "device.json").open("x", encoding="utf-8") as receipt:
                 report = {
                     "schema": 1, "platform": platform_name, "family": family,
@@ -329,8 +365,8 @@ def main():
                 except PROBE_ERRORS as error:
                     raise RuntimeError(f"{error} (simulator runtime log: {args.log})") from error
         else:
-            with TemporaryDirectory(prefix="gnunet-sim.", dir="/private/tmp") as directory:
-                probe_simulators(args.app, args.output_directory / "simulator", Path(directory), args.platform)
+            with simulator_workspace() as (scratch, pending):
+                probe_simulators(args.app, args.output_directory / "simulator", scratch, args.platform, pending)
     except (*PROBE_ERRORS, KeyboardInterrupt) as error:
         raise SystemExit(str(error)) from error
 

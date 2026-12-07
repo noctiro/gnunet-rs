@@ -671,10 +671,8 @@ def compare_peer_publication(output, row, source, rust, official, rust_helper, *
         c = peer_node(harness, base, "c", official, 6666, rust_helper)
         rs = peer_node(harness, base, "rust", rust, 6667, rust_helper)
         publisher, reader = (c, rs) if source == "c" else (rs, c)
-        row.update(publisher=publisher.name, requester=reader.name)
-        if images is not None:
-            row.update(runtime_root=str(base), owned_uid=os.geteuid())
-        trace = PeerTrace(with_credentials=images is not None)
+        row.update(publisher=publisher.name, requester=reader.name, runtime_root=str(base), owned_uid=os.geteuid())
+        trace = PeerTrace(with_credentials=True)
         with ExitStack() as daemons:
             daemons.enter_context(publisher.relay(trace.source, connected=trace.connection_observer("source")))
             for node in c, rs:
@@ -849,14 +847,14 @@ def run(args, report):
         raise ValueError("peer GNS image capture needs a direct peer case")
     if peer_capture != (native is not None):
         raise ValueError("only peer GNS image capture requires the original GNS native build")
-    if args.capture_linux_images != (local_profile is not None):
+    if args.capture_linux_images and local_profile is None:
         raise ValueError("local GNS image capture requires a local comparison profile")
-    if local_profile:
+    if args.capture_linux_images:
         if (watch is not None) != ("C-to-Rust" in report["directions"]):
             raise ValueError("only a C-to-Rust local GNS direction requires the original STATISTICS WATCH build")
     elif peer_capture and watch is None:
         raise ValueError("peer GNS image capture requires the original STATISTICS WATCH build")
-    if local_profile or peer_capture:
+    if args.capture_linux_images or peer_capture:
         if not all(logs.values()):
             raise ValueError("GNS image capture requires each isolated Rust build log")
         build_digests = bind_build_logs(args.output, report, participants, RUST_LOG_TARGETS, logs)

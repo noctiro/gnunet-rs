@@ -33,7 +33,7 @@ def assemble(root, source, rust_build, run, output, selection):
     root = root.resolve()
     review = load_review(selection, source)
     inputs = review.implementation_inputs()
-    tracked = gate.tracked_inputs(source) if source is not None else None
+    tracked = review.pinned_inputs(source)
     receipt = {"kind": "external-boundary-receipt", **selection.identity, "result": "pass",
                "implementation_inputs": inputs, "observation": regular_ref(run, root), "artifacts": []}
     artifacts = nat.Artifacts(root, receipt)
@@ -49,7 +49,7 @@ def assemble(root, source, rust_build, run, output, selection):
     receipt.update(processes=processes, build=build_provenance(root, rust_record, requirements),
                    artifacts=[{"path": name, "sha256": digest} for name, digest in sorted(artifacts.by_path.items())])
     nat.validate_build(artifacts, receipt, requirements)
-    nat.require(review.implementation_inputs() == inputs and (source is None or gate.tracked_inputs(source) == tracked),
+    nat.require(review.implementation_inputs() == inputs and review.pinned_inputs(source) == tracked,
                 "sources changed while assembling NAT-TEST evidence")
     return export(root, output, [(receipt, review)], record_prefix=f"nat-test-direct-{selection.protocol}")
 

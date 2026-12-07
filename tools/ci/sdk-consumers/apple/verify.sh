@@ -2,7 +2,8 @@
 set -euo pipefail
 
 usage() {
-    printf 'Usage: %s ARCHIVE [--family ios|visionos|tvos|watchos|mac | --all-platforms | [--intel-simulator] [--visionos] [--tvos] [--mac-catalyst] [--macos]] [[--run-simulator [--install-missing-simulator-runtimes]] [--run-native] | --native-only] [--output DIRECTORY]\n' "$0" >&2
+    printf 'Usage: %s ARCHIVE [--ci-profile PROFILE | PROFILE_OPTIONS] [--output DIRECTORY] [--retain-replay]\n' "$0" >&2
+    printf '%s\n' 'Profile options: [--family ios|visionos|tvos|watchos|mac | --all-platforms | [--intel-simulator] [--visionos] [--tvos] [--mac-catalyst] [--macos]] [[--run-simulator [--install-missing-simulator-runtimes]] [--run-native] | --native-only]' >&2
     exit 2
 }
 
@@ -16,6 +17,8 @@ install_runtimes=false
 run_native=false
 native_only=false
 output=
+ci_profile=
+retain_replay=false
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --all-platforms|--intel-simulator|--visionos|--tvos|--mac-catalyst|--macos) profile_options+=("$1") ;;
@@ -27,11 +30,28 @@ while [[ $# -gt 0 ]]; do
         --install-missing-simulator-runtimes) [[ $install_runtimes == false ]] || usage; install_runtimes=true ;;
         --run-native) [[ $run_native == false ]] || usage; run_native=true ;;
         --native-only) [[ $native_only == false ]] || usage; native_only=true ;;
+        --ci-profile) [[ -z $ci_profile && $# -ge 2 && -n $2 ]] || usage; ci_profile=$2; shift ;;
+        --retain-replay) [[ $retain_replay == false ]] || usage; retain_replay=true ;;
         --output) [[ -z $output && $# -ge 2 && -n $2 ]] || usage; output=$2; shift ;;
         *) usage ;;
     esac
     shift
 done
+fixture=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+repo=$(CDPATH='' cd -- "$fixture/../../../.." && pwd)
+expected_arch=
+if [[ -n $ci_profile ]]; then
+    [[ -z $family && ${#profile_options[@]} == 1 && $run_simulator == false && $install_runtimes == false \
+        && $run_native == false && $native_only == false ]] || usage
+    selection=$(python3 -B "$fixture/ci_profiles.py" "$ci_profile")
+    read -r family expected_arch <<< "$selection"
+    if [[ $expected_arch == - ]]; then
+        run_simulator=true
+        install_runtimes=true
+    else
+        native_only=true
+    fi
+fi
 if "$install_runtimes" && ! "$run_simulator"; then usage; fi
 if [[ -n $family ]]; then
     [[ ${#profile_options[@]} == 1 ]] || usage
@@ -42,8 +62,17 @@ if [[ -n $family ]]; then
     fi
     profile_options+=(--all-platforms)
 fi
-fixture=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
-repo=$(CDPATH='' cd -- "$fixture/../../../.." && pwd)
+if "$native_only"; then
+    [[ $run_native == false && $run_simulator == false ]] || usage
+    run_native=true
+fi
+if "$run_native"; then
+    native_arch=$(uname -m)
+    if [[ -n $expected_arch && $native_arch != "$expected_arch" ]]; then
+        printf 'Apple SDK CI profile %s requires %s; runner is %s\n' "$ci_profile" "$expected_arch" "$native_arch" >&2
+        exit 1
+    fi
+fi
 configurations=$(sh "$repo/platform/apple/build-sdk.sh" "${profile_options[@]}")
 simulator_profiles=
 if "$run_simulator"; then
@@ -56,12 +85,7 @@ if [[ -n $family ]]; then
         exit 1
     fi
 fi
-if "$native_only"; then
-    [[ $run_native == false && $run_simulator == false ]] || usage
-    run_native=true
-fi
 if "$run_native"; then
-    native_arch=$(uname -m)
     native_configurations=$(awk -v arch="$native_arch" \
         '($1 == "macosx" || $1 == "maccatalyst") && $2 == arch' <<< "$configurations")
     if [[ -z $native_configurations ]]; then
@@ -101,7 +125,9 @@ else
 fi
 printf 'Apple SDK consumer: %s\n' "$consumer"
 cp -R "$fixture/." "$consumer/"
-archive_digest=$(shasum -a 256 < "$archive")
+if "$retain_replay"; then
+    archive_digest=$(shasum -a 256 < "$archive")
+fi
 mkdir "$consumer/sdk-extract"
 ditto -x -k --norsrc "$archive" "$consumer/sdk-extract"
 
@@ -340,7 +366,8 @@ if "$run_native"; then
 fi
 [[ $failed == 0 ]] || exit 1
 
-receipt_args=("$consumer" "$archive" "${archive_digest%% *}" "${expected_links[@]}")
+receipt_args=("$consumer" "${expected_links[@]}")
 if "$run_simulator"; then receipt_args+=(--run-simulator); fi
 if "$run_native"; then receipt_args+=(--native-arch "$native_arch"); fi
+if "$retain_replay"; then receipt_args+=(--replay-archive "$archive" "${archive_digest%% *}"); fi
 python3 -B "$fixture/receipt.py" "${receipt_args[@]}"

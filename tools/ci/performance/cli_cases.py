@@ -3,11 +3,8 @@
 import argparse
 from dataclasses import dataclass
 from pathlib import Path
-import subprocess
-import sys
 
-
-COMPARE = Path(__file__).resolve().parents[2] / "performance" / "compare"
+from commands import COMPARE, run
 
 
 @dataclass(frozen=True)
@@ -44,20 +41,15 @@ def workloads(selection):
 
 
 def compare(args):
-    def invoke(script, *options):
-        command = [sys.executable, "-B", COMPARE / script, *options]
-        print("Running:", *command, flush=True)
-        return subprocess.run(command, check=False).returncode == 0
-
     passed = True
     for workload in workloads(args.workload):
         receipt = args.output / "build" / f"{workload.name}.json"
-        if not invoke("build_actor.py", "--app", f"gnunet-{workload.name}", "--output", receipt):
+        if not run(COMPARE / "build_actor.py", "--app", f"gnunet-{workload.name}", "--output", receipt):
             passed = False
             continue
         for case in workload.cases:
-            passed &= invoke(workload.runner, "--reference", args.reference, "--rust-tool-build", receipt,
-                             "--hyperfine", args.hyperfine, "--output", args.output / case.report, *case.flags)
+            passed &= run(COMPARE / workload.runner, "--reference", args.reference, "--rust-tool-build", receipt,
+                          "--hyperfine", args.hyperfine, "--output", args.output / case.report, *case.flags)
     return int(not passed)
 
 

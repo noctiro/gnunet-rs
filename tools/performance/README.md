@@ -4,8 +4,9 @@ Use [GNUnet C and Rust performance](../../.github/workflows/performance.yml)
 in GitHub Actions to build release actors from the
 [pinned C baseline](../../spec/gnunet/compatibility.md#reference-versions) and
 the selected Rust revision. Each job compares both on the same runner and
-uploads `summary.md`, raw trials and build receipts. Start with `base32` or
-select the workload affected by a change. Use `all` for a broad comparison.
+uploads `summary.md`, raw trials and one set of build records per suite. Start
+with `base32` or select the workload affected by a change. Use `all` for a broad
+comparison.
 
 | Workflow selection | Verified workload |
 | --- | --- |
@@ -43,11 +44,15 @@ python3 -B tools/ci/performance/cli_cases.py --workload ecc \
 
 The [CLI](../ci/performance/cli_cases.py), [IPC](../ci/performance/local_ipc.py)
 and [FS](../ci/performance/fs_cases.py) runners build the required Rust apps.
+The NAMECACHE, DHT and CORE suites each use one temporary C driver. CORE
+shares its driver across TCP and UDP. Standalone comparisons build their own
+driver when no `--c-driver-build` is supplied.
 Use `--reference-options` on the selected runner to print its C build switches.
 For an individual profile in [compare/](compare/), use its `--help` and
 [build_actor.py](compare/build_actor.py) to capture optimized Rust receipts.
-Receipts bind source, toolchain, flags and binary hashes; rebuild the receipt
-if the executable changes. Use a clean revision for publishable results.
+Keep the original C receipt and Rust receipts with their Cargo logs alongside
+any results you want to retain. Rebuild the Rust receipt if the executable
+changes. Use a clean revision for publishable results.
 
 ### Direct peer comparison
 

@@ -234,16 +234,20 @@ def main():
     mode.add_argument("--helper", type=Path)
     mode.add_argument("--single-receipt", type=Path,
                       help="retain this actor's receipt and reuse the existing image store")
+    parser.add_argument("--observe-only", action="store_true", help="record image digests without copying files")
     parser.add_argument("argv", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     argv = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
     if not argv or not Path(argv[0]).is_absolute() or (args.helper and not args.helper.is_absolute()):
         parser.error("caller and helper must be named by their absolute executable paths")
+    if args.observe_only and args.helper is None:
+        parser.error("--observe-only requires --helper")
     try:
         api = Ptrace()
         if args.helper is not None:
             args.output.mkdir(mode=0o700)
-        result = launch(api, Images(args.output, reuse=args.helper is None), argv, args.helper)
+        images = Images(args.output, reuse=args.helper is None, retain=not args.observe_only)
+        result = launch(api, images, argv, args.helper)
         receipt = args.single_receipt or args.output / "processes.json"
         with receipt.open("x") as stream:
             json.dump(result, stream, indent=2, sort_keys=True)

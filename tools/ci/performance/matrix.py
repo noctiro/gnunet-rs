@@ -9,21 +9,31 @@ from dht_cases import DHT_WORKLOADS, cases as dht_cases
 from fs_cases import FS_WORKLOADS, cases as fs_cases, reference_options as fs_reference_options
 from local_ipc import (HEAP_REPORTS, NAT_REPORTS, NAT_REFERENCE_OPTIONS, NATIVE_REPORTS,
                        REFERENCE_OPTIONS as IPC_REFERENCE_OPTIONS)
-from peer_cases import PEER_WORKLOADS, TRANSPORTS, cases as peer_cases
+from peer_cases import PEER_WORKLOADS, selected_cases as peer_cases
 
 
 GNS_WORKLOADS = ("gns-local", "gns-delegated")
 ARM_WORKLOADS = ("arm-lifecycle", "arm-on-demand")
+RESOLVER_REPORTS = ("resolver", "resolver-dns")
 WORKLOADS = ("all", "ipc", "ipc-allocations", "nat", *ARM_WORKLOADS, *CLI_WORKLOADS, *FS_WORKLOADS, *GNS_WORKLOADS, *DHT_WORKLOADS,
              *PEER_WORKLOADS)
+HOST_JOB_MINUTES = 45
 
 
 @dataclass(frozen=True)
-class FreeBsdPlan:
+class PortableSuite:
     suite: str
+    scope: str
     reference_options: tuple[str, ...]
     reports: tuple[str, ...]
     tools: tuple[str, ...]
+    native: bool = True
+    heap: bool = False
+
+    def job(self):
+        return {"suite": self.suite, "scope": self.scope, "reports": " ".join(self.reports),
+                "reference_options": " ".join(self.reference_options), "native": self.native,
+                "heap": self.heap, "hyperfine": "hyperfine" in self.tools}
 
 
 def selected_fs_cases(workload, *, heap=False):
@@ -34,33 +44,36 @@ def cli_reports(selected):
     return tuple(case.report for workload in selected for case in workload.cases)
 
 
-def freebsd_plans(workload):
-    """Keep each FreeBSD guest build and its comparisons scoped to one suite."""
+def portable_suites(workload, *, heap=False):
     plans = []
     if workload in ("all", "ipc"):
-        plans.append(FreeBsdPlan("ipc", IPC_REFERENCE_OPTIONS, NATIVE_REPORTS, ("hyperfine", "psutil")))
-    selected_fs = selected_fs_cases(workload)
+        plans.append(PortableSuite("ipc", "performance-local-ipc", IPC_REFERENCE_OPTIONS, NATIVE_REPORTS,
+                                   ("hyperfine", "psutil")))
+    selected_fs = selected_fs_cases(workload, heap=heap)
     if selected_fs:
-        tools = []
-        for case in selected_fs:
-            if case.tool == "hyperfine":
-                tools.append("hyperfine")
-            if case.mode in ("publish", "download"):
-                tools.append("psutil")
-        plans.append(FreeBsdPlan("fs", fs_reference_options(selected_fs),
-                                tuple(case.report for case in selected_fs), tuple(dict.fromkeys(tools))))
+        tools = tuple(tool for tool, needed in (
+            ("hyperfine", any(case.tool == "hyperfine" for case in selected_fs)),
+            ("psutil", any(case.mode in ("publish", "download") for case in selected_fs)),
+        ) if needed)
+        scope = {"all": "fs-native", "fs-publish": "fs-publish", "fs-download": "fs-download"}.get(workload, "fs-scan")
+        plans.append(PortableSuite("fs", scope, fs_reference_options(selected_fs),
+                                   tuple(case.report for case in selected_fs), tools,
+                                   native=any(case.tool != "valgrind" for case in selected_fs),
+                                   heap=any(case.tool == "valgrind" for case in selected_fs)))
     if selected_cli := cli_workloads(workload):
-        plans.append(FreeBsdPlan("cli", tuple(item.reference_option for item in selected_cli),
-                                cli_reports(selected_cli), ("hyperfine",)))
+        scope = "performance-cli" if workload == "all" else workload
+        plans.append(PortableSuite("cli", scope, tuple(item.reference_option for item in selected_cli),
+                                   cli_reports(selected_cli), ("hyperfine",)))
     return tuple(plans)
 
 
 def freebsd_matrix(workload, desktop_matrix):
-    plans = freebsd_plans(workload)
+    plans = portable_suites(workload)
     hosts = [host for host in desktop_matrix["include"] if host["system"] == "FreeBSD"]
     if plans and not hosts:
         raise ValueError("desktop matrix has no FreeBSD guest")
-    return {"include": [{**host, "suite": plan.suite} for host in hosts for plan in plans]}
+    return {"include": [{**host, "suite": plan.suite, "psutil": "psutil" in plan.tools}
+                        for host in hosts for plan in plans]}
 
 
 def matrix(workload, desktop_matrix):
@@ -75,58 +88,45 @@ def matrix(workload, desktop_matrix):
     linux = require_host("Linux", "x86_64")
     jobs = []
 
-    def add(suite, scope, reports, reference_options, *, host=linux, native=True, heap=False, **features):
+    def add_job(host, job, timeout_minutes=HOST_JOB_MINUTES):
         profile = {key: host[key] for key in ("name", "runner", "target")}
-        jobs.append({**profile, "suite": suite, "scope": scope,
-                     "reports": " ".join(reports), "reference_options": " ".join(reference_options),
-                     "native": native, "heap": heap, **features})
+        jobs.append({**profile, **job, "timeout_minutes": timeout_minutes})
+
+    def add(suite, scope, reports, reference_options, *, host=linux, native=True, heap=False,
+            timeout_minutes=HOST_JOB_MINUTES, **features):
+        add_job(host, {"suite": suite, "scope": scope, "reports": " ".join(reports),
+                       "reference_options": " ".join(reference_options), "native": native, "heap": heap, **features},
+                timeout_minutes)
 
     if workload in ("all", "ipc", "ipc-allocations"):
         native, heap = workload != "ipc-allocations", workload != "ipc"
-        reports = NATIVE_REPORTS + NAT_REPORTS + ("resolver", "resolver-dns") if native else ()
+        reports = NATIVE_REPORTS + NAT_REPORTS + RESOLVER_REPORTS if native else ()
         if heap:
             reports += HEAP_REPORTS
         options = (*IPC_REFERENCE_OPTIONS, *NAT_REFERENCE_OPTIONS, "--with-resolver") if native else ("--with-datastore",)
         add("ipc", "performance-ipc" if native else "datastore", reports, options,
             native=native, heap=heap, hyperfine=native, nat=native, resolver=native)
-        if native:
-            for host in hosts:
-                if host != linux:
-                    add("ipc", "performance-local-ipc", NATIVE_REPORTS, IPC_REFERENCE_OPTIONS,
-                        host=host, hyperfine=True)
     if workload == "nat":
         add("ipc", "nat", NAT_REPORTS, NAT_REFERENCE_OPTIONS, native=False, hyperfine=False, nat=True)
-    if selected_cli := cli_workloads(workload):
-        for host in hosts:
-            scope = "performance-cli" if workload == "all" else workload
-            add("cli", scope, cli_reports(selected_cli), (item.reference_option for item in selected_cli),
-                host=host, hyperfine=True)
+    for host in hosts:
+        for plan in portable_suites(workload, heap=host == linux):
+            if plan.suite != "ipc" or host != linux:
+                add_job(host, plan.job())
     if workload in ("all", *ARM_WORKLOADS):
         selected = ARM_WORKLOADS if workload == "all" else (workload,)
         add("arm", "arm", selected, ("--with-arm",), hyperfine="arm-lifecycle" in selected)
-    if workload in ("all", *FS_WORKLOADS):
-        for host in hosts:
-            selected = selected_fs_cases(workload, heap=host == linux)
-            if selected:
-                scope = {"all": "fs-native", "fs-publish": "fs-publish", "fs-download": "fs-download"}.get(
-                    workload, "fs-scan")
-                add("fs", scope, (case.report for case in selected), fs_reference_options(selected), host=host,
-                    native=any(case.tool != "valgrind" for case in selected),
-                    heap=any(case.tool == "valgrind" for case in selected),
-                    hyperfine=any(case.tool == "hyperfine" for case in selected))
     selected_dht = dht_cases(workload)
     if selected_dht:
         add("dht", "dht", (case.report for case in selected_dht), ("--with-dht",))
     if workload in ("all", *GNS_WORKLOADS):
         selected = GNS_WORKLOADS if workload == "all" else (workload,)
         add("gns", "gns", selected, ("--with-gns",), hyperfine="gns-local" in selected)
-    for transport in TRANSPORTS:
-        selected = peer_cases(workload, transport)
-        if selected:
-            add(f"{transport}-peers", f"peer-{transport}", (case.report(transport) for case in selected),
-                (f"--with-peer-{transport}",),
-                native=any(not case.heap for case in selected), heap=any(case.heap for case in selected),
-                peer_transport=transport)
+    if selected := peer_cases(workload):
+        transports = tuple(dict.fromkeys(transport for transport, _ in selected))
+        add("peers", "peers", (case.report(transport) for transport, case in selected),
+            (f"--with-peer-{transport}" for transport in transports),
+            native=any(not case.heap for _, case in selected), heap=any(case.heap for _, case in selected),
+            timeout_minutes=HOST_JOB_MINUTES * len(transports))
     if not jobs:
         raise ValueError(f"unknown performance workload: {workload}")
     return {"include": jobs}
@@ -134,30 +134,13 @@ def matrix(workload, desktop_matrix):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest="command", required=True)
-
-    def command(name, help_text):
-        subparser = commands.add_parser(name, help=help_text)
-        subparser.add_argument("workload", choices=WORKLOADS)
-        return subparser
-
-    command("plan", "emit the host and guest matrix outputs from the desktop inventory on stdin")
-    plan_fields = command("freebsd-plan", "print a field of one guest benchmark job")
-    plan_fields.add_argument("suite")
-    plan_fields.add_argument("field", choices=("reference-options", "reports", "tools"))
+    parser.add_argument("workload", choices=WORKLOADS)
     args = parser.parse_args()
-    if args.command == "plan":
-        desktop = json.load(sys.stdin)
-        native = matrix(args.workload, desktop)
-        guests = freebsd_matrix(args.workload, desktop)
-        print("matrix=" + json.dumps(native, separators=(",", ":")))
-        print("freebsd=" + (json.dumps(guests, separators=(",", ":")) if guests["include"] else ""))
-    else:
-        for plan in freebsd_plans(args.workload):
-            if plan.suite == args.suite:
-                print(" ".join(getattr(plan, args.field.replace("-", "_"))))
-                return
-        parser.error(f"{args.workload} does not select the FreeBSD {args.suite} suite")
+    desktop = json.load(sys.stdin)
+    native = matrix(args.workload, desktop)
+    guests = freebsd_matrix(args.workload, desktop)
+    print("matrix=" + json.dumps(native, separators=(",", ":")))
+    print("freebsd=" + (json.dumps(guests, separators=(",", ":")) if guests["include"] else ""))
 
 
 if __name__ == "__main__":

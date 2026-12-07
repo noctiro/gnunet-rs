@@ -1,14 +1,10 @@
-name: Official GNUnet interoperability
+name: Official GNUnet interoperability (Linux)
 
 on:
   workflow_call:
     inputs:
-      compare-published:
-        description: Also qualify daemons against the signed GNU release archive
-        required: true
-        type: boolean
       require-release:
-        description: Require strict external conformance for this revision
+        description: Compare the signed GNU release and require strict external conformance
         type: boolean
         default: false
 
@@ -17,85 +13,9 @@ permissions:
 
 env:
   TMPDIR: /tmp
+  REQUIRE_RELEASE: ${{ inputs.require-release }}
 
 jobs:
-  native-reference-plan:
-    name: Select macOS and FreeBSD reference targets
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      matrix: ${{ steps.select.outputs.matrix }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Select native profiles from the desktop inventory
-        id: select
-        shell: bash
-        run: |
-          matrix=$(python3 -I -B tools/ci/desktop matrix |
-            jq -ce '.include |= map(select(.system == "Darwin" or .system == "FreeBSD")) |
-              select((.include | map(.system) | unique) == ["Darwin", "FreeBSD"])')
-          printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
-
-  native-reference:
-    name: STATISTICS and PILS on ${{ matrix.name }}
-    needs: native-reference-plan
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.native-reference-plan.outputs.matrix) }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/setup-rust
-        if: matrix.system == 'Darwin'
-        with:
-          host: ${{ matrix.target }}
-          verification: 'true'
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        if: matrix.system == 'Darwin'
-        with:
-          python-version: '3.12'
-      - name: Install macOS development prerequisites for the C reference
-        if: matrix.system == 'Darwin'
-        shell: bash
-        env:
-          INCLUDE_PUBLISHED: ${{ inputs.compare-published }}
-        run: bash tools/ci/reference/macos-build-environment.sh "$INCLUDE_PUBLISHED"
-      - name: Compare macOS STATISTICS listeners and PILS in both directions
-        if: matrix.system == 'Darwin'
-        shell: bash
-        env:
-          TMPDIR: /private/tmp
-          INCLUDE_PUBLISHED: ${{ inputs.compare-published }}
-          RUST_HOST: ${{ matrix.target }}
-          PKG_CONFIG_PATH: ${{ env.REFERENCE_PKG_CONFIG_PATH }}
-          CPPFLAGS: ${{ env.REFERENCE_CPPFLAGS }}
-          LDFLAGS: ${{ env.REFERENCE_LDFLAGS }}
-        run: |
-          origins=()
-          if [[ $INCLUDE_PUBLISHED == true ]]; then origins+=(--include-published); fi
-          python3 -B tools/ci/reference/native_daemons.py --output target/ci/native-reference \
-            --host "$RUST_HOST" --jobs 1 "${origins[@]}"
-      - uses: ./.github/actions/freebsd-vm
-        if: matrix.system == 'FreeBSD'
-        with:
-          release: ${{ matrix.release }}
-          arch: ${{ matrix.machine }}
-          host: ${{ matrix.target }}
-          workload: native-reference
-          compare-published: ${{ inputs.compare-published }}
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() }}
-        with:
-          name: native-reference-${{ matrix.name }}
-          path: ${{ matrix.system == 'FreeBSD' && 'target/ci/freebsd' || 'target/ci/native-reference' }}
-          if-no-files-found: ${{ job.status == 'success' && 'error' || 'warn' }}
-          retention-days: 7
-
   reference:
     name: Pinned official C component and IPC reference
     runs-on: ubuntu-24.04
@@ -107,81 +27,132 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           verification: 'true'
-      - name: Set private reference paths
-        run: |
-          printf 'GNUNET_REFERENCE_SOURCE=%s/gnunet-reference\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
-          printf 'GNUNET_CONFIG_REFERENCE_SOURCE=%s/gnunet-config-reference\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Install independent reference tools
+        id: reference_tools
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y build-essential git python3 openssl
       - name: Fetch and verify the fixed official release
-        run: python3 -B tools/reference/checkout.py "$GNUNET_REFERENCE_SOURCE"
-      - name: Fetch and verify the fixed configuration source
+        id: reference_source
         run: |
+          source="$RUNNER_TEMP/gnunet-reference"
+          python3 -B tools/reference/checkout.py "$source"
+          printf 'path=%s\n' "$source" >> "$GITHUB_OUTPUT"
+      - name: Fetch and verify the fixed configuration source
+        id: config_source
+        if: ${{ !cancelled() && steps.reference_tools.outcome == 'success' }}
+        run: |
+          source="$RUNNER_TEMP/gnunet-config-reference"
           revision=$(python3 -B adapters/config-std/tests/upstream_oracle.py --print-revision)
-          python3 -B tools/reference/checkout.py --revision "$revision" "$GNUNET_CONFIG_REFERENCE_SOURCE"
+          python3 -B tools/reference/checkout.py --revision "$revision" "$source"
+          printf 'path=%s\n' "$source" >> "$GITHUB_OUTPUT"
       - name: Run implemented official boundaries against the fixed reference
+        if: ${{ !cancelled() && (steps.reference_source.outputs.path != '' || steps.config_source.outputs.path != '') }}
+        env:
+          GNUNET_REFERENCE_SOURCE: ${{ steps.reference_source.outputs.path }}
+          GNUNET_CONFIG_REFERENCE_SOURCE: ${{ steps.config_source.outputs.path }}
         run: cargo xtask verify reference --log-dir target/ci/reference
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
+        if: failure()
         with:
-          name: official-reference-results
+          name: official-component-diagnostics
           path: |
-            target/reference
+            target/reference/**/*.json
+            target/reference/**/*.txt
+            target/reference/*/wire/*.bin
+            target/reference/*/wire/message-registry.tsv
+            target/reference/*/statistics-store/*-snapshot.bin
             target/ci/reference
-          if-no-files-found: ${{ job.status == 'success' && 'error' || 'warn' }}
+          if-no-files-found: ignore
+          overwrite: true
           retention-days: 7
 
   daemon-reference:
     name: Official C daemon interoperability
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # Release runs build and compare both official source origins in the same job.
+    timeout-minutes: ${{ inputs.require-release && 120 || 60 }}
+    defaults:
+      run:
+        shell: bash
     env:
-      DAEMON_BUILD_LOGS: target/ci/daemon-comparisons/build-logs
+      QUALIFICATION_RESULTS: target/ci/release-conformance/qualification
+      DAEMON_RESULTS: target/ci/release-conformance/daemons
+      CANDIDATE_REPORT: target/ci/release-conformance/report.json
+      COMPARISONS: target/ci/daemon-comparisons
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup-rust
-        with:
-          verification: 'true'
       - name: Set private reference paths
+        id: reference_paths
         run: |
+          # Native Cargo builds share intermediates while keeping separate executables and logs.
+          actors="$RUNNER_TEMP/gnunet-rust-actors"
           printf '%s\n' \
             "GNUNET_REFERENCE_SOURCE=$RUNNER_TEMP/gnunet-daemon-reference" \
             "GNUNET_PUBLISHED_INPUTS=$RUNNER_TEMP/gnunet-published-inputs" \
             "GNUNET_REFERENCE_DEPENDENCIES=$RUNNER_TEMP/gnunet-reference-dependencies" \
-            "GNUNET_RESOLVER_RUST_BUILD=$RUNNER_TEMP/gnunet-resolver-rust" \
-            "GNUNET_WATCH_RUST_BUILD=$RUNNER_TEMP/gnunet-watch-rust" >> "$GITHUB_ENV"
-      - name: Install compiler and normal reference development dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y build-essential git curl gpg gpgv iproute2 python3 python3-venv pkg-config gettext libltdl-dev libunistring-dev libsqlite3-dev libcurl4-gnutls-dev libgcrypt20-dev libgmp-dev libgnutls28-dev libidn2-dev
-          dpkg-query -W > "$RUNNER_TEMP/reference-system-packages.txt"
-      - name: Build fixed reference-only dependencies in a private prefix
-        id: reference_deps
-        run: python3 -B tools/reference/bootstrap_dependencies.py --output "$GNUNET_REFERENCE_DEPENDENCIES" --jobs 4
+            "GNUNET_RESOLVER_RUST_BUILD=$actors/resolver" \
+            "GNUNET_WATCH_RUST_BUILD=$actors/statistics" \
+            "DAEMON_BUILD_LOGS=$COMPARISONS/build-logs" \
+            "CARGO_BUILD_BUILD_DIR=$RUNNER_TEMP/gnunet-rust-intermediates" >> "$GITHUB_ENV"
       - name: Fetch the pinned unmodified release and official submodule
         id: pinned_source
+        if: ${{ !cancelled() && steps.reference_paths.outcome == 'success' }}
         run: python3 -B tools/reference/checkout.py --submodules "$GNUNET_REFERENCE_SOURCE"
       - name: Download the signed GNU publication inputs
         id: published_source
-        if: ${{ !cancelled() && steps.reference_deps.outcome == 'success' && inputs.compare-published }}
+        if: ${{ !cancelled() && steps.reference_paths.outcome == 'success' && inputs.require-release }}
         run: sh tools/ci/reference/fetch-publication.sh "$GNUNET_PUBLISHED_INPUTS"
-      - name: Build reviewed C actors from the pinned Git source
+      - name: Install compiler and normal reference development dependencies
+        id: reference_packages
+        if: ${{ !cancelled() && (steps.pinned_source.outcome == 'success' || steps.published_source.outcome == 'success') }}
+        run: sh tools/ci/reference/linux-build-environment.sh "$REQUIRE_RELEASE"
+      - uses: ./.github/actions/prepare-reference-dependencies
+        id: reference_deps
+        if: ${{ !cancelled() && steps.reference_packages.outcome == 'success' }}
+        with:
+          output: ${{ env.GNUNET_REFERENCE_DEPENDENCIES }}
+      - name: Select the C actors for the daemon comparisons
+        id: daemon_plan
+        if: ${{ !cancelled() && steps.reference_deps.outcome == 'success' }}
+        run: |
+          options=$(python3 -B tools/ci/reference/daemon_suite.py reference-options)
+          printf 'options=%s\n' "$options" >> "$GITHUB_OUTPUT"
+      - name: Build the full pinned C daemon suite
+        id: pinned_reference
+        if: ${{ !cancelled() && steps.daemon_plan.outcome == 'success' && steps.pinned_source.outcome == 'success' }}
+        uses: ./.github/actions/build-daemon-reference
+        with:
+          origin: pinned
+          source: ${{ env.GNUNET_REFERENCE_SOURCE }}
+          scope: full
+          reference-options: ${{ steps.daemon_plan.outputs.options }} --recover-qualification --prepare-hello
+          dependencies: ${{ env.GNUNET_REFERENCE_DEPENDENCIES }}
+      - name: Build the pinned STATISTICS and Resolver subset when the full suite is unavailable
         id: pinned_reviewed
-        if: ${{ !cancelled() && steps.pinned_source.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.reference_deps.outcome == 'success' && steps.pinned_source.outcome == 'success' && steps.pinned_reference.outputs.receipt == '' && steps.pinned_reference.outputs.qualification-status == '' }}
         uses: ./.github/actions/build-daemon-reference
         with:
           origin: pinned
           source: ${{ env.GNUNET_REFERENCE_SOURCE }}
           scope: reviewed
-          reference-options: --with-resolver
+          reference-options: --with-resolver ${{ steps.pinned_reference.outputs.hello-build == '' && '--prepare-hello' || '' }}
           dependencies: ${{ env.GNUNET_REFERENCE_DEPENDENCIES }}
-      - name: Build reviewed C actors from the signed GNU source
+      - name: Build the full C daemon suite from the signed GNU source
+        id: published_reference
+        if: ${{ !cancelled() && steps.daemon_plan.outcome == 'success' && steps.published_source.outcome == 'success' }}
+        uses: ./.github/actions/build-daemon-reference
+        with:
+          origin: published
+          source: ${{ env.GNUNET_PUBLISHED_INPUTS }}
+          scope: full
+          reference-options: ${{ steps.daemon_plan.outputs.options }} --recover-qualification
+          dependencies: ${{ env.GNUNET_REFERENCE_DEPENDENCIES }}
+      - name: Build the signed STATISTICS and Resolver subset when the full suite is unavailable
         id: published_reviewed
-        if: ${{ !cancelled() && steps.published_source.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.reference_deps.outcome == 'success' && steps.published_source.outcome == 'success' && steps.published_reference.outputs.receipt == '' && steps.published_reference.outputs.qualification-status == '' }}
         uses: ./.github/actions/build-daemon-reference
         with:
           origin: published
@@ -189,32 +160,49 @@ jobs:
           scope: reviewed
           reference-options: --with-resolver
           dependencies: ${{ env.GNUNET_REFERENCE_DEPENDENCIES }}
-      - name: Build the native STATISTICS evidence participants
-        id: watch_actors
-        if: ${{ !cancelled() && (steps.pinned_source.outcome == 'success' || steps.published_source.outcome == 'success') }}
+      - name: Select available C builds for STATISTICS, Resolver and HELLO
+        id: qualification_reference
+        if: ${{ !cancelled() }}
+        env:
+          PINNED_RECEIPT: ${{ steps.pinned_reference.outputs.receipt || steps.pinned_reference.outputs.qualification-receipt || steps.pinned_reviewed.outputs.receipt }}
+          PUBLISHED_RECEIPT: ${{ steps.published_reference.outputs.receipt || steps.published_reference.outputs.qualification-receipt || steps.published_reviewed.outputs.receipt }}
+          HELLO_BUILD: ${{ steps.pinned_reference.outputs.hello-build || steps.pinned_reviewed.outputs.hello-build }}
+        run: printf 'pinned=%s\npublished=%s\nhello-build=%s\n' "$PINNED_RECEIPT" "$PUBLISHED_RECEIPT" "$HELLO_BUILD" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/setup-rust
+        id: rust_environment
+        if: ${{ !cancelled() && (steps.qualification_reference.outputs.pinned != '' || steps.qualification_reference.outputs.published != '' || steps.qualification_reference.outputs.hello-build != '') }}
+        with:
+          verification: 'true'
+      - name: Prepare locked dependencies for offline Rust actor builds
+        id: rust_inputs
+        if: ${{ !cancelled() && steps.rust_environment.outcome == 'success' }}
+        run: cargo fetch --locked --target host-tuple
+      - name: Build the native STATISTICS programs
+        id: statistics_actors
+        if: &qualification_inputs_available ${{ !cancelled() && steps.rust_inputs.outcome == 'success' && (steps.qualification_reference.outputs.pinned != '' || steps.qualification_reference.outputs.published != '') }}
         run: |
           watch_tool=tools/external-contracts/statistics_watch_receipt.py
           watch_build="$GNUNET_WATCH_RUST_BUILD"
+          options=()
+          if [[ $REQUIRE_RELEASE != true ]]; then options+=(--live-only); fi
           failed=0
           for direction in C-to-Rust Rust-to-C; do
             case "$direction" in
               C-to-Rust) var=GNUNET_WATCH_SERVICE ;;
               Rust-to-C) var=GNUNET_WATCH_CLIENT ;;
             esac
-            if binary=$(python3 -B "$watch_tool" build-rust "$direction" --output "$watch_build"); then
+            if binary=$(python3 -B "$watch_tool" build-rust "$direction" --output "$watch_build" "${options[@]}"); then
               printf '%s=%s\n' "$var" "$binary" >> "$GITHUB_ENV"
             else
               failed=1
             fi
           done
           exit "$failed"
-      - name: Compare STATISTICS listeners and check WATCH and database evidence
-        id: statistics_evidence
-        if: ${{ !cancelled() && (steps.pinned_reviewed.outputs.receipt != '' || steps.published_reviewed.outputs.receipt != '') }}
-        env:
-          PINNED_RECEIPT: ${{ steps.pinned_reviewed.outputs.receipt }}
-          PUBLISHED_RECEIPT: ${{ steps.published_reviewed.outputs.receipt }}
-        shell: bash
+      - name: Compare STATISTICS listeners, WATCH and database exchange
+        if: *qualification_inputs_available
+        env: &qualification_receipts
+          PINNED_RECEIPT: ${{ steps.qualification_reference.outputs.pinned }}
+          PUBLISHED_RECEIPT: ${{ steps.qualification_reference.outputs.published }}
         run: |
           inputs=()
           if [[ -n "$PINNED_RECEIPT" ]]; then
@@ -225,34 +213,20 @@ jobs:
           fi
           if [[ -n "${GNUNET_WATCH_SERVICE:-}" ]]; then inputs+=(--rust-service "$GNUNET_WATCH_SERVICE"); fi
           if [[ -n "${GNUNET_WATCH_CLIENT:-}" ]]; then inputs+=(--rust-statistics "$GNUNET_WATCH_CLIENT"); fi
-          python3 -B tools/ci/reference/statistics_evidence.py "${inputs[@]}" --evidence-root "$RUNNER_TEMP" \
-            --rust-build "$GNUNET_WATCH_RUST_BUILD" --output target/ci
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() && steps.statistics_evidence.outcome != 'skipped' }}
-        with:
-          name: statistics-storage-release-evidence
-          path: target/ci/statistics-storage-evidence
-          if-no-files-found: ${{ steps.statistics_evidence.outcome == 'success' && 'error' || 'warn' }}
-          retention-days: 7
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() && steps.statistics_evidence.outcome != 'skipped' }}
-        with:
-          name: statistics-watch-release-evidence
-          path: target/ci/statistics-watch-evidence
-          if-no-files-found: ${{ steps.statistics_evidence.outcome == 'success' && 'error' || 'warn' }}
-          retention-days: 7
-      - name: Build the native Resolver evidence participants
-        if: ${{ !cancelled() && (steps.pinned_source.outcome == 'success' || steps.published_source.outcome == 'success') }}
+          if [[ $REQUIRE_RELEASE == true ]]; then
+            inputs+=(--rust-build "$GNUNET_WATCH_RUST_BUILD" --output "$QUALIFICATION_RESULTS")
+          fi
+          python3 -B tools/ci/reference/statistics_evidence.py "${inputs[@]}" --evidence-root "$RUNNER_TEMP"
+      - name: Build the native Resolver programs
+        if: *qualification_inputs_available
         run: |
-          python3 -B tools/ci/reference/daemon_suite.py build-resolver \
-            --resolver-build "$GNUNET_RESOLVER_RUST_BUILD" --build-logs "$DAEMON_BUILD_LOGS"
-      - name: Capture and verify Resolver forward and reverse evidence
-        id: resolver_evidence
-        if: ${{ !cancelled() && (steps.pinned_reviewed.outputs.receipt != '' || steps.published_reviewed.outputs.receipt != '') }}
-        env:
-          PINNED_RECEIPT: ${{ steps.pinned_reviewed.outputs.receipt }}
-          PUBLISHED_RECEIPT: ${{ steps.published_reviewed.outputs.receipt }}
-        shell: bash
+          options=()
+          if [[ $REQUIRE_RELEASE != true ]]; then options+=(--live-only); fi
+          python3 -B tools/external-contracts/resolver_forward_hosts_receipt.py build-rust \
+            --output "$GNUNET_RESOLVER_RUST_BUILD" "${options[@]}"
+      - name: Compare Resolver forward and reverse lookups
+        if: *qualification_inputs_available
+        env: *qualification_receipts
         run: |
           inputs=()
           if [[ -n "$PINNED_RECEIPT" ]]; then
@@ -261,82 +235,34 @@ jobs:
           if [[ -n "$PUBLISHED_RECEIPT" ]]; then
             inputs+=(--published "$PUBLISHED_RECEIPT")
           fi
+          if [[ $REQUIRE_RELEASE == true ]]; then inputs+=(--output "$QUALIFICATION_RESULTS"); fi
           python3 -B tools/ci/reference/resolver_evidence.py "${inputs[@]}" --evidence-root "$RUNNER_TEMP" \
-            --rust-build "$GNUNET_RESOLVER_RUST_BUILD" --build-logs "$DAEMON_BUILD_LOGS" \
-            --output target/ci
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() && steps.resolver_evidence.outcome != 'skipped' }}
-        with:
-          name: resolver-forward-hosts-release-evidence
-          path: target/ci/resolver-forward-hosts/bundles
-          if-no-files-found: ${{ steps.resolver_evidence.outcome == 'success' && 'error' || 'warn' }}
-          retention-days: 7
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() && steps.resolver_evidence.outcome != 'skipped' }}
-        with:
-          name: resolver-reverse-ptr-release-evidence
-          path: target/ci/resolver-reverse-ptr/bundles
-          if-no-files-found: ${{ steps.resolver_evidence.outcome == 'success' && 'error' || 'warn' }}
-          retention-days: 7
+            --rust-build "$GNUNET_RESOLVER_RUST_BUILD"
       - name: Compare STATISTICS clients and daemons in both directions
-        if: ${{ !cancelled() && steps.pinned_reviewed.outputs.receipt != '' }}
+        if: ${{ !cancelled() && steps.qualification_reference.outputs.pinned != '' && steps.statistics_actors.outcome == 'success' }}
         env:
-          GNUNET_REFERENCE_BUILD: ${{ steps.pinned_reviewed.outputs.receipt }}
+          GNUNET_REFERENCE_BUILD: ${{ steps.qualification_reference.outputs.pinned }}
         run: cargo xtask verify daemon-reference --log-dir target/ci/daemon-reference
-      - name: Build the full pinned C daemon suite
-        id: pinned_reference
-        if: ${{ !cancelled() && steps.pinned_source.outcome == 'success' }}
-        uses: ./.github/actions/build-daemon-reference
-        with:
-          origin: pinned
-          source: ${{ env.GNUNET_REFERENCE_SOURCE }}
-          scope: full
-          reference-options: --with-all
-          dependencies: ${{ env.GNUNET_REFERENCE_DEPENDENCIES }}
-      - name: Build the full C daemon suite from the signed GNU source
-        id: published_reference
-        if: ${{ !cancelled() && steps.published_source.outcome == 'success' }}
-        uses: ./.github/actions/build-daemon-reference
-        with:
-          origin: published
-          source: ${{ env.GNUNET_PUBLISHED_INPUTS }}
-          scope: full
-          reference-options: --with-all
-          dependencies: ${{ env.GNUNET_REFERENCE_DEPENDENCIES }}
       - name: Compare live HELLO artifacts with the pinned C library
-        id: hello_reference
-        if: ${{ !cancelled() && steps.pinned_reference.outputs.receipt != '' }}
+        if: ${{ !cancelled() && steps.rust_inputs.outcome == 'success' && steps.qualification_reference.outputs.hello-build != '' }}
         timeout-minutes: 5
-        shell: bash
         env:
-          REFERENCE_BUILD: ${{ steps.pinned_reference.outputs.receipt }}
+          HELLO_BUILD: ${{ steps.qualification_reference.outputs.hello-build }}
         run: |
           output=target/ci/hello-reference
           mkdir -p "$output"
           python3 -B crates/gnunet-hello/tests/normal_c_oracle.py \
-            --reference-receipt "$REFERENCE_BUILD" \
+            --source "$GNUNET_REFERENCE_SOURCE" --build "$HELLO_BUILD" \
             --deps-prefix "$GNUNET_REFERENCE_DEPENDENCIES/prefix" --output "$output/comparison" \
             2>&1 | tee "$output/oracle.log"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() && (steps.hello_reference.outcome == 'success' || steps.hello_reference.outcome == 'failure') }}
-        with:
-          name: official-hello-reference-results
-          path: target/ci/hello-reference
-          if-no-files-found: error
-          retention-days: 7
       - name: Build the remaining Rust comparison programs
         id: daemon_actors
-        if: ${{ !cancelled() && (steps.pinned_reference.outputs.receipt != '' || steps.published_reference.outputs.receipt != '') }}
-        shell: bash
+        if: ${{ !cancelled() && steps.rust_environment.outcome == 'success' && (steps.pinned_reference.outputs.receipt != '' || steps.published_reference.outputs.receipt != '') }}
         run: |
-          python3 -B tools/ci/reference/daemon_suite.py build --target-dir target/daemon-reference-build \
-            --record-build arm --record-build arm_activation --record-build core --record-build datastore \
-            --record-build dht --record-build gns_local --record-build namecache --record-build namestore \
-            --record-build nat --record-build nat_test --record-build peer_tcp --record-build peer_udp \
-            --record-build peerstore --record-build pils \
-            --record-build fs_directory_scanner --record-build fs_metadata \
-            --build-logs "$DAEMON_BUILD_LOGS" --reuse-resolver-build "$GNUNET_RESOLVER_RUST_BUILD" \
-            2>&1 | tee "$RUNNER_TEMP/gnunet-rust-daemon-build.log"
+          options=()
+          if [[ $REQUIRE_RELEASE == true ]]; then options+=(--record-build all); fi
+          python3 -B tools/ci/reference/daemon_suite.py build --campaign --target-dir target/daemon-reference-build \
+            --build-logs "$DAEMON_BUILD_LOGS" "${options[@]}"
       - name: Compare daemons against the pinned Git reference
         if: ${{ !cancelled() && steps.pinned_reference.outputs.receipt != '' && (steps.daemon_actors.outcome == 'success' || steps.daemon_actors.outcome == 'failure') }}
         uses: ./.github/actions/compare-daemon-reference
@@ -344,9 +270,11 @@ jobs:
           origin: pinned
           reference-build: ${{ steps.pinned_reference.outputs.receipt }}
           build-logs: ${{ env.DAEMON_BUILD_LOGS }}
+          output: ${{ env.COMPARISONS }}
           rust-statistics: ${{ env.GNUNET_WATCH_SERVICE }}
           rust-statistics-client: ${{ env.GNUNET_WATCH_CLIENT }}
-          rust-statistics-watch-build: ${{ env.GNUNET_WATCH_RUST_BUILD }}/C-to-Rust/build-result.json
+          rust-statistics-watch-build: ${{ inputs.require-release && format('{0}/C-to-Rust/build-result.json', env.GNUNET_WATCH_RUST_BUILD) || '' }}
+          retain-evidence: ${{ inputs.require-release }}
       - name: Compare daemons against the signed GNU package
         if: ${{ !cancelled() && steps.published_reference.outputs.receipt != '' && (steps.daemon_actors.outcome == 'success' || steps.daemon_actors.outcome == 'failure') }}
         uses: ./.github/actions/compare-daemon-reference
@@ -354,111 +282,101 @@ jobs:
           origin: published
           reference-build: ${{ steps.published_reference.outputs.receipt }}
           build-logs: ${{ env.DAEMON_BUILD_LOGS }}
+          output: ${{ env.COMPARISONS }}
           rust-statistics: ${{ env.GNUNET_WATCH_SERVICE }}
           rust-statistics-client: ${{ env.GNUNET_WATCH_CLIENT }}
           rust-statistics-watch-build: ${{ env.GNUNET_WATCH_RUST_BUILD }}/C-to-Rust/build-result.json
-      - name: Verify and stage daemon release evidence
-        id: daemon_evidence
-        if: ${{ !cancelled() && (steps.pinned_reference.outputs.receipt != '' || steps.published_reference.outputs.receipt != '') }}
+          retain-evidence: 'true'
+      - name: Assemble daemon release results
+        if: ${{ !cancelled() && inputs.require-release && (steps.daemon_actors.outcome == 'success' || steps.daemon_actors.outcome == 'failure') }}
         env:
           PINNED_RECEIPT: ${{ steps.pinned_reference.outputs.receipt }}
           PUBLISHED_RECEIPT: ${{ steps.published_reference.outputs.receipt }}
-        shell: bash
         run: |
           inputs=()
           if [[ -n "$PINNED_RECEIPT" ]]; then inputs+=(--pinned "$GNUNET_REFERENCE_SOURCE"); fi
           if [[ -n "$PUBLISHED_RECEIPT" ]]; then inputs+=(--published); fi
-          python3 -B tools/ci/reference/release_evidence.py publish "${inputs[@]}" \
+          python3 -B tools/ci/reference/release_evidence.py "${inputs[@]}" \
             --statistics-build "$GNUNET_WATCH_RUST_BUILD/C-to-Rust/build-result.json" \
             --statistics-client-build "$GNUNET_WATCH_RUST_BUILD/Rust-to-C/build-result.json" \
-            --comparisons "$(dirname "$DAEMON_BUILD_LOGS")" --reference-root "$RUNNER_TEMP" \
-            --build-logs "$DAEMON_BUILD_LOGS" --output target/ci/daemon-release
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() && steps.daemon_evidence.outcome != 'skipped' }}
-        with:
-          name: daemon-release-evidence
-          path: target/ci/daemon-release/bundles
-          if-no-files-found: ${{ steps.daemon_evidence.outcome == 'success' && 'error' || 'warn' }}
-          retention-days: 7
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: official-statistics-daemon-reference-results
-          path: |
-            target/reference-daemons
-            target/ci/daemon-reference
-            target/ci/statistics-release-report.json
-            ${{ runner.temp }}/gnunet-statistics-runs/*/*/*/result.json
-            ${{ runner.temp }}/gnunet-statistics-runs/*/listeners/*/*/*.stdout
-            ${{ runner.temp }}/gnunet-statistics-runs/*/listeners/*/*/*.stderr
-            ${{ runner.temp }}/gnunet-watch-rust/*/cargo.stderr
-            ${{ runner.temp }}/gnunet-rust-daemon-build.log
-            ${{ runner.temp }}/gnunet-c-daemons/*/*/result/*.json
-            ${{ runner.temp }}/gnunet-c-daemons/*/*/result/*.log
-            ${{ runner.temp }}/gnunet-c-daemons/published/*/result/publication/*.log
-            ${{ runner.temp }}/gnunet-reference-dependencies/*.json
-            ${{ runner.temp }}/gnunet-reference-dependencies/*.log
-            ${{ runner.temp }}/reference-system-packages.txt
-          if-no-files-found: ${{ job.status == 'success' && 'error' || 'warn' }}
-          retention-days: 7
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() && (steps.published_reviewed.outputs.publication != '' || steps.published_reference.outputs.publication != '') }}
-        with:
-          name: official-signed-source-publication
-          path: ${{ steps.published_reviewed.outputs.publication || steps.published_reference.outputs.publication }}
-          if-no-files-found: error
-          retention-days: 7
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: official-daemon-comparisons
-          path: |
-            target/ci/daemon-comparisons
-            target/ci/daemon-release/reports
-            target/ci/resolver-forward-hosts/reports
-            target/ci/resolver-reverse-ptr/reports
-            ${{ runner.temp }}/gnunet-resolver-rust/*/cargo.stderr
-          if-no-files-found: ${{ job.status == 'success' && 'error' || 'warn' }}
-          retention-days: 7
-
-  release-conformance:
-    name: Require strict external conformance
-    needs: daemon-reference
-    if: ${{ !cancelled() && inputs.require-release }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    env:
-      CANDIDATE_EVIDENCE: target/ci/release-conformance/evidence
-      CANDIDATE_REPORT: target/ci/release-conformance/report.json
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Fetch the pinned C source for the release check
-        id: reference
-        run: python3 -B tools/reference/checkout.py "$RUNNER_TEMP/gnunet-release-reference"
-      - name: Download reviewed bundle artifacts from this run
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: '*-release-evidence'
-          path: ${{ env.CANDIDATE_EVIDENCE }}
-      - name: Check the candidate against all reviewed obligations
-        if: ${{ !cancelled() && steps.reference.outcome == 'success' }}
-        shell: bash
+            --comparisons "$COMPARISONS" --reference-root "$RUNNER_TEMP" \
+            --build-logs "$DAEMON_BUILD_LOGS" --output "$DAEMON_RESULTS"
+      - name: Check strict C and Rust release conformance
+        if: ${{ !cancelled() && inputs.require-release }}
+        env:
+          PINNED_SOURCE_READY: ${{ steps.pinned_source.outcome == 'success' }}
         run: |
           mkdir -p "$(dirname "$CANDIDATE_REPORT")"
+          options=()
+          if [[ $PINNED_SOURCE_READY == true ]]; then
+            options+=(--reference-source "$GNUNET_REFERENCE_SOURCE")
+          fi
+          unset GNUNET_REFERENCE_SOURCE
           status=0
-          python3 -B tools/ci/reference/release_evidence.py --downloads "$CANDIDATE_EVIDENCE" \
-            --reference-source "$RUNNER_TEMP/gnunet-release-reference" \
+          python3 -B tools/external-contracts/release.py "${options[@]}" --strict --report-invalid-evidence \
+            --run-results "$DAEMON_RESULTS" --run-results "$QUALIFICATION_RESULTS" \
             > "$CANDIDATE_REPORT" || status=$?
-          if [[ ! -s "$CANDIDATE_REPORT" ]]; then
+          if [[ -s "$CANDIDATE_REPORT" ]]; then
+            jq -r '
+              (.unknown_contracts | map(select(startswith("registry:"))) | length) as $registry
+              | "Verified interoperability slots: \(.verified_evidence_slots | length) (\(.pending_evidence_slots | length) pending)",
+                "Unreviewed operations and profiles: \(.pending_semantic_review | length)",
+                "Unclassified registry assignments: \($registry)",
+                "Other unclassified obligations: \((.unknown_contracts | length) - $registry)"
+            ' "$CANDIDATE_REPORT" >> "$GITHUB_STEP_SUMMARY"
+            jq -r '.invalid_evidence[] | "\(.input): \(.error)"' "$CANDIDATE_REPORT" >&2
+          else
             rm -- "$CANDIDATE_REPORT"
           fi
           exit "$status"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && inputs.require-release }}
         with:
           name: external-release-conformance
           path: ${{ env.CANDIDATE_REPORT }}
-          if-no-files-found: warn
+          if-no-files-found: ignore
+          overwrite: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: official-daemon-diagnostics
+          path: |
+            target/reference-daemons/**/*.json
+            !target/reference-daemons/**/reference-build.json
+            target/reference-daemons/**/*.conf
+            target/reference-daemons/**/*.stdout
+            target/reference-daemons/**/*.stderr
+            target/reference-daemons/**/c-statistics.dat
+            target/reference-daemons/**/rust-statistics.dat
+            target/ci/daemon-reference
+            ${{ env.COMPARISONS }}/**/*.json
+            !${{ env.COMPARISONS }}/**/reference-build.json
+            ${{ env.COMPARISONS }}/**/*.jsonl
+            !${{ env.COMPARISONS }}/**/*.cargo.jsonl
+            ${{ env.COMPARISONS }}/**/*.log
+            ${{ env.COMPARISONS }}/**/*.txt
+            ${{ env.COMPARISONS }}/**/*.conf
+            ${{ env.COMPARISONS }}/**/*.stdout
+            ${{ env.COMPARISONS }}/**/*.stderr
+            target/ci/hello-reference/**/*.json
+            target/ci/hello-reference/oracle.log
+            ${{ runner.temp }}/gnunet-statistics-runs/**/result.json
+            ${{ runner.temp }}/gnunet-statistics-runs/**/*.conf
+            ${{ runner.temp }}/gnunet-statistics-runs/**/*.stdout
+            ${{ runner.temp }}/gnunet-statistics-runs/**/*.stderr
+            ${{ runner.temp }}/gnunet-statistics-runs/*/storage/*/written.dat
+            ${{ runner.temp }}/gnunet-resolver*-runs/**/result.json
+            ${{ runner.temp }}/gnunet-resolver*-runs/**/*.conf
+            ${{ runner.temp }}/gnunet-resolver*-runs/**/*.stdout
+            ${{ runner.temp }}/gnunet-resolver*-runs/**/*.stderr
+            ${{ runner.temp }}/gnunet-rust-actors/*/*/cargo.jsonl
+            ${{ runner.temp }}/gnunet-rust-actors/*/*/cargo.stderr
+            ${{ runner.temp }}/gnunet-c-daemons/*/*/result/*.json
+            ${{ runner.temp }}/gnunet-c-daemons/*/*/result/*.log
+            ${{ runner.temp }}/gnunet-c-daemons/*/*/result/build/meson-logs/meson-log.txt
+            ${{ runner.temp }}/gnunet-c-daemons/published/*/result/publication/*.log
+            ${{ runner.temp }}/gnunet-reference-dependencies/*.json
+            ${{ runner.temp }}/gnunet-reference-dependencies/*.log
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 7

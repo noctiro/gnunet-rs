@@ -13,7 +13,7 @@ import re
 from typing import Callable
 
 from statistics_watch_initial import (Artifacts, REVISION, bounded, build_input, check_reference,
-                                      compiler_host, decode, require, sha)
+                                      compiler_host, decode, native_actor_argv, native_actor_path, require, sha)
 
 
 ADAPTER = "resolver-forward-hosts-linux"
@@ -138,12 +138,11 @@ def check_build(artifacts, receipt, run, profile):
             "Rust build does not match the repository lockfile")
     compiler = build_input(build, rust["compiler"])
     require(compiler == build["toolchain"]["rustc"], "Rust compiler does not match the build toolchain")
-    host = compiler_host(artifacts.read(compiler))
+    compiler_host(artifacts.read(compiler))
     args, program = rust["argv"], profile.program
-    target = absolute(args[-2])
-    require(args == ["cargo", "build", "--locked", "--offline", "--jobs", "1", "--package", profile.package,
-                     "--bin", program, "--target", host, "--target-dir", str(target), "--message-format=json"]
-            and rust_actor["path"] == str(target / host / "debug" / program), "wrong native Resolver build command")
+    target_dir = absolute(rust["cargo_log"]["path"]).parent.parent / "target"
+    require(args == native_actor_argv(profile.package, program, target_dir)
+            and rust_actor["path"] == str(native_actor_path(target_dir, program)), "wrong native Resolver build command")
     build_input(build, rust["cargo_stderr"])
     events = [decode(line) for line in artifacts.read(build_input(build, rust["cargo_log"])).splitlines()]
     require(events and events[-1].get("reason") == "build-finished" and events[-1].get("success") is True,

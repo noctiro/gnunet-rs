@@ -10,6 +10,7 @@ SETTINGS = {
     "minSdk": r"[1-9][0-9]*",
     "compileSdk": r"[1-9][0-9]*",
     "consumerApi": r"[1-9][0-9]*",
+    "consumerCiAbi": r"[a-z0-9_-]+",
     "buildTools": r"[0-9]+\.[0-9]+\.[0-9]+",
     "ndk": r"[0-9]+\.[0-9]+\.[0-9]+",
     "cmake": r"[0-9]+\.[0-9]+\.[0-9]+",
@@ -43,6 +44,8 @@ def read_profile(path=PROFILE):
         raise ValueError("Android minimum SDK exceeds the compile SDK")
     if not int(settings["minSdk"]) <= int(settings["consumerApi"]) <= int(settings["compileSdk"]):
         raise ValueError("Android managed consumer API is outside the SDK profile")
+    if settings["consumerCiAbi"] not in targets:
+        raise ValueError("Android CI managed consumer ABI is outside the SDK profile")
     return settings, targets
 
 
@@ -62,7 +65,7 @@ def main():
     elif args.projection == "rust-targets":
         print(*(rust for rust, _ in targets.values()), sep="\n")
     else:
-        keys = ("minSdk", "compileSdk", "buildTools", "ndk", "cmake", "gradleVersion", "gradleSha256")
+        keys = ("minSdk", "compileSdk", "buildTools", "ndk", "cmake", "gradleVersion")
         print(*(settings[name] for name in keys))
         for abi, (rust, ndk) in targets.items():
             print(abi, rust, ndk)

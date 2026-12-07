@@ -36,7 +36,7 @@ def assemble(root, source, rust_build, run, output):
     root = root.resolve()
     slot = ReviewedSlot.load(fs.CASE, fs.PROFILE, fs.ADAPTER, fs.DIRECTION, source)
     implementation = slot.implementation_inputs()
-    tracked = gate.tracked_inputs(source) if source is not None else None
+    tracked = slot.pinned_inputs(source)
     receipt = {"kind": "external-boundary-receipt", "requirement": fs.CASE, "profile": fs.PROFILE,
                "direction": fs.DIRECTION, "adapter": fs.ADAPTER, "result": "pass",
                "implementation_inputs": implementation, "observation": regular_ref(run, root), "artifacts": []}
@@ -52,7 +52,7 @@ def assemble(root, source, rust_build, run, output):
     libraries = fs.check_build(artifacts, receipt, report)
     receipt["processes"] = fs.processes(artifacts, report, row, libraries)
     fs.require(slot.implementation_inputs() == implementation
-               and (source is None or gate.tracked_inputs(source) == tracked),
+               and slot.pinned_inputs(source) == tracked,
                "sources changed during FS publication metadata receipt assembly")
     return export(root, output, [(receipt, slot)], record_prefix="fs-publication-metadata")
 

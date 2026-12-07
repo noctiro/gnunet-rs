@@ -1,6 +1,6 @@
 """Exercise report completion without starting benchmark actors."""
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
@@ -16,15 +16,22 @@ from execution import recording
 
 
 class RecordingTests(unittest.TestCase):
-    def record(self, *, bind_inputs=True, complete=None, workload_error=None, input_error=None):
+    def record(self, *, bind_inputs=True, complete=None, workload_error=None, input_error=None,
+               stderr=None, on_success=None):
         inputs = Mock()
         inputs.verify.side_effect = input_error
+
+        def finish():
+            inputs.verify.assert_called_once_with()
+            on_success()
+
         with tempfile.TemporaryDirectory() as root:
             output = Path(root) / "test-result"
             # Completion claims must come from this run.
             report = {"status": "passed", "inputs_verified": True}
             with (patch("execution.Inputs.load", return_value=inputs), redirect_stdout(StringIO()),
-                  recording(output, report, complete=complete) as bind):
+                  redirect_stderr(stderr if stderr is not None else StringIO()),
+                  recording(output, report, complete=complete, on_success=finish if on_success is not None else None) as bind):
                 if bind_inputs:
                     bind(Path("reference"), "sample")
                 if workload_error is not None:
@@ -52,14 +59,25 @@ class RecordingTests(unittest.TestCase):
         self.assertEqual(report, {"status": "passed", "inputs_verified": True})
 
     def test_reports_workload_and_input_errors_independently(self):
+        errors = StringIO()
         report = self.record(workload_error=TimeoutError("listener did not start"),
-                             input_error=ValueError("artifact digest changed"))
+                             input_error=ValueError("artifact digest changed"), stderr=errors)
         self.assertEqual(report, {"status": "failed", "failure": "TimeoutError: listener did not start",
                                   "input_failure": "ValueError: artifact digest changed"})
+        self.assertIn("test-result: TimeoutError: listener did not start", errors.getvalue())
+        self.assertIn("test-result: input verification: ValueError: artifact digest changed", errors.getvalue())
 
     def test_completed_workload_does_not_pass_if_inputs_changed(self):
         report = self.record(input_error=ValueError("artifact digest changed"))
         self.assertEqual(report, {"status": "failed", "input_failure": "ValueError: artifact digest changed"})
+
+    def test_success_hook_runs_only_for_a_verified_complete_workload(self):
+        finish = Mock()
+        self.record(on_success=finish, input_error=ValueError("artifact digest changed"))
+        self.record(on_success=finish, workload_error=ValueError("stdout mismatch"))
+        finish.assert_not_called()
+        self.record(on_success=finish)
+        finish.assert_called_once_with()
 
 
 if __name__ == "__main__":

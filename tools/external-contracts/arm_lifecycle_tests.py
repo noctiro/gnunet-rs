@@ -140,8 +140,8 @@ class LifecycleEvidence(unittest.TestCase):
                 arm.statistics_record({"direction": direction, "build": {"inputs": inputs}})
 
     def test_both_directions_require_frozen_child_mappings_but_project_only_observed_exit_codes(self):
-        _, raw = gate.pinned_bytes(gate.DATA, {"path": gate.REVIEW_CATALOG_NAME, "sha256": gate.REVIEW_CATALOG_SHA256})
-        profile = gate.indexed(gate.decode_json(raw)["profiles"], "reviewed profile")[arm.PROFILE]
+        catalog = gate.load_json(gate.regular(gate.DATA, gate.REVIEW_CATALOG_NAME))
+        profile = gate.indexed(catalog["profiles"], "reviewed profile")[arm.PROFILE]
         for direction in arm.ACTORS:
             with self.subTest(direction=direction), tempfile.TemporaryDirectory() as temporary:
                 case = FrozenArm(Path(temporary), direction)

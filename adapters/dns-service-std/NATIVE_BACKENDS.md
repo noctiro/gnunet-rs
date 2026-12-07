@@ -3,12 +3,11 @@
 ## Shared engine and reply authority
 
 The [official client codec](../../crates/gnunet-wire/src/official/dns.rs) exposes
-DNS payloads and request IDs. The [host](README.md) owns native framing: it
-admits the payload with its original reply permit, prepares output before
-reserving the effect, and settles it from the original native completion.
-A native failure can retire one flow without discarding unrelated requests.
-The [engine](../../crates/gnunet-dns-interception/src/engine.rs) owns phase
-ordering; PRE answers still enter POST.
+DNS payloads and request IDs. The [host](README.md#native-packet-devices) owns
+native framing and reply permits. A native failure can retire one flow without
+discarding unrelated requests. The
+[engine](../../crates/gnunet-dns-interception/src/engine.rs) owns phase ordering;
+PRE answers still enter POST.
 
 ## Apple provider path
 
@@ -18,21 +17,14 @@ the same [provider host](../apple-dns-provider-std/README.md). Their guides own
 packaging, signing and activation. For callback ownership, UDP scheduling and
 TCP relay, see [Apple application flows](README.md#apple-application-flows).
 
-The [native binding](../apple-dns-proxy/README.md#flow-availability-and-endpoints)
-defines route authority for opaque endpoints and scoped addresses. Site-local
-TCP preserves application bindings. Unbound flows can use a native route or the
-configured [default site interface](../dns-config-std/README.md#apple-provider-settings).
-A numeric socket fallback cannot serve a flow that requires the original
-interface. Verify recursion, route replacement and original-zone delivery
-on the signed provider.
+Verify recursion, route replacement and original-zone delivery on the signed
+provider using the [native route rules](../apple-dns-proxy/README.md#flow-availability-and-endpoints).
 
-The optional [native multicast exchange](../apple-dns-proxy/README.md#native-multicast-exchange)
-uses the original group and interface and returns the first matching DNS answer.
-It is disabled by default and requires the
+Enable port 53 multicast in the
+[provider settings](../dns-config-std/README.md#apple-provider-settings). It requires the
 [multicast entitlement](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.networking.multicast)
-on iOS. The DNS Proxy receives DNS flows on port 53. Full mDNS interception
-also needs port 5353 and application socket membership, which this provider
-does not expose; see [extensions](../../IMPLEMENTATION_STATUS.md#extensions).
+on iOS. [Full mDNS interception](../../IMPLEMENTATION_STATUS.md#extensions)
+also needs application socket membership, which this provider does not expose.
 
 ## FreeBSD receiving path
 
@@ -92,48 +84,28 @@ Linux transparent UDP uses the original receiving interface for link-local
 scope. In a VRF it retains the distinct slave and master scopes. Legacy
 site-local destinations require a site-zone source beyond pktinfo.
 
-The Windows gate validates original flow-context generation, compartment,
-reversed endpoints, native interface LUID and interface indices for a
-self-injected response. The inbound route uses its own classification fields.
-A link-local remote uses that interface's zone and must agree with the captured
-outbound zone. Site-local remotes need a separate site-zone source. The guard
+The [Windows receive guard](../../platform/windows/wfp-driver/README.md#receive-authority)
 covers inbound UDP without a flow-context filter condition so it can deny
-delivery to a replacement socket. Microsoft documents flow-context association at the selected WFP
-layer, but that observation alone does not establish the final socket enqueue
-behavior. Injection completion, a matching flow context and application delivery
-remain separate observations.
+delivery to a replacement socket.
 
-The driver creates and owns the outbound discovery and capture filters,
-inbound guards and UDP endpoint-closure filters. The closure callback revokes
-every flow of the native endpoint and retains deletion and completion debt.
-Callbacks accept the original filter IDs returned by the
-driver's original BFE transaction. IDs are staged before commit so delete
-notifications can revoke admission even during startup. Only native IDs
-returned by the owning transaction can authorize a callback. File cleanup revokes capture
-and outstanding reply authority while the guard still inspects previously
-submitted replies.
+The driver stages the native IDs from its
+[BFE transaction](../../platform/windows/wfp-driver/README.md#native-ownership)
+before commit so delete notifications can revoke admission during startup.
+The guard still inspects submitted replies after file cleanup revokes capture
+and reply authority.
 
 Native injection context must identify an original request without borrowing a
-request allocation that its completion can release. WFP also reports packets
-previously self-injected and later cloned/reinjected by another callout. An
-expired, unknown or foreign identifier must fail the receive gate; a tuple lookup
-cannot recreate authority. Driver shutdown must account for those packets as
-well as its own asynchronous injection completions.
+request allocation that its completion can release.
+[WFP injection history](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/fwpsk/nf-fwpsk-fwpsquerypacketinjectionstate0)
+also reports previously self-injected packets that another callout clones and
+reinjects. An expired, unknown or foreign identifier must fail the receive gate;
+a tuple lookup cannot recreate authority. Driver shutdown must account for
+those packets as well as its own asynchronous injection completions.
 
-The [kernel callout leaf](../../platform/windows/wfp-driver/README.md) owns
-native registrations, transport handles, and a guard policy session. It reserves
-original flow contexts before association and retains them until native flow
-deletion. It checks incoming indications against the original flow and one-shot
-request authority in fixed storage. Stale contexts, previously self-injected
-packets, and missing native path facts are refused. Ordinary unrelated UDP
-continues WFP classification through the `FWP_ACTION_CALLOUT_UNKNOWN` guard.
-
-The device boundary publishes an exclusive file, holds bounded captures, and
-uses original native completions for submitted replies. It revokes capture and
-reply authority at file cleanup while retaining already submitted native work.
-The shared event schedules another gateway poll. Query, client and upstream
-work can continue in the current turn. A failed wait registration is retired
-once, with outstanding completion observation still bounded by its deadline.
+The [device's shared event](../../platform/windows/wfp-driver/README.md#local-device)
+schedules another gateway poll. Query, client and upstream work can continue
+in the current turn. A failed wait registration is retired once, with
+outstanding completion observation still bounded by its deadline.
 The explicit installer API owns static callout metadata independently of the
 service and driver policy sessions.
 
@@ -168,11 +140,6 @@ socket custody on abrupt process exit, original-zone delivery and shutdown.
 Receive guards depend on their native WFP policy during a BFE outage.
 [Winsock ALE endpoint query](https://learn.microsoft.com/en-us/windows/win32/winsock/winsock-ioctls)
 
-[WFP flow context](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/fwpsk/nf-fwpsk-fwpsflowassociatecontext0),
-[receive injection](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/fwpsk/nf-fwpsk-fwpsinjecttransportreceiveasync0),
-[injection history](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/fwpsk/nf-fwpsk-fwpsquerypacketinjectionstate0),
-[callout actions](https://learn.microsoft.com/en-us/windows/win32/api/fwpstypes/ns-fwpstypes-fwps_action0),
-[WFP object lifetime](https://learn.microsoft.com/en-us/windows/win32/fwp/object-management),
 [Linux TPROXY](https://docs.kernel.org/networking/tproxy.html)
 
 ### Linux transparent ingress

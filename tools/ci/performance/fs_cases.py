@@ -3,11 +3,10 @@
 import argparse
 from dataclasses import dataclass
 from pathlib import Path
-import subprocess
 import sys
 
+from commands import COMPARE, run
 
-COMPARE = Path(__file__).resolve().parents[2] / "performance" / "compare"
 CONTENT_BYTES = (1024, 4 * 1024 * 1024 + 1)
 SCAN_FILES = (1, 2048)
 SCAN_REFERENCE = ("--with-fs-scan-benchmark",)
@@ -72,9 +71,7 @@ def compare(args):
 
     def invoke(script, *options):
         nonlocal passed
-        command = [sys.executable, "-B", COMPARE / script, *options]
-        print("Running:", *command, flush=True)
-        success = subprocess.run(command, check=False).returncode == 0
+        success = run(COMPARE / script, *options)
         passed &= success
         return success
 

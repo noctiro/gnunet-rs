@@ -89,14 +89,16 @@ def simulator_runtime(files, app):
                        for path in containers if PurePosixPath(path).is_absolute()}
     tokens, states, peers, arguments = set(), set(), set(), set()
     for launch in app["launches"]:
-        (token, state, argument), _ = require(
-            "launch", "--console", instance, bundle, f"--gnunet-{profile.probe.value}-probe", remaining=3)
+        (stdout, stderr, target, app_id, option, token, state, argument), _ = require("launch", remaining=8)
+        if (not stdout.startswith("--stdout=") or not stderr.startswith("--stderr=")
+                or (target, app_id, option) != (instance, bundle, profile.probe.option)):
+            raise ValueError("Expected the original simulator application and probe")
         if token in tokens or PurePosixPath(state) not in expected_states:
             raise ValueError("Expected distinct simulator launch tokens and the original app state directory")
         tokens.add(token)
         states.add(state)
         arguments.add(argument)
-        text = files.read(Path(launch["receipt"]["path"])).decode("utf-8")
+        text = files.read(Path(launch["path"])).decode("utf-8")
         peer = profile.probe.validate(text, token)
         peers.add(peer)
         require("terminate", instance, bundle)
@@ -123,7 +125,7 @@ def native_runtime(files, app):
         raise ValueError("Native Apple host does not match the linked application profile")
     version(host["version"])
     listening, outbound = [
-        lifecycle_receipt(files.read(Path(launch["receipt"]["path"])).decode("utf-8"), outbound=stage == 1)
+        lifecycle_receipt(files.read(Path(launch["path"])).decode("utf-8"), outbound=stage == 1)
         for stage, launch in enumerate(app["launches"])
     ]
     if listening["token"] == outbound["token"]:

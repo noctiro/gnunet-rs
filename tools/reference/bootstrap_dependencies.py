@@ -12,10 +12,12 @@ import os
 from pathlib import Path
 import platform
 import shutil
-import subprocess
 import sys
 import tarfile
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from reference.build_process import run_build_command
 
 PACKAGES = (
     (
@@ -41,7 +43,8 @@ PACKAGES = (
 
 
 def digest(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    with Path(path).open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def unpack(path, target):
@@ -56,6 +59,9 @@ def unpack(path, target):
 
 
 def download(package, expected, urls, archive, run):
+    if not archive.is_symlink() and archive.is_file() and digest(archive) == expected:
+        return {"name": package, "archive_sha256": expected}
+    archive.unlink(missing_ok=True)
     for attempt, url in enumerate(urls, start=1):
         name = f"{package}-download-{attempt}"
         # GitHub's release CDN can return HTTP 618 for a rejected redirect.
@@ -68,9 +74,10 @@ def download(package, expected, urls, archive, run):
             continue
         observed = digest(archive)
         if observed != expected:
+            archive.unlink()
             raise ValueError("download checksum mismatch: " + package)
         return {"name": package, "url": url, "archive_sha256": observed}
-    raise ValueError(f"all download sources failed for {package}; see {archive.parent.parent}")
+    raise ValueError(f"all download sources failed for {package}")
 
 
 def executable(path):
@@ -80,7 +87,7 @@ def executable(path):
     return path
 
 
-def bootstrap(output, jobs, *, meson=None, ninja=None):
+def bootstrap(output, jobs, *, downloads=None, meson=None, ninja=None):
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     prefix, venv = output / "prefix", output / "venv"
@@ -93,14 +100,13 @@ def bootstrap(output, jobs, *, meson=None, ninja=None):
         log = output / (name + ".log")
         started = time.monotonic()
         with log.open("wb") as stream:
-            result = subprocess.run(command, cwd=cwd, stdout=stream, stderr=subprocess.STDOUT,
-                                    stdin=subprocess.DEVNULL, timeout=timeout)
+            exit_code = run_build_command(command, cwd=cwd, stdout=stream, timeout=timeout)
         row = {"name": name, "argv": [str(arg) for arg in command], "cwd": str(cwd) if cwd else None,
-               "exit_code": result.returncode, "elapsed_seconds": round(time.monotonic() - started, 6), "log": log.name, "log_sha256": digest(log)}
+               "exit_code": exit_code, "elapsed_seconds": round(time.monotonic() - started, 6), "log": log.name, "log_sha256": digest(log)}
         report["commands"].append(row)
-        if check and result.returncode:
+        if check and exit_code:
             raise ValueError("dependency command failed: " + name + "; see " + str(log))
-        return result.returncode
+        return exit_code
     try:
         if system not in ("Darwin", "Linux", "FreeBSD"):
             raise ValueError("the reference bootstrap supports macOS, Linux and FreeBSD")
@@ -129,8 +135,8 @@ def bootstrap(output, jobs, *, meson=None, ninja=None):
                 report[name] = str(path)
                 run(f"{name}-version", [str(path), "--version"], timeout=30)
 
-        downloads = output / "downloads"
-        downloads.mkdir()
+        downloads = output / "downloads" if downloads is None else downloads.resolve()
+        downloads.mkdir(parents=True, exist_ok=True)
         for package, expected, urls in PACKAGES:
             archive = downloads / (package + ".tar.gz")
             report["packages"].append(download(package, expected, urls, archive, run))
@@ -161,13 +167,14 @@ def bootstrap(output, jobs, *, meson=None, ninja=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path, help="new private build directory")
+    parser.add_argument("--downloads", type=Path, help="reuse SHA-256-verified source archives in this directory")
     parser.add_argument("--jobs", default=4, type=int)
     parser.add_argument("--meson", type=Path, help="existing native Meson executable; requires --ninja")
     parser.add_argument("--ninja", type=Path, help="existing native Ninja executable; requires --meson")
     args = parser.parse_args()
     if not 1 <= args.jobs <= 64:
         parser.error("--jobs must be 1..64")
-    return bootstrap(args.output, args.jobs, meson=args.meson, ninja=args.ninja)
+    return bootstrap(args.output, args.jobs, downloads=args.downloads, meson=args.meson, ninja=args.ninja)
 
 
 if __name__ == "__main__":

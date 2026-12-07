@@ -67,11 +67,11 @@ def build_inputs(output, report, origin):
     return participants, reference_inputs(output, report, participants, origin)
 
 
-def verify(output, report, origin, *, profile=PROFILE):
+def verify(output, report, origin, *, profile=PROFILE, require_images=True):
     try:
         unrelocated = run_header(report, BUILD_ORIGINS[origin], profile=profile)
         participants, libraries = build_inputs(output, report, origin)
-        images = RetainedLinuxImages(output)
+        images = RetainedLinuxImages(output) if require_images else None
         for direction in DIRECTIONS:
             directory = case_directory(direction, profile=profile)
             folder = output / directory
@@ -80,7 +80,7 @@ def verify(output, report, origin, *, profile=PROFILE):
                 return retained_bytes(folder, ref["path"], ref["sha256"], limit, "NAT case")
 
             observed = require_direction(read, report["directions"][direction], direction,
-                                         participants, unrelocated / directory, profile=profile)
+                                         participants, unrelocated / directory, profile=profile, require_images=require_images)
             for _, role, before, mappings in observed:
                 images.require_snapshot(before, participants[role])
                 verify_libraries(mappings, role.startswith("c_"), libraries)

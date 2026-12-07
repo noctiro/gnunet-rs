@@ -15,7 +15,7 @@ from reference.build_targets import BUILD_TYPES
 from rust_build.artifacts import CargoArtifacts, MAX_CARGO_LOG
 
 
-def optimized_rust_programs(output, targets, receipts, *, host, source):
+def optimized_rust_programs(targets, receipts, *, host, source):
     programs, reports, digests = {}, {}, {}
     for role, (kind, name, manifest) in targets.items():
         receipt = receipts[role].resolve(strict=True)
@@ -49,16 +49,10 @@ def optimized_rust_programs(output, targets, receipts, *, host, source):
         digests[program] = artifact["sha256"]
         digests[ROOT / manifest] = expected_target["manifest_sha256"]
 
-        retained = output / "rust-build" / role
-        retained.mkdir(parents=True)
         receipt_digest = hash_bytes(raw_receipt).hexdigest()
-        files = ((receipt, raw_receipt, receipt_digest), (log, raw_log, log_digest))
-        for path, raw, digest in files:
-            copy = retained / path.name
-            with copy.open("xb") as stream:
-                stream.write(raw)
-            digests[path] = digests[copy] = digest
-        reports[role] = {"path": (retained / receipt.name).relative_to(output).as_posix(), "sha256": receipt_digest}
+        digests[receipt] = receipt_digest
+        digests[log] = log_digest
+        reports[role] = {"receipt": receipt.name, "sha256": receipt_digest}
     return programs, reports, digests
 
 
@@ -69,13 +63,11 @@ def participants_for(programs, reference, digests):
     for role, path in programs.items():
         if not path.is_file() or not os.access(path, os.X_OK):
             raise ValueError(f"benchmark actor is not executable: {path}")
-        if path in digests:
-            digest = digests[path]
-        else:
-            digest = reference.digests[path] if path in reference.digests else sha256(path)
+        digest = digests.get(path, reference.digests.get(path))
+        if digest is None:
+            digest = digests[path] = sha256(path)
         if role.startswith("rust_") and digest in c_digests:
             raise ValueError(f"{role} matches a C executable")
-        digests[path] = digest
         participants[role] = {"path": str(path), "sha256": digest, "file_bytes": path.stat().st_size}
     return participants
 
@@ -118,8 +110,9 @@ class Inputs:
 
     @classmethod
     def load(cls, reference_path, profile, output, report, *, targets, receipts, extra=None, build_probe=None,
-             additional_reference_profiles=(), statistics_client=False):
-        reference = reference_actors(reference_path.resolve(strict=True), profile, additional_reference_profiles)
+             driver_build=None, additional_reference_profiles=(), statistics_client=False):
+        reference_path = reference_path.resolve(strict=True)
+        reference = reference_actors(reference_path, profile, additional_reference_profiles)
         build_type = reference_build_type(reference.receipt)
         if build_type != "release":
             raise ValueError("performance comparisons require the official C build with --build-type release "
@@ -133,25 +126,27 @@ class Inputs:
         if statistics_client:
             programs["c_statistics_client"] = reference.statistics["client"]
         source = workspace_source()
-        rust, reports, digests = optimized_rust_programs(output, targets, receipts, host=host, source=source)
+        rust, reports, digests = optimized_rust_programs(targets, receipts, host=host, source=source)
         programs.update(rust | (extra or {}))
-        retained = output / "reference-build.json"
-        with retained.open("xb") as stream:
-            stream.write(reference.raw)
-        digests[retained] = reference.receipt_identity()["sha256"]
         if build_probe is not None:
-            build, label = build_probe
-            driver = build(reference, output / label)
+            if driver_build is None:
+                driver = build_probe.build(reference, output / build_probe.program)
+                driver_build = driver.with_name("build-result.json")
+            receipt = driver_build.resolve(strict=True)
+            driver, probe_digests = build_probe.load_build(reference, receipt)
             programs["driver"] = driver
-            receipt = driver.parent / "build-result.json"
-            digests[receipt] = sha256(receipt)
-            report["driver_build"] = {"path": receipt.relative_to(output).as_posix(), "sha256": digests[receipt]}
+            digests.update(probe_digests)
+            report["driver_build"] = {"path": Path(os.path.relpath(receipt, output)).as_posix(),
+                                      "sha256": digests[receipt]}
+        elif driver_build is not None:
+            raise ValueError(f"{profile} does not use a C workload driver")
         participants = participants_for(programs, reference, digests)
-        verify_digests(reference.digests | digests)
+        # ReferenceBuild owns verification of the C reference files.
+        verify_digests(digests)
         clock = {"linux_cpu_ticks_per_second": ticks} if (ticks := linux_cpu_ticks()) else {}
         report.update(participants=participants, host=host, rust_source=source, upstream=reference.upstream,
                       resource_clock=clock,
-                      reference_build={"path": retained.name, "sha256": digests[retained],
+                      reference_build={"receipt": reference_path.name, "sha256": reference.receipt_identity()["sha256"],
                                        "kind": reference.receipt["kind"],
                                        "build_type": build_type,
                                        "profiles": [profile, *additional_reference_profiles]}, rust_build=reports)

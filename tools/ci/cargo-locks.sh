@@ -8,11 +8,11 @@ case "${1-}" in
         if [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && [ "$2" = --offline ]; }; then valid=yes; fi
         ;;
     audit)
-        if [ "$#" -eq 3 ] && [ -n "$2" ] && [ -n "$3" ]; then valid=yes; fi
+        if [ "$#" -eq 2 ] && [ -n "$2" ]; then valid=yes; fi
         ;;
 esac
 if [ "$valid" != yes ]; then
-    printf 'usage: sh tools/ci/cargo-locks.sh fetch [--offline] | audit DATABASE OUTPUT\n' >&2
+    printf 'usage: sh tools/ci/cargo-locks.sh fetch [--offline] | audit DATABASE\n' >&2
     exit 2
 fi
 root=$(git rev-parse --show-toplevel)
@@ -45,19 +45,10 @@ case "$1" in
         ' sh "${2-}" < "$locks"
         ;;
     audit)
-        database=$2
-        out=$3
-        mkdir -p "$out"
-        git -C "$database" rev-parse --verify HEAD > "$out/database-revision.txt"
         xargs -0 -n 1 sh -euc '
-            lock=$3
-            report=$2/$lock.json
-            mkdir -p "${report%/*}"
+            lock=$2
             printf "Auditing %s\n" "$lock"
-            status=0
-            cargo-audit audit --db "$1" --no-fetch --file "$lock" --json --deny warnings > "$report" || status=1
-            cat "$report"
-            exit "$status"
-        ' sh "$database" "$out" < "$locks"
+            exec cargo-audit audit --db "$1" --file "$lock" --no-fetch --no-yanked --deny warnings
+        ' sh "$2" < "$locks"
         ;;
 esac

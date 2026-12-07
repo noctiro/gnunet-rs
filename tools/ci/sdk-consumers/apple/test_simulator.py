@@ -1,6 +1,6 @@
 """Select an installed simulator using the archive's deployment target."""
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -10,7 +10,10 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from run_simulator import NoCompatibleSimulator, ensure_runtime, probe_simulators, select_simulators
+from run_simulator import (
+    NoCompatibleSimulator, Probe, RECEIPT_TIMEOUT, ensure_runtime, launch, probe_simulators, select_simulators,
+    simulator_device, simulator_workspace,
+)
 
 RUNTIME = "com.apple.CoreSimulator.SimRuntime."
 DEVICE = "com.apple.CoreSimulator.SimDeviceType."
@@ -120,6 +123,40 @@ class Selection(unittest.TestCase):
         ])
 
 
+class LaunchReceipt(unittest.TestCase):
+    def test_launch_requires_a_fresh_receipt_and_retires_the_app(self):
+        for publishes in [True, False]:
+            with self.subTest(publishes=publishes), TemporaryDirectory() as directory:
+                root = Path(directory)
+                log = io.StringIO()
+                commands = []
+
+                def simctl(_log, command, *args, timeout):
+                    commands.append(command)
+                    if command == "launch":
+                        self.assertEqual(args[:2], (
+                            f"--stdout={root / 'simulator-app-1.stdout.log'}",
+                            f"--stderr={root / 'simulator-app-1.stderr.log'}",
+                        ))
+                        if publishes:
+                            token = args[args.index("--gnunet-https-probe") + 1]
+                            (root / f"gnunet-https-{token}.json").write_text(json.dumps({
+                                "token": token, "ok": True,
+                            }), encoding="utf-8")
+
+                with (
+                    patch("run_simulator.run", side_effect=simctl),
+                    patch("run_simulator.time.monotonic", side_effect=[0, 1 if publishes else RECEIPT_TIMEOUT]),
+                ):
+                    if publishes:
+                        launch(log, root, (), "device", "app", root, Probe.HTTPS, "origin", 1)
+                    else:
+                        with self.assertRaisesRegex(TimeoutError, "did not publish a receipt"):
+                            launch(log, root, (), "device", "app", root, Probe.HTTPS, "origin", 1)
+                self.assertEqual(commands, ["launch", "terminate"])
+                self.assertEqual((root / "simulator-receipt-1.json").exists(), publishes)
+
+
 class DeviceReceipt(unittest.TestCase):
     def test_device_receipt_requires_successful_probe_in_each_platform(self):
         family, runtime_id, model = "iPad", RUNTIME + "iOS-27-0", DEVICE + "iPad-Air"
@@ -137,9 +174,9 @@ class DeviceReceipt(unittest.TestCase):
                 ):
                     if platform_name == "visionOS":
                         with self.assertRaisesRegex(RuntimeError, "simctl shutdown"):
-                            probe_simulators(root, output, root, platform_name)
+                            probe_simulators(root, output, root, platform_name, set())
                     else:
-                        probe_simulators(root, output, root, platform_name)
+                        probe_simulators(root, output, root, platform_name, set())
             self.assertEqual(json.loads((output / "ipad/device.json").read_text()), {
                 "schema": 1, "platform": "iOS", "family": family,
                 "runtime": runtime_id, "device_type": model, "peer": "a" * 64,
@@ -148,6 +185,30 @@ class DeviceReceipt(unittest.TestCase):
             self.assertTrue((output / "visionos/simulator.log").exists())
             self.assertTrue((output / "setup.log").exists())
             self.assertTrue((output / "setup-visionos.log").exists())
+
+
+class SimulatorRetirement(unittest.TestCase):
+    def test_failed_removal_preserves_original_probe_error_and_device_set(self):
+        with TemporaryDirectory() as directory:
+            scratch = Path(directory) / "private"
+            scratch.mkdir()
+            log = io.StringIO()
+            with (
+                patch("run_simulator.mkdtemp", return_value=str(scratch)),
+                patch("run_simulator.run", side_effect=[
+                    "8BF2F607-B8A3-4731-9862-EE32588FC654", "",
+                    subprocess.TimeoutExpired("delete", 120),
+                ]),
+                redirect_stderr(io.StringIO()) as stderr,
+                self.assertRaisesRegex(TimeoutError, "app install"),
+            ):
+                with simulator_workspace() as (root, pending):
+                    with simulator_device(log, (), "GNUnet visionOS", "model", "runtime", pending):
+                        (root / "Devices").mkdir()
+                        raise TimeoutError("app install timed out")
+            self.assertTrue((scratch / "Devices").is_dir())
+            self.assertIn("Simulator delete", log.getvalue())
+            self.assertIn(str(scratch), stderr.getvalue())
 
 
 class RuntimePreparation(unittest.TestCase):
