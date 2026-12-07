@@ -1,8 +1,6 @@
 //! Select and prepare one original channel output without consuming it on refusal.
 
-use super::{
-    Action, Address, Attempt, ChannelOwner, Emission, Pending, Phase, Prepared, SendState,
-};
+use super::{Action, Attempt, ChannelOwner, Emission, Pending, Phase, Prepared, SendState};
 use gnunet_types::{Error, MonoInstant};
 use gnunet_wire::official::{MessageHeader, cadet_peer::ChannelMessage};
 
@@ -26,9 +24,11 @@ impl<'id> NextOutput<'_, 'id, '_, '_> {
         self.owner.settle(attempt, Emission::Dropped, now)?;
         Ok(())
     }
-    pub(crate) const fn address(&self) -> Address {
+    #[cfg(feature = "peer-engine")]
+    pub(crate) const fn address(&self) -> super::Address {
         self.owner.address()
     }
+    #[cfg(feature = "peer-engine")]
     pub(crate) const fn time(&self) -> MonoInstant {
         self.owner.last_now
     }

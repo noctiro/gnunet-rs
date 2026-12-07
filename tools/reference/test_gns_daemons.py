@@ -13,6 +13,7 @@ from daemon_compare.gns_local_contract import (
     CHECKS, IMAGE_PHASES, PROFILE, RUST_LOG_TARGETS, STATISTICS_WATCH_BUILD, daemon_roles,
 )
 from daemon_compare.gns_publication import PublicationTrace, Replacement
+from daemon_compare.gns_query_output import lookup_answers
 from daemon_compare import gns_peer_contract as peer, namestore_wire as ns
 from daemon_compare.inputs import verify_digests
 from daemon_compare.processes import Harness
@@ -308,6 +309,27 @@ class GnsProfileTests(TestCase):
         with patch("gns_daemons.time.sleep"), self.assertRaises(TimeoutError):
             wait_for_cache(empty, (record,), max_attempts=2)
         self.assertEqual(empty.call_count, 2)
+
+    def test_gns_raw_output_accepts_only_official_cli_progress(self):
+        progress = b"|\rResolving... /\rResolving... -\rResolving... \\\rResolving... "
+        addresses = b"2001:db8::81\n192.0.2.81\n"
+        self.assertEqual(lookup_answers(progress + addresses, official_c=True), addresses)
+        self.assertEqual(lookup_answers(progress + addresses, official_c=False), progress + addresses)
+        self.assertEqual(lookup_answers(addresses + progress, official_c=True), addresses + progress)
+        cancelled = b"\nResolution cancelled after 2000 ms\n"
+        self.assertEqual(lookup_answers(progress * 5 + cancelled, official_c=True, exit_code=3), b"")
+        self.assertEqual(lookup_answers(progress + cancelled, official_c=True), cancelled)
+        self.assertEqual(lookup_answers(progress + addresses + cancelled, official_c=True, exit_code=3),
+                         addresses + cancelled)
+
+    def test_cache_wait_matches_every_record_at_a_mixed_label(self):
+        records = (("mixed", "A", "192.0.2.81"), ("mixed", "AAAA", "2001:db8::81"))
+        query = Mock(return_value=b"2001:db8::81\n192.0.2.81\n")
+        wait_for_cache(query, records)
+        query.assert_called_once_with("cache-mixed-1", "mixed", "ANY")
+        for answer in (b"192.0.2.81\n", b"2001:db8::81\n192.0.2.81\n192.0.2.81\n"):
+            with self.assertRaisesRegex(ValueError, "unexpected private GNS value"):
+                wait_for_cache(Mock(return_value=answer), records)
 
     def test_delegation_rejects_answer_from_the_wrong_child(self):
         children = (DelegatedZone("PKEY", "A" * 58, "192.0.2.1"),

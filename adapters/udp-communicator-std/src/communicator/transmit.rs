@@ -76,6 +76,18 @@ impl Communicator<'_> {
         cx: &mut Context<'_>,
         now: u64,
     ) -> Poll<Result<Activity, Failure>> {
+        self.transmit_with(cx, now, DatagramSocket::poll_send)
+    }
+
+    pub(super) fn transmit_with(
+        &mut self,
+        cx: &mut Context<'_>,
+        now: u64,
+        mut poll_send: impl FnMut(
+            &mut DatagramSocket,
+            &mut Context<'_>,
+        ) -> Poll<Result<crate::socket::Sent, SocketError>>,
+    ) -> Poll<Result<Activity, Failure>> {
         let mut round = self.completions.round_from(self.tx_cursor);
         while let Some(slot) = round.next(&self.completions) {
             let completion = self.completions.get(slot).ok_or(Error::Stale)?;
@@ -99,7 +111,7 @@ impl Communicator<'_> {
                 }
                 continue;
             }
-            let result = match native.poll_send(cx) {
+            let result = match poll_send(native, cx) {
                 Poll::Pending => continue,
                 Poll::Ready(result) => result,
             };

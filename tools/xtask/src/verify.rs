@@ -560,6 +560,8 @@ fn verify_stage(stage: Stage, recorder: &mut Recorder) -> CheckResult<()> {
             focused.and(run_with_arm_helper(recorder, [RUNTIME_STARTUP_TESTS]))
         }
         Stage::Test => {
+            // Policy fixtures inspect all targets with Cargo tree in offline mode.
+            recorder.command("cargo", &["fetch", "--locked"])?;
             let commands = commands(stage);
             run_with_arm_helper(recorder, commands.iter().map(Vec::as_slice))
         }

@@ -5,6 +5,8 @@ import re
 from typing import NamedTuple
 
 from reference.daemon_compare import gns_delegation_contract as delegation, gns_local_contract as local
+from reference.daemon_compare.configuration import configuration_bytes
+from reference.daemon_compare.gns_query_output import lookup_answers
 from reference.daemon_compare.sqlite_witness import MAGIC
 
 from campaign_artifacts import retained_bytes
@@ -78,7 +80,7 @@ def plan(direction, read, cache_attempts):
                 count += 1
                 if name != f"{prefix}-{count}":
                     raise ValueError("wrong order or missing original GNS cache lookup: " + prefix)
-                final = bool(read(name))
+                final = bool(lookup_answers(read(name), official_c=service == "c"))
                 calls.append(query(name, service, "service", authority, label, kind, answer if final else None))
                 if final:
                     break
@@ -149,7 +151,7 @@ def require_result(directory, direction, row, report, images):
                                                      rust_helper=helper)
     for role, ref in configs.items():
         raw = retained_bytes(directory, ref["path"], ref["sha256"], 16 * 1024, "GNS delegation configuration")
-        if raw != local.configuration_bytes(expected[role]):
+        if raw != configuration_bytes(expected[role]):
             raise ValueError("changed private GNS delegation configuration: " + role)
 
     transcripts = {}
@@ -194,5 +196,5 @@ def require_result(directory, direction, row, report, images):
                 if before != after or before["argv"] != argv:
                     raise ValueError("changed private GNS delegation daemon image: " + name)
                 images.require_snapshot(before, participant)
-        elif answer is not None and transcripts[name] != answer:
+        elif answer is not None and lookup_answers(transcripts[name], official_c=actor == "c_client") != answer:
             raise ValueError("wrong exact private GNS delegation answer: " + name)

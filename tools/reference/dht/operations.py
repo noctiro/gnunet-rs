@@ -141,10 +141,13 @@ def peer_lookup_after_restart(initiator, advertised, publisher, requester, resta
 
         with requester.monitor() as destination_monitor:
             destination_marker = new_key()
-            destination_attempts = monitored_miss(requester, requester, destination_monitor, destination_marker)
             # As in the original comparison, only Rust publishes a dialable URL.
             hello = restarted if requester is advertised else advertised.hello(ipv4_endpoint=True)
             offer = initiator.harness.command_logs("reoffer-peer-hello", [*initiator.argv("hello"), hello.url])
+            # When Rust restarts, C reuses the DHTU target for its unchanged
+            # address. A fresh C GET makes it send to Rust and restores the
+            # return route without republishing the original block.
+            destination_attempts = monitored_miss(initiator, requester, destination_monitor, destination_marker)
             query_attempts, hit = block.observe(requester, "peer-result-exact-block", present=True)
             observe_after_gets(
                 publisher, source_monitor, "peer-result-remote-get", lambda index: test_get_line(index, block.key),

@@ -49,7 +49,7 @@ runs:
       with:
         release: ${{ inputs.release }}
         arch: ${{ inputs.arch }}
-        # A single FS test compiler can exhaust a 6 GiB guest.
+        # Bound guest RAM below the hosted runner's RAM.
         mem: 10240
         cpu: 2
         sync: rsync
@@ -76,6 +76,14 @@ runs:
           fi
           kldload -n netlink
           pw useradd -n ci -m -s /bin/sh
+          if [ "$GNUNET_FREEBSD_WORKLOAD" = native ]; then
+            # The FS test compiler can exhaust the image's 1 GiB swap.
+            # The disposable VM owns this backing file and device until teardown.
+            swap_file=$(mktemp /var/tmp/gnunet-ci-swap.XXXXXXXX)
+            dd if=/dev/zero of="$swap_file" bs=1m count=4096 status=none
+            swap_device=$(mdconfig -a -t vnode -f "$swap_file")
+            swapon "/dev/$swap_device"
+          fi
         run: sh tools/ci/freebsd/guest.sh
     - name: Require a successful guest workload
       shell: bash

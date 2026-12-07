@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import NamedTuple
 
+from .configuration import configuration_text, unix_service_options
+
 
 PROFILE = "namestore"
 CONFIG = "namestore.conf"
@@ -76,12 +78,8 @@ def configuration(runtime):
         "statistics": {"DISABLE": "YES"},
     }
     for service in EPOCHS[0]:
-        settings[service].update(
-            UNIXPATH=socket_file(runtime, service), PORT=0, START_ON_DEMAND="NO",
-            UNIX_MATCH_UID="YES", UNIX_MATCH_GID="NO",
-        )
-    return "".join(f"[{section}]\n" + "".join(f"{key} = {value}\n" for key, value in entries.items()) + "\n"
-                   for section, entries in settings.items())
+        settings[service].update(unix_service_options(socket_file(runtime, service)))
+    return configuration_text(settings)
 
 
 def arguments(command):

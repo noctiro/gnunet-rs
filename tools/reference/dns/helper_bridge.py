@@ -2,13 +2,20 @@
 import os
 from pathlib import Path
 import select
+import signal
 import socket
 import sys
+
+
+def stop(_signal, _frame):
+    raise SystemExit(0)
 
 
 if __name__ == "__main__":
     if len(sys.argv) != 7 or sys.argv[6] != "1":
         raise SystemExit("the DNS test bridge requires SKIP_ROUTING_SETUP=YES")
+    # Match the normal helper's clean exit when the service requests shutdown.
+    signal.signal(signal.SIGTERM, stop)
     with socket.socket(socket.AF_UNIX) as driver:
         driver.connect(str(Path(__file__).with_name("helper.sock")))
         while True:

@@ -1,4 +1,4 @@
-//! Actual native send refusal and independent healthy loopback transmission.
+//! Send failures at the native boundary and independent loopback transmission.
 use super::*;
 
 #[tokio::test(flavor = "current_thread")]
@@ -61,38 +61,35 @@ async fn sequential_send_results_reuse_storage_after_partial_ipc_writes() -> Tes
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn native_destination_failure_keeps_the_shared_socket_and_other_endpoint() -> Test {
-    tokio::time::timeout(Duration::from_secs(5), native_failure()).await?
+async fn native_discovery_refusal_releases_the_datagram() -> Test {
+    tokio::time::timeout(Duration::from_secs(5), discovery_refusal()).await?
 }
-async fn native_failure() -> Test {
-    let scratch = Scratch::new()?;
+async fn discovery_refusal() -> Test {
     let local = Identity::from_seed([3; 32]);
-    let bad = Identity::from_seed([5; 32]);
-    let good = Identity::from_seed([7; 32]);
+    #[cfg(any(windows, target_os = "macos", target_os = "freebsd"))]
     let destination = UdpSocket::bind("127.0.0.1:0").await?;
-    let target = destination.local_addr()?;
     let socket = DatagramSocket::bind("127.0.0.1:0".parse()?, Default::default())?;
     #[cfg(any(windows, target_os = "macos", target_os = "freebsd"))]
     let options = socket.shared()?;
     #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-    let send_bytes = {
+    {
         // A buffer below one atomic datagram yields a native refusal.
         let native = socket2::SockRef::from(options.as_ref());
-        let bytes = native.send_buffer_size()?;
         native.set_send_buffer_size(1)?;
-        bytes
-    };
+    }
     #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-    let refused = target;
+    let refused = destination.local_addr()?;
     #[cfg(windows)]
-    let refused = SocketAddr::from((std::net::Ipv4Addr::BROADCAST, target.port()));
+    let refused = SocketAddr::from((
+        std::net::Ipv4Addr::BROADCAST,
+        destination.local_addr()?.port(),
+    ));
     #[cfg(not(any(windows, target_os = "macos", target_os = "freebsd")))]
     let refused: SocketAddr = "127.0.0.1:0".parse()?;
-    let (mut owner, mut service) = owner_on(&local, socket).await?;
+    let (mut owner, _service) = owner_on(&local, socket).await?;
     owner.enable_discovery(Default::default())?;
     owner.update_interfaces(&[])?;
     let original_socket = owner.sockets.defaults()[0].local_address();
-    let original_generation = owner.transport_generation();
     // Use the native discovery send with an opaque fixture packet on a socket
     // bound to loopback; the platform-specific refusal precedes transmission.
     let interface = crate::discovery::Interface {
@@ -139,35 +136,76 @@ async fn native_failure() -> Test {
     check(
         !owner.sockets.defaults()[0].has_pending_send()
             && owner.discovery.as_ref().ok_or(Error::Stale)?.pending[0].is_none(),
-    )?;
+    )
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn failed_datagram_send_keeps_the_shared_socket_and_other_endpoint() -> Test {
+    tokio::time::timeout(Duration::from_secs(5), queue_send_failure()).await?
+}
+
+async fn queue_send_failure() -> Test {
+    let scratch = Scratch::new()?;
+    let local = Identity::from_seed([3; 32]);
+    let bad = Identity::from_seed([5; 32]);
+    let good = Identity::from_seed([7; 32]);
+    let refused_destination = UdpSocket::bind("127.0.0.1:0").await?;
+    let refused = refused_destination.local_addr()?;
+    let destination = UdpSocket::bind("127.0.0.1:0").await?;
+    let target = destination.local_addr()?;
+    let (mut owner, mut service) = owner(&local).await?;
+    let original_socket = owner.sockets.defaults()[0].local_address();
+    let original_generation = owner.transport_generation();
     let mut journal = Journal::open(&scratch.0, local.peer(), 2)?;
     let failures = Cell::new(0usize);
     let sent = Cell::new(0usize);
     let stage = Cell::new("registration");
     let reject_entropy = Cell::new(false);
-    let driving = drive_observed(&mut owner, &local, &mut journal, &reject_entropy, |event| {
-        match event {
-            Activity::SendError {
-                socket,
-                peer,
-                target,
-                error,
-            } => {
-                check(
-                    socket == 0
-                        && peer == bad.peer()
-                        && target == refused
-                        && error.raw_os_error().is_some(),
-                )?;
-                #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-                socket2::SockRef::from(options.as_ref()).set_send_buffer_size(send_bytes)?;
-                failures.set(failures.get() + 1);
+    let driving = async {
+        loop {
+            let event = poll_fn(|cx| {
+                // Admit a valid queue, then deliver a destination-specific I/O
+                // refusal at the same boundary used by the native socket.
+                if owner.sockets.defaults()[0]
+                    .pending()
+                    .is_some_and(|(target, _)| target == refused)
+                {
+                    return owner.transmit_with(cx, 100, |_, _| {
+                        Poll::Ready(Err(SocketError::Io(
+                            io::ErrorKind::ConnectionRefused.into(),
+                        )))
+                    });
+                }
+                owner.poll_step(
+                    cx,
+                    &local,
+                    &mut journal,
+                    100,
+                    &mut Random(&reject_entropy),
+                    &mut |_| Ok(1),
+                )
+            })
+            .await?;
+            match event {
+                Activity::SendError {
+                    socket,
+                    peer,
+                    target,
+                    error,
+                } => {
+                    check(
+                        socket == 0
+                            && peer == bad.peer()
+                            && target == refused
+                            && error.kind() == io::ErrorKind::ConnectionRefused,
+                    )?;
+                    failures.set(failures.get() + 1);
+                }
+                Activity::NativeSent { .. } => sent.set(sent.get() + 1),
+                _ => {}
             }
-            Activity::NativeSent { .. } => sent.set(sent.get() + 1),
-            _ => {}
         }
-        Ok(())
-    });
+    };
     let scenario = async {
         check(matches!(
             Request::decode(&read_frame(&mut service).await?)?,
@@ -250,8 +288,6 @@ async fn native_failure() -> Test {
         )
         .into());
     }
-    #[cfg(any(windows, target_os = "macos", target_os = "freebsd"))]
-    drop(options);
     owner.close();
     Ok(())
 }

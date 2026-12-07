@@ -11,6 +11,8 @@ from arm_lifecycle_build import (
 )
 from reference.build_targets import OPTIONAL_ACTORS, PLUGIN_DIR, STATISTICS_LIBRARIES, STATISTICS_TARGETS, build_commands
 from reference.daemon_compare import gns_local_contract as local
+from reference.daemon_compare.configuration import configuration_bytes
+from reference.daemon_compare.gns_query_output import lookup_answers
 from reference.layout import CONFIG_HEADER, UTIL_LIBRARY
 from resolver_forward_hosts import absolute, check_images, successful
 from statistics_watch_initial import Artifacts, REVISION, bounded, check_reference, decode, require, sha
@@ -229,7 +231,7 @@ def require_runtime(artifacts, report, row, direction, staged):
                                                      rust_helper=absolute(participants["rust_helper"]["path"]))
     for key, configuration in configs.items():
         raw = artifacts.observed(direction_ref(direction, configuration))
-        require(raw == local.configuration_bytes(expected[key]), "private GNS configuration differs: " + key)
+        require(raw == configuration_bytes(expected[key]), "private GNS configuration differs: " + key)
     stdout_refs = {command["name"]: direction_ref(direction, command_log(command, index, "stdout"))
                    for index, command in enumerate(commands, 1) if command["one_shot"]}
 
@@ -248,7 +250,8 @@ def require_runtime(artifacts, report, row, direction, staged):
             actor, key, args = roles[name], {"arm": "arm", "client-arm": "client_arm"}.get(name, "service"), []
         else:
             actor, key, args, answer = arguments[name]
-            require(answer is None or stdout(name) == answer, "wrong original GNS answer: " + name)
+            require(answer is None or lookup_answers(stdout(name), official_c=actor == "c_client") == answer,
+                    "wrong original GNS answer: " + name)
         used.add(actor)
         config = configs[key]
         participant = participants[actor]

@@ -8,7 +8,8 @@ from pathlib import Path
 import re
 import shlex
 
-from reference.daemon_compare.identity import parse_peer_line, unix_service_options
+from reference.daemon_compare.configuration import unix_service_options
+from reference.daemon_compare.identity import parse_peer_line
 from reference.layout import CONFIG_HEADER, LIBEXEC, PUBLIC_CONFIG_HEADER, UTIL_LIBRARY
 from resolver_forward_hosts import absolute, check_images, successful
 from statistics_watch_initial import (

@@ -1,10 +1,10 @@
 use super::*;
 use gnunet_native::filesystem::Directory;
-use gnunet_test_fixtures::{TempDir, private_directory};
+use gnunet_test_fixtures::{PrivateDirectory, private_directory};
 use std::{ffi::OsStr, fs, path::Path};
 
 struct Scratch {
-    _root: TempDir,
+    _root: PrivateDirectory,
     path: PathBuf,
 }
 

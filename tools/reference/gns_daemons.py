@@ -19,15 +19,17 @@ from reference.build_targets import OPTIONAL_ACTORS
 from daemon_compare import gns_delegation_contract as delegation_case, namestore_wire as ns
 from daemon_compare.build_logs import MAX_CARGO_LOG, bind_build_logs
 from daemon_compare.cases import comparison_case, comparison_main
+from daemon_compare.configuration import configuration_bytes
 from daemon_compare.frame_relay import UnixFrameRelay
 from daemon_compare.gns_local_contract import (
     CONFIGURATIONS, DIRECTIONS, IMAGE_PHASES, PROFILE, RECORD_LIFETIME, RECORD_LIFETIME_US, RECORDS,
     REFERENCE_PROFILE, RESOLUTION_SERVICES, RUNTIME_PREFIX, RUST_LOG_TARGETS, SERVICE_ORDER,
-    STATISTICS_WATCH_BUILD, ZONE, configuration_bytes, daemon_roles, endpoint, local_configuration_sections,
+    STATISTICS_WATCH_BUILD, ZONE, daemon_roles, endpoint, local_configuration_sections,
     namecache_database,
 )
 from daemon_compare.gns_peer import PeerTrace, Round
 from daemon_compare.gns_publication import PublicationTrace, Replacement
+from daemon_compare.gns_query_output import MAX_LOOKUP_OUTPUT, lookup_answers
 from daemon_compare.inputs import ROOT, ReferenceBuild, verify_digests
 from daemon_compare.network import require_private_network
 from daemon_compare.profiles import GNS_PEER_CASES
@@ -54,6 +56,7 @@ MAX_COMPILER_INFO = 16 * 1024
 class Programs:
     binaries: dict[str, Path]
     loader: dict[str, str]
+    official_c: bool
 
 
 @dataclass(frozen=True)
@@ -209,21 +212,28 @@ def exact_private_records(stdout, records=RECORDS, *, zone=ZONE):
 def lookup(harness, name, programs, config, env, authority, label, record_type, *,
            duration="3 s", timeout=5, expected=0):
     binary = programs.binaries["client"]
-    return harness.command_logs(name, [binary, "-c", config, "-L", "ERROR", "--raw",
+    logs = harness.command_logs(name, [binary, "-c", config, "-L", "ERROR", "--raw",
                                        "-T", duration, "-u", f"{label}.{authority}", "-t", record_type],
                                 expected=expected, timeout=timeout, env=env)
+    return lookup_answers(read_bounded(logs.stdout, MAX_LOOKUP_OUTPUT), official_c=programs.official_c,
+                          exit_code=expected)
 
 
 def wait_for_cache(query, records, *, timeout=15, max_attempts=None):
-    """The same-side ego lookup requests NO_DHT for a single label."""
-    deadline = time.monotonic() + timeout
+    """Read an exact record set for each local label using the same-side ego."""
+    groups = {}
     for label, kind, value in records:
-        expected = (value + "\n").encode("ascii")
+        groups.setdefault(label, []).append((kind, value))
+    deadline = time.monotonic() + timeout
+    for label, group in groups.items():
+        # Lookup types guide resolution but do not filter the returned set.
+        kind = group[0][0] if len(group) == 1 else "ANY"
+        expected = sorted((value + "\n").encode("ascii") for _, value in group)
         attempt = 0
         while time.monotonic() < deadline and (max_attempts is None or attempt < max_attempts):
             attempt += 1
             observed = query(f"cache-{label}-{attempt}", label, kind)
-            if observed == expected:
+            if sorted(observed.splitlines(keepends=True)) == expected:
                 break
             if observed:
                 raise ValueError(f"unexpected private GNS value for {label} ({kind})")
@@ -503,17 +513,16 @@ def compare_direction(output, row, client, service, *, direction, rust_helper, l
             gns = start("gns", service, "service", configs.resolver, service_env)[1]["process"]
 
             def local(name, authority, label, kind):
-                logs = lookup(harness, name, service, configs.service, service_env, authority, label, kind)
-                return read_bounded(logs.stdout, 128)
+                return lookup(harness, name, service, configs.service, service_env, authority, label, kind)
 
             def probe(name, label, kind):
                 return local(name, ZONE, label, kind)
 
             def opposing(name, authority, label, kind):
-                logs = lookup(harness, name, client, configs.client, client_env, authority, label, kind)
+                answers = lookup(harness, name, client, configs.client, client_env, authority, label, kind)
                 if local_profile:
                     harness.check(name + "-original-gns-alive", gns.poll() is None, {"pid": gns.pid})
-                return read_bounded(logs.stdout, 128)
+                return answers
 
             if not delegation_only:
                 wait_for_cache(probe, RECORDS)
@@ -565,9 +574,8 @@ def compare_direction(output, row, client, service, *, direction, rust_helper, l
                 start("gns-public", service, "service", configs.public_resolver, service_env)
 
                 def read_public(name, label):
-                    logs = lookup(harness, name + "-public", client, configs.public_lookup, client_env,
+                    return lookup(harness, name + "-public", client, configs.public_lookup, client_env,
                                   zone_key, label, "ANY")
-                    return read_bounded(logs.stdout, 128)
 
                 check_public_projection(harness, trace, replacement.name, replacement, NEW_REPLACEMENT,
                                         lambda: read_public(replacement.name, REPLACEMENT_LABEL))
@@ -645,9 +653,8 @@ class GnsPeer:
         return UnixFrameRelay(self.relay_path, self.runtime / "dht.sock", observe, connected=connected)
 
     def query(self, name, authority, kind="ANY", *, config=None, **bounds):
-        logs = lookup(self.harness, name, self.programs, config or self.configs.service,
+        return lookup(self.harness, name, self.programs, config or self.configs.service,
                       self.environment, authority, peer_contract.LABEL, kind, **bounds)
-        return read_bounded(logs.stdout, 128)
 
 
 def peer_node(harness, base, name, programs, port, rust_helper):
@@ -689,7 +696,7 @@ def compare_peer_publication(output, row, source, rust, official, rust_helper, *
             with (publisher.daemon("zonemaster", "zonemaster", config=publisher.configs.publisher).running("source-publisher"),
                   publisher.daemon("service", "gns").running("source-gns")):
                 trace.wait("the original publisher PUT", lambda: trace.published is not None)
-                wait_for_cache(lambda name, _label, kind: publisher.query(f"{name}-{kind}", ZONE, kind),
+                wait_for_cache(lambda name, _label, kind: publisher.query(name, ZONE, kind),
                                tuple((peer_contract.LABEL, record.kind, record.value) for record in PEER_RECORDS))
                 local = publisher.query("peer-source-local", ZONE).splitlines(keepends=True)
                 harness.check("peer-source-exact-local", sorted(local) == sorted(peer_answers(PEER_RECORDS)))
@@ -831,8 +838,10 @@ def run(args, report):
     local_profile = args.comparison_profile if args.comparison_profile in (PROFILE, delegation_case.PROFILE) else None
     reference = ReferenceBuild.load(args.reference, REFERENCE_PROFILE, expected_origin=args.expect_origin)
     rust = Programs({role: getattr(args, "rust_" + role.replace("-", "_")).resolve(strict=True)
-                     for role in reference.executables} | {"statistics": args.rust_statistics.resolve(strict=True)}, {})
-    official = Programs(reference.executables | {"statistics": reference.statistics["service"]}, reference.environment)
+                     for role in reference.executables} | {"statistics": args.rust_statistics.resolve(strict=True)},
+                    {}, official_c=False)
+    official = Programs(reference.executables | {"statistics": reference.statistics["service"]},
+                        reference.environment, official_c=True)
     participants = {f"{implementation}_{role.replace('-', '_')}": binary
                     for implementation, programs in (("c", official), ("rust", rust))
                     for role, binary in programs.binaries.items()}

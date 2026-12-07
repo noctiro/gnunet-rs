@@ -4457,6 +4457,7 @@ pub(super) const POLICIES: &[Policy] = &[
         name: "gnunet-test-fixtures",
         directory: "tests/native-fixtures",
         dependencies: &[
+            "gnunet-native",
             "gnunet-service-runtime",
             "gnunet-types",
             "tempfile",

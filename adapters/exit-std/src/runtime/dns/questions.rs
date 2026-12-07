@@ -52,7 +52,8 @@ impl Questions {
             let mut arena = Arena::new(&mut scratch);
             let q = reader.query_borrowed(&mut arena)?;
             let prefix = if expanded.is_empty() {
-                if arena.used() == 0 {
+                // A pointer-only name can borrow its target without arena storage.
+                if wire[start..reader.position()].starts_with(q.name.wire()) {
                     continue;
                 }
                 // A compression pointer makes these question bytes dependent

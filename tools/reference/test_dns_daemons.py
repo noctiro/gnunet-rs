@@ -1,9 +1,15 @@
 """Check correlation and bounded observation at the DNS helper pipe boundary."""
 from io import BytesIO
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock
 
-from dns_daemons import FIRST_ID, observe_reply, query_frame, reply_id
+from dns_daemons import FIRST_ID, HELPER_SOURCE, observe_reply, query_frame, reply_id
 
 
 REPLY = bytes.fromhex("005200d600000800 4500004a000000004011f663c0000235c000020a"
@@ -12,6 +18,28 @@ REPLY = bytes.fromhex("005200d600000800 4500004a000000004011f663c0000235c000020a
 
 
 class DnsHelperReply(unittest.TestCase):
+    def test_bridge_closes_its_socket_and_exits_on_requested_shutdown(self):
+        with TemporaryDirectory(prefix="gn-dns-", dir="/tmp") as directory:
+            runtime = Path(directory)
+            helper = runtime / "helper"
+            shutil.copyfile(HELPER_SOURCE, helper)
+            with socket.socket(socket.AF_UNIX) as listener:
+                listener.bind(str(runtime / "helper.sock"))
+                listener.listen(1)
+                listener.settimeout(5)
+                with subprocess.Popen([sys.executable, helper, *["unused"] * 5, "1"],
+                                      stdin=subprocess.PIPE) as child:
+                    try:
+                        peer, _ = listener.accept()
+                        with peer:
+                            child.terminate()
+                            self.assertEqual(child.wait(timeout=5), 0)
+                            peer.settimeout(5)
+                            self.assertEqual(peer.recv(1), b"")
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
+
     def test_requires_an_emitted_id_reversed_tuple_and_complete_positive_reply(self):
         self.assertEqual(reply_id(REPLY, 1), FIRST_ID)
         with self.assertRaisesRegex(ValueError, "does not match an injected query"):

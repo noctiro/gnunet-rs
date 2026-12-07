@@ -201,6 +201,11 @@ Open behavior gaps and blockers against the
   The upstream DNS test calls the redirector by name with `-4`, which reaches
   the monitor. CLI comparison requires the correct C target and installation;
   C client IPC can be checked independently with `libgnunetdns`.
+- **PEERSTORE monitor disconnect (upstream C).** The `v0.29.1` service can
+  crash while releasing the last monitor. Rust-to-C reads after monitor
+  closure and clean restart qualification require C to fix monitor-list
+  traversal during disconnect.
+  [C disconnect handling](https://git.gnunet.org/gnunet/gnunet/file/src/service/peerstore/gnunet-service-peerstore.c.html#l1208)
 - **NAMESTORE apex nicknames (upstream C).** C drops ordinary apex NICK records
   before persistence and from apex reads. Supplemental copies at other labels
   rewrite the original flags and expiration.

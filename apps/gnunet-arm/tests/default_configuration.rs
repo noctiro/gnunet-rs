@@ -1,22 +1,26 @@
-//! Run the normal command with the user's default configuration as the only entry point.
+//! Load the installed defaults and the user's default configuration.
 use std::{fs, io, process::Command};
 
 #[test]
-fn info_uses_home_configuration_without_an_xdg_override() -> io::Result<()> {
+fn info_uses_installed_defaults_and_home_configuration() -> io::Result<()> {
     let home = gnunet_test_fixtures::private_directory()?;
     let config = home.path().join(".config");
-    let defaults = home.path().join("defaults");
+    let defaults = home.path().join("share/gnunet/config.d");
     fs::create_dir(&config)?;
-    fs::create_dir(&defaults)?;
+    fs::create_dir_all(&defaults)?;
+    fs::write(
+        defaults.join("paths.conf"),
+        b"[PATHS]\nGNUNET_HOME = $HOME\n",
+    )?;
     fs::write(
         config.join("gnunet.conf"),
-        b"[PATHS]\nGNUNET_HOME = $HOME\n[arm]\nUNIXPATH = $HOME/missing.sock\n",
+        b"[arm]\nUNIXPATH = $HOME/missing.sock\n",
     )?;
     let result = Command::new(env!("CARGO_BIN_EXE_gnunet-arm"))
         .current_dir(home.path())
         .env("HOME", home.path())
         .env("GNUNET_PREFIX", home.path())
-        .env("GNUNET_BASE_CONFIG", defaults)
+        .env_remove("GNUNET_BASE_CONFIG")
         .env("LC_ALL", "C")
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("GNUNET_ARGS")

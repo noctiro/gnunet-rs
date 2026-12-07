@@ -12,6 +12,7 @@ import build_namecache_client
 from build_api_probe import ApiProbe
 from core_daemons import write_config as core_config
 from daemon_compare import namecache_contract, namestore_contract, nat_contract, peerstore_contract
+from daemon_compare.configuration import configuration_text, unix_service_options
 from daemon_compare.datastore_contract import configuration as datastore_config
 from daemon_compare.dns_fixture import NAMESERVER, RESOLV, require_private_dns
 from daemon_compare.identity import create_peer_key, read_peer, write_peer_config, write_peer_key
@@ -436,24 +437,14 @@ def resolver(root):
 
 def identity(root):
     path, endpoint = root / "identity.conf", root / "identity.sock"
-    path.write_text(f"""[PATHS]
-GNUNET_HOME = {root}
-GNUNET_USER_RUNTIME_DIR = {root}
-
-[identity]
-UNIXPATH = {endpoint}
-PORT = 0
-START_ON_DEMAND = NO
-UNIX_MATCH_UID = YES
-EGODIR = {root / 'c-egos'}
-SUBSYSTEM_CFG = {root / 'c-identity.conf'}
-
-[identity-rust]
-DIRECTORY = {root / 'rust-egos'}
-
-[statistics]
-DISABLE = YES
-""", encoding="utf-8")
+    settings = {
+        "PATHS": {"GNUNET_HOME": root, "GNUNET_USER_RUNTIME_DIR": root},
+        "identity": unix_service_options(endpoint) | {"EGODIR": root / "c-egos",
+                                                       "SUBSYSTEM_CFG": root / "c-identity.conf"},
+        "identity-rust": {"DIRECTORY": root / "rust-egos"},
+        "statistics": {"DISABLE": "YES"},
+    }
+    path.write_text(configuration_text(settings), encoding="utf-8")
     return Configuration(path, endpoint)
 
 

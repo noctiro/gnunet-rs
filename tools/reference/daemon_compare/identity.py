@@ -4,12 +4,7 @@ import os
 import secrets
 
 from .base32 import GNUNET_BASE32, TO_RFC4648
-
-
-def unix_service_options(path):
-    # The official C client reads HOSTNAME even when port zero disables TCP.
-    return {"UNIXPATH": path, "PORT": 0, "HOSTNAME": "localhost", "START_ON_DEMAND": "NO",
-            "UNIX_MATCH_UID": "YES", "UNIX_MATCH_GID": "NO"}
+from .configuration import configuration_text, unix_service_options
 
 
 def write_peer_config(config, runtime, key, services, extra=None):
@@ -20,12 +15,7 @@ def write_peer_config(config, runtime, key, services, extra=None):
         sections[name] = unix_service_options(runtime / (name + ".sock"))
     for name, values in (extra or {}).items():
         sections.setdefault(name, {}).update(values)
-    with config.open("w", encoding="utf-8") as stream:
-        for name, settings in sections.items():
-            stream.write(f"[{name}]\n")
-            for option, value in settings.items():
-                stream.write(f"{option} = {value}\n")
-            stream.write("\n")
+    config.write_text(configuration_text(sections), encoding="utf-8")
 
 
 def create_peer_key(path):

@@ -68,31 +68,27 @@ impl Plan {
     }
 
     pub(super) fn resolve(cargo: &OsStr, root: &Path, target: &Target) -> Result<Self> {
-        Self::desktop(root, &package_metadata(cargo, root)?, target)
+        Self::desktop(&package_metadata(cargo, root)?, target)
     }
 
-    fn desktop(root: &Path, metadata: &Value, target: &Target) -> Result<Self> {
+    fn desktop(metadata: &Value, target: &Target) -> Result<Self> {
         crate::profiles::cli::validate_declarations(metadata)?;
         Self::from_metadata(
-            root,
             metadata,
             catalog::packages(target).flat_map(|rule| rule.builds(target)),
         )
     }
 
     pub(super) fn resolve_image(cargo: &OsStr, root: &Path, helpers: NatHelpers) -> Result<Self> {
-        Self::from_metadata(
-            root,
-            &package_metadata(cargo, root)?,
-            image_selections(helpers),
-        )
+        Self::from_metadata(&package_metadata(cargo, root)?, image_selections(helpers))
     }
 
     fn from_metadata(
-        root: &Path,
         metadata: &Value,
         selections: impl IntoIterator<Item = Selection>,
     ) -> Result<Self> {
+        // Cargo reports both paths in the same form; Windows callers can use a verbatim root.
+        let root = Path::new(text(metadata, "workspace_root")?);
         let reported = metadata["packages"]
             .as_array()
             .ok_or("Cargo metadata has no packages")?;

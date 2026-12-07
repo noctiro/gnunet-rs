@@ -189,10 +189,10 @@ def direct_peer_fixture(output, row, participants):
         requester_get = get_line(0, requester_marker)
         response = block_line("RESPONSE #1", block, data)
         destination = requester.monitor(requester_get, response)
-        requester.lookup("empty-query", requester_marker)
-        requester.watch("observed-get", requester_get)
         advertised, url = (after, url) if requester is rust else rust.hello()
         offer = c.offer("reoffer-peer-hello", url)
+        c.lookup("empty-query", requester_marker)
+        requester.watch("observed-get", requester_get)
         hit = requester.lookup("peer-result-exact-block", block, data)
         publisher.watch("peer-result-monitor-notification", remote_get,
                         get_line(1, source_marker), get_line(1, requester_marker))

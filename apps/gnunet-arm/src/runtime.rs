@@ -201,14 +201,15 @@ pub fn configuration(options: &Options) -> Result<Configuration> {
 /// Load the same configuration with the parser's original locale case context.
 /// No locale transition, native source acquisition or clock is created here.
 pub fn configuration_with_locale(options: &Options, locale: &Locale) -> Result<Configuration> {
-    let mut config = Configuration::default();
+    let project = Arc::new(ProjectData::default());
+    let mut config = Configuration::create(Arc::clone(&project), Default::default())?;
     if let Some(context) = locale.case_context() {
         config.set_case_context(context);
     }
     let path = if let Some(value) = &options.config {
         Some(config.expand_filename(value, &ProcessEnvironment)?)
     } else {
-        ProjectData::default().default_filename(&ProcessEnvironment)?
+        project.default_filename(&ProcessEnvironment)?
     };
     if let Some(path) = &path
         && !config.test_file(path, false, &ProcessEnvironment, None)?

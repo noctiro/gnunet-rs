@@ -5,7 +5,8 @@ import re
 import socket
 from urllib.parse import parse_qsl
 
-from .identity import GNUNET_BASE32, parse_peer_line, unix_service_options
+from .configuration import unix_service_options
+from .identity import GNUNET_BASE32, parse_peer_line
 
 
 class Transport(StrEnum):

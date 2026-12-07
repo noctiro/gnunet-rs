@@ -151,7 +151,7 @@ fn forwarding(package: &Value) -> CheckResult<Forwarded<'_>> {
             let name = selection.as_str().ok_or("invalid feature selection")?;
             if let Some((alias, requested)) = name.split_once('/') {
                 by_alias
-                    .entry(alias.strip_suffix('?').unwrap_or(alias))
+                    .entry(alias.trim_suffix('?'))
                     .or_default()
                     .entry(local.as_str())
                     .or_default()

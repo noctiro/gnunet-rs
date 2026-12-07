@@ -12,6 +12,7 @@ from reference.daemon_compare.gns_peer_contract import (
     DHT_CLIENT_CONFIG, GNS_PEER_CASES, IMAGE_PHASES, LABEL, PRIVATE_ADDRESS, PUBLIC_ADDRESS,
     PUBLIC_RESOLVER_CONFIG, RELAY_SOCKET, WITNESS_FILENAME, daemon_roles,
 )
+from reference.daemon_compare.gns_query_output import MAX_LOOKUP_OUTPUT, lookup_answers
 
 from campaign_artifacts import retained_bytes
 
@@ -285,7 +286,8 @@ def require_gns_peer_result(directory, case, row, checks, participants, *, image
     def lookup(name, side, domain, duration, *, expected=0):
         args = ("--raw", "-T", duration, "-u", f"{LABEL}.{domain}", "-t", "ANY")
         index, log = commands.command(name, side, "client", args, exit_code=expected)
-        return index, commands.stdout(log, 128)
+        return index, lookup_answers(commands.stdout(log, MAX_LOOKUP_OUTPUT), official_c=side == "c",
+                                     exit_code=expected)
 
     local, local_answer = lookup("peer-source-local", source, ZONE, "3 s")
     isolated, isolated_answer = lookup("peer-isolated", reader, authority, "2 s", expected=3)

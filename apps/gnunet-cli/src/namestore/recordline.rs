@@ -1168,7 +1168,7 @@ mod tests {
         };
         let mut wire = [0; 128];
         let len = gnsrecord::serialize(&[address, lossy], &mut wire)?;
-        let error = export_group(
+        let Err(error) = export_group(
             &mut buffers,
             b"lossy",
             b"zone",
@@ -1176,8 +1176,9 @@ mod tests {
             &settings,
             &mut failure,
             &mut output,
-        )
-        .expect_err("a value with an unrepresentable tail must fail before any output");
+        ) else {
+            return Err("a value with an unrepresentable tail must fail before any output".into());
+        };
         assert_eq!(
             error.to_string(),
             "record-line text cannot preserve the original binary value"

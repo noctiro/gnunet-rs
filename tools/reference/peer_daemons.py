@@ -151,7 +151,7 @@ def compare(output, row, transport, family, dialer, reference, rust, programs, c
             rust_node, rust_config, rust_identity, ready, rust_sockets = start_rust(
                 harness, roots["rust"], output, family, rust, environments["rust"], transport=transport)
             c_node, c_config = start_c(harness, roots["c"], output, family, reference, programs, environments["c"],
-                                        transport=transport)
+                                        transport=transport, trace_validation=True)
             nodes = {"c": c_node, "rust": rust_node}
             row["configurations"] = {"c": c_config, "rust": rust_config}
             for node in nodes.values():

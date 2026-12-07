@@ -4759,6 +4759,10 @@
           "path": "tools/reference/daemon_compare/base32.py"
         },
         {
+          "module": "reference.daemon_compare.configuration",
+          "path": "tools/reference/daemon_compare/configuration.py"
+        },
+        {
           "module": "reference.daemon_compare.identity",
           "path": "tools/reference/daemon_compare/identity.py"
         }
@@ -4854,6 +4858,10 @@
         {
           "module": "reference.daemon_compare.base32",
           "path": "tools/reference/daemon_compare/base32.py"
+        },
+        {
+          "module": "reference.daemon_compare.configuration",
+          "path": "tools/reference/daemon_compare/configuration.py"
         },
         {
           "module": "reference.daemon_compare.identity",
@@ -4980,6 +4988,10 @@
           "path": "tools/reference/layout.py"
         },
         {
+          "module": "reference.daemon_compare.configuration",
+          "path": "tools/reference/daemon_compare/configuration.py"
+        },
+        {
           "module": "reference.daemon_compare.namestore_contract",
           "path": "tools/reference/daemon_compare/namestore_contract.py"
         },
@@ -5021,6 +5033,14 @@
         {
           "module": "arm_lifecycle_build",
           "path": "tools/external-contracts/arm_lifecycle_build.py"
+        },
+        {
+          "module": "reference.daemon_compare.configuration",
+          "path": "tools/reference/daemon_compare/configuration.py"
+        },
+        {
+          "module": "reference.daemon_compare.gns_query_output",
+          "path": "tools/reference/daemon_compare/gns_query_output.py"
         },
         {
           "module": "reference.daemon_compare.gns_local_contract",
@@ -5177,6 +5197,14 @@
         {
           "module": "arm_lifecycle_build",
           "path": "tools/external-contracts/arm_lifecycle_build.py"
+        },
+        {
+          "module": "reference.daemon_compare.configuration",
+          "path": "tools/reference/daemon_compare/configuration.py"
+        },
+        {
+          "module": "reference.daemon_compare.gns_query_output",
+          "path": "tools/reference/daemon_compare/gns_query_output.py"
         },
         {
           "module": "reference.daemon_compare.gns_local_contract",
@@ -5364,6 +5392,10 @@
           "path": "tools/reference/daemon_compare/base32.py"
         },
         {
+          "module": "reference.daemon_compare.configuration",
+          "path": "tools/reference/daemon_compare/configuration.py"
+        },
+        {
           "module": "reference.daemon_compare.identity",
           "path": "tools/reference/daemon_compare/identity.py"
         },
@@ -5441,6 +5473,10 @@
         {
           "module": "reference.daemon_compare.base32",
           "path": "tools/reference/daemon_compare/base32.py"
+        },
+        {
+          "module": "reference.daemon_compare.configuration",
+          "path": "tools/reference/daemon_compare/configuration.py"
         },
         {
           "module": "reference.daemon_compare.identity",

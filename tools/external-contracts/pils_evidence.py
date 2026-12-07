@@ -7,7 +7,8 @@ from pathlib import Path
 import re
 import shlex
 
-from reference.daemon_compare.identity import parse_peer_line, unix_service_options
+from reference.daemon_compare.configuration import unix_service_options
+from reference.daemon_compare.identity import parse_peer_line
 from reference.daemon_compare.pils_contract import CONFIG, DIRECTIONS, GATE_READY, KIND
 from reference.daemon_compare.pils_contract import OBSERVATIONS, PHASES, PROFILE as RUN_PROFILE, RUST_TARGETS, transcript
 from reference.layout import CONFIG_HEADER, LIBEXEC, PUBLIC_CONFIG_HEADER, UTIL_LIBRARY

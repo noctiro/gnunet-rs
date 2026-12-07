@@ -23,16 +23,16 @@ fn image_plan_requires_both_nat_helper_packages_when_selected() -> Result<()> {
     let [client, server] =
         IMAGE_NAT_HELPERS.map(|(directory, selection)| package(directory, selection.package));
     for incomplete in [
-        json!({"packages": [&node, &client]}),
-        json!({"packages": [&node, &server]}),
+        json!({"workspace_root": root, "packages": [&node, &client]}),
+        json!({"workspace_root": root, "packages": [&node, &server]}),
     ] {
-        if Plan::from_metadata(&root, &incomplete, image_selections(NatHelpers::Include)).is_ok() {
+        if Plan::from_metadata(&incomplete, image_selections(NatHelpers::Include)).is_ok() {
             return Err("image plan accepted one missing NAT helper".into());
         }
     }
-    let all = json!({"packages": [node, client, server]});
+    let all = json!({"workspace_root": root, "packages": [node, client, server]});
     for helpers in [NatHelpers::Omit, NatHelpers::Include] {
-        let plan = Plan::from_metadata(&root, &all, image_selections(helpers))?;
+        let plan = Plan::from_metadata(&all, image_selections(helpers))?;
         let mut expected = vec![image_node(helpers)];
         if helpers.included() {
             expected.extend(IMAGE_NAT_HELPERS.map(|(_, selection)| selection));
@@ -129,7 +129,7 @@ fn desktop_dispatcher_and_standalone_commands_ship_their_declared_groups() -> Re
         "x86_64-unknown-linux-gnu".into(),
         "target_os=\"linux\"\ntarget_env=\"gnu\"",
     )?;
-    let plan = Plan::desktop(&root, &metadata, &target)?;
+    let plan = Plan::desktop(&metadata, &target)?;
     let units: Vec<_> = plan
         .units
         .iter()
@@ -163,7 +163,7 @@ fn desktop_dispatcher_and_standalone_commands_ship_their_declared_groups() -> Re
         .and_then(|cli| cli["features"]["default"].as_array_mut())
         .ok_or("missing CLI defaults")?;
     defaults.retain(|group| group != "cadet");
-    let error = Plan::desktop(&root, &metadata, &target)
+    let error = Plan::desktop(&metadata, &target)
         .err()
         .ok_or("staged incomplete dispatcher")?;
     if !error
@@ -236,7 +236,6 @@ shared = {{ path = "../shared", features = ["{name}"] }}
         return Err("could not lock the local fixture".into());
     }
     let plan = Plan::from_metadata(
-        root,
         &package_metadata(&cargo, root)?,
         selections.into_iter().collect::<Result<Vec<_>>>()?,
     )?;

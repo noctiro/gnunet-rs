@@ -65,7 +65,7 @@ argon2 = { version = "0.6.0", default-features = false, features = ["zeroize"] }
 atomic-waker = { version = "1.1.2", default-features = false }
 base64ct = { version = "1.8.3", default-features = false }
 block2 = { version = "0.6.2", default-features = false, features = ["std"] }
-brotli-decompressor = { version = "6.4.1", default-features = false }
+brotli-decompressor = { version = "6.4.2", default-features = false }
 bytes = { version = "1.12.2", default-features = false }
 # The session-crypto reference verifier checks this exact source and checksum.
 chacha20 = { version = "=0.10.2", default-features = false, features = ["cipher", "zeroize"] }
@@ -109,14 +109,14 @@ pem-rfc7468 = { version = "1.0.0", default-features = false }
 poly1305 = { version = "0.9.1", default-features = false, features = ["zeroize"] }
 quick-xml = { version = "0.42.0", default-features = false }
 rc2 = { version = "0.9.0", default-features = false, features = ["zeroize"] }
-rcgen = { version = "0.14.10", default-features = false }
+rcgen = { version = "0.14.11", default-features = false }
 rsa = { version = "0.10.0", default-features = false, features = ["encoding", "pkcs1v15"] }
 rscrypto = { version = "0.13.0", default-features = false, features = ["alloc", "ml-dsa"] }
 rusqlite = { version = "0.43.0", default-features = false }
 rustc-hash = { version = "2.1.3", default-features = false }
 rustls = { version = "0.23.46", default-features = false, features = ["std"] }
 salsa20 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
-serde_json = { version = "1.0.154", default-features = false }
+serde_json = { version = "1.0.157", default-features = false }
 sha1 = { version = "0.11.0", default-features = false }
 sha2 = { version = "0.11.3", default-features = false, features = ["zeroize"] }
 socket2 = { version = "0.6.5", default-features = false }
@@ -124,7 +124,7 @@ subtle = { version = "2.6.1", default-features = false }
 tempfile = { version = "3.27.0", default-features = false, features = ["getrandom"] }
 time = { version = "0.3.55", default-features = false }
 tokio = { version = "1.54.1", default-features = false }
-tokio-postgres = { version = "0.7.18", default-features = false }
+tokio-postgres = { version = "0.7.19", default-features = false }
 tokio-postgres-rustls = { version = "0.14.0", default-features = false }
 tokio-rustls = { version = "0.26.6", default-features = false }
 triomphe = { version = "0.1.17", default-features = false }

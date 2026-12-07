@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import gns_local_evidence as gns
 from reference.daemon_compare import gns_local_contract as local
+from reference.daemon_compare.configuration import configuration_bytes
 
 
 class Capture:
@@ -33,7 +34,7 @@ class Capture:
         client, service = local.DIRECTIONS[direction]
         configs = local.local_configuration_sections(self.runtime, c_service=service == "c",
                                                      rust_helper=PurePosixPath(self.participants["rust_helper"]["path"]))
-        self.configs = {role: self.retain(name, local.configuration_bytes(configs[role]))
+        self.configs = {role: self.retain(name, configuration_bytes(configs[role]))
                         for role, name in local.CONFIGURATIONS.items()}
         for name in ("arm", "client-arm", "statistics", "pils", "dht", "revocation", "identity", "namecache", "namestore"):
             self.daemon(name)
@@ -98,6 +99,8 @@ class Capture:
 
     def command(self, name, actor, config, args, *, one_shot, stdout):
         number = len(self.commands) + 1
+        if actor == "c_client":
+            stdout = b"|\rResolving... " + stdout
         row = {"name": name, "pid": 400 + number, "configuration": self.configs[config],
                "argv": [self.participants[actor]["path"], "-c", str(self.original / self.configs[config]["path"]),
                         "-L", "ERROR", *args],

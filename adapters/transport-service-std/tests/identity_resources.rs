@@ -294,7 +294,7 @@ struct Services {
 }
 impl Services {
     fn new(
-        directory: &gnunet_test_fixtures::TempDir,
+        directory: &gnunet_test_fixtures::PrivateDirectory,
         profile: Profile,
         gate: StoreGate,
     ) -> Result<Self, Failure> {
@@ -598,7 +598,7 @@ fn add(address: &[u8]) -> Vec<u8> {
 }
 
 fn settings(
-    directory: &gnunet_test_fixtures::TempDir,
+    directory: &gnunet_test_fixtures::PrivateDirectory,
     profile: Profile,
 ) -> Result<Settings, Failure> {
     let mut config = gnunet_config::Configuration::default();
@@ -731,7 +731,7 @@ impl NativeOwners {
 
     fn bind(
         &mut self,
-        directory: &gnunet_test_fixtures::TempDir,
+        directory: &gnunet_test_fixtures::PrivateDirectory,
         settings: &Settings,
     ) -> Result<Owner<'_, Random>, Failure> {
         let clock: Arc<dyn RuntimeClock> = Arc::new(SystemClock);

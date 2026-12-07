@@ -9,6 +9,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from gns_delegation_result import require_result
 from reference.daemon_compare import gns_delegation_contract as case, gns_local_contract as local
+from reference.daemon_compare.configuration import configuration_bytes
 from reference.linux_image_mappings import STORE
 from retained_linux_images import RetainedLinuxImages
 
@@ -43,7 +44,7 @@ def delegation_fixture(output, rows):
         runtime = Path("/tmp/gn-gns-delegation-fixture")
         sections = local.local_configuration_sections(runtime, c_service=service == "c",
                                                        rust_helper=participants["rust_helper"]["path"])
-        configs = {name: retained(directory, file, local.configuration_bytes(sections[name]))
+        configs = {name: retained(directory, file, configuration_bytes(sections[name]))
                    for name, file in local.CONFIGURATIONS.items()}
         actors = local.daemon_roles(direction)
         commands, shots = [], []
@@ -83,8 +84,10 @@ def delegation_fixture(output, rows):
             cli(name, "namestore", "-z", zone, "-a", "-n", label, "-t", kind, "-V", value, "-e", "1 h")
 
         def query(name, side, authority, label, kind, value, *, config):
+            progress = b"|\rResolving... " if side == "c" else b""
+            answer = (value + "\n").encode("ascii") if value else b""
             command(name, f"{side}_client", "--raw", "-T", "3 s", "-u", f"{label}.{authority}",
-                    "-t", kind, config=config, raw=(value + "\n").encode("ascii") if value else b"")
+                    "-t", kind, config=config, raw=progress + answer)
 
         command("arm", actors["arm"], config="arm")
         command("client-arm", actors["client-arm"], config="client_arm")

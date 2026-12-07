@@ -53,6 +53,7 @@ struct Probe
 {
   const struct GNUNET_CONFIGURATION_Handle *cfg;
   struct GNUNET_CORE_Handle *core;
+  struct GNUNET_CORE_MonitorHandle *monitor;
   struct GNUNET_TRANSPORT_ApplicationHandle *transport;
   struct GNUNET_TRANSPORT_ApplicationSuggestHandle *interest;
   struct GNUNET_MQ_Handle *peer_mq;
@@ -62,8 +63,10 @@ struct Probe
   struct GNUNET_PeerIdentity local;
   struct GNUNET_PeerIdentity remote;
   enum Phase phase;
+  enum GNUNET_CORE_KxState kx_state;
   unsigned int role;
   bool dial;
+  bool kx_seen;
   bool submitted;
   bool send_reported;
   bool receive_matched;
@@ -71,12 +74,21 @@ struct Probe
 };
 
 static void
+report_failure (const struct Probe *probe, const char *reason)
+{
+  fprintf (stderr,
+           "core-peer-client: %s (phase=%d, kx=%d, connected=%d, submitted=%d, sent=%d, received=%d)\n",
+           reason, (int) probe->phase, probe->kx_seen ? (int) probe->kx_state : -1,
+           NULL != probe->peer_mq, probe->submitted, probe->send_reported, probe->receive_matched);
+}
+
+static void
 reject (struct Probe *probe, const char *reason)
 {
   if (COMPLETE == probe->phase || FAILED == probe->phase || CLEANING == probe->phase)
     return;
+  report_failure (probe, reason);
   probe->phase = FAILED;
-  fprintf (stderr, "core-peer-client: %s\n", reason);
   GNUNET_SCHEDULER_shutdown ();
 }
 
@@ -85,11 +97,15 @@ cleanup (void *cls)
 {
   struct Probe *probe = cls;
   const bool complete = COMPLETE == probe->phase;
+  if (! complete && FAILED != probe->phase)
+    report_failure (probe, "stopped before completing the exchange");
   probe->phase = CLEANING;
   if (NULL != probe->deadline)
     GNUNET_SCHEDULER_cancel (probe->deadline);
   if (NULL != probe->gate_read)
     GNUNET_SCHEDULER_cancel (probe->gate_read);
+  if (NULL != probe->monitor)
+    GNUNET_CORE_monitor_stop (probe->monitor);
   if (NULL != probe->core)
     GNUNET_CORE_disconnect (probe->core);
   if (NULL != probe->interest)
@@ -234,6 +250,19 @@ rearm:
 }
 
 static void
+monitor_peer (void *cls, const struct GNUNET_PeerIdentity *peer,
+              enum GNUNET_CORE_KxState state, struct GNUNET_TIME_Absolute timeout)
+{
+  struct Probe *probe = cls;
+  (void) timeout;
+  if (NULL != peer && 0 == GNUNET_memcmp (peer, &probe->remote))
+  {
+    probe->kx_seen = true;
+    probe->kx_state = state;
+  }
+}
+
+static void
 initialized (void *cls, const struct GNUNET_PeerIdentity *peer)
 {
   struct Probe *probe = cls;
@@ -365,6 +394,8 @@ run (void *cls, char *const *args, const char *filename,
   probe->cfg = cfg;
   probe->deadline = GNUNET_SCHEDULER_add_delayed (
     GNUNET_TIME_relative_multiply (GNUNET_TIME_UNIT_SECONDS, 60), &expire, probe);
+  /* Keep the latest remote handshake state for a failed application exchange. */
+  probe->monitor = GNUNET_CORE_monitor_start (cfg, &monitor_peer, probe);
   probe->core = GNUNET_CORE_connect (cfg, probe, &initialized, &connected, &disconnected,
                                     handlers, &service);
   if (NULL == probe->core)

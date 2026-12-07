@@ -1,12 +1,16 @@
 use super::*;
-use std::path::Path;
+use std::{path::Path, time::Duration};
 
 #[test]
 fn keyword_projection_preserves_driver_options_and_decodes_paths() -> Result<(), Error> {
     let (config, tls) = parse(
-        r"host=db.example user=operator password='sslmode=disable it\'s \\ quoted' sslmode = 'verify\-full' sslrootcert='/db roots/a\'b\\c.pem'",
+        r"host=db.example user=operator tcp_user_timeout=250 password='sslmode=disable it\'s \\ quoted' sslmode = 'verify\-full' sslrootcert='/db roots/a\'b\\c.pem'",
     )?;
     assert_eq!(config.get_user(), Some("operator"));
+    assert_eq!(
+        config.get_tcp_user_timeout().copied(),
+        Some(Duration::from_millis(250))
+    );
     assert_eq!(
         config.get_password(),
         Some(b"sslmode=disable it's \\ quoted".as_slice()),

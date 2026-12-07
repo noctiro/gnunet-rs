@@ -15,5 +15,8 @@ gnunet-types = { workspace = true, optional = true }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["time"], optional = true }
 
+[target.'cfg(windows)'.dependencies]
+gnunet-native.workspace = true
+
 [lints]
 workspace = true

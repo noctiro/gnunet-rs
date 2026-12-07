@@ -28,7 +28,7 @@ impl<'a> Closure<'a> {
             rows.push(Row {
                 depth,
                 name,
-                features: features.strip_suffix(" (*)").unwrap_or(features),
+                features: features.trim_suffix(" (*)"),
             });
             max_depth = depth + 1;
         }

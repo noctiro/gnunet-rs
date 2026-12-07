@@ -124,6 +124,29 @@ jobs:
         with:
           host: ${{ matrix.target }}
           verification: 'true'
+      - name: Configure native build settings
+        id: native-settings
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        shell: bash
+        run: |
+          case "$RUNNER_OS:$RUNNER_ARCH" in
+            macOS:*)
+              # Use a short socket path and the system Swift runtime.
+              printf '%s\n' 'TMPDIR=/private/tmp' 'MACOSX_DEPLOYMENT_TARGET=15.0' >> "$GITHUB_ENV"
+              ;;
+            Linux:ARM64)
+              # GNU ld overflows CALL26 relocations in the FS test executable.
+              printf '%s\n' 'TMPDIR=/tmp' 'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=clang' \
+                'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld' >> "$GITHUB_ENV"
+              ;;
+            Linux:*)
+              printf '%s\n' 'TMPDIR=/tmp' >> "$GITHUB_ENV"
+              ;;
+            Windows:*)
+              # Win32 and POSIX tools use different temporary-directory variables.
+              printf '%s\n' "TMP=$RUNNER_TEMP" "TEMP=$RUNNER_TEMP" "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+              ;;
+          esac
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         if: matrix.system == 'Windows'
         with:
@@ -139,23 +162,14 @@ jobs:
         run: sh tests/native-fixtures/apple-dns/check.sh
       - name: Check native feature profiles, Clippy and rustdoc
         id: native-checks
-        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.native-settings.outcome == 'success' }}
         timeout-minutes: 50
         run: cargo xtask verify native-checks --log-dir target/ci/native
-        env: &native_environment
-          # Keep Darwin paths short without using /tmp's final symlink.
-          TMPDIR: ${{ runner.os == 'Windows' && runner.temp || runner.os == 'macOS' && '/private/tmp' || '/tmp' }}
-          # Link the DNS proxy's Swift overlay against the system Swift runtime.
-          MACOSX_DEPLOYMENT_TARGET: ${{ runner.os == 'macOS' && '15.0' || '' }}
-          # GNU ld overflows CALL26 relocations in the large FS test executable.
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: clang
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=lld
       - name: Run native workspace tests
         id: native-tests
-        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.native-settings.outcome == 'success' }}
         timeout-minutes: 80
         run: cargo xtask verify test --log-dir target/ci/native
-        env: *native_environment
       - name: Save Cargo inputs outside the Linux x64 source job
         if: >-
           ${{ !cancelled() && steps.rust.outputs.cache-save-key != ''

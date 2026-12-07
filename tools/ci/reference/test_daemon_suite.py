@@ -22,9 +22,10 @@ from reference.daemon_compare.fs_scan_contract import (
     DEPTH_CASE, DEPTH_DIRECTORY_COUNT, DEPTH_INPUT, DEPTH_WIRE, HELPER, SCAN_CASES, scan_arguments, scan_stdout,
 )
 from reference.daemon_compare import gns_dht_wire
+from reference.daemon_compare.configuration import configuration_bytes
 from reference.daemon_compare.gns_delegation_contract import PROFILE as GNS_DELEGATION
 from reference.daemon_compare.gns_local_contract import (
-    PROFILE as GNS_LOCAL, ZONE, configuration_bytes, local_configuration_sections,
+    PROFILE as GNS_LOCAL, ZONE, local_configuration_sections,
 )
 from reference.daemon_compare.gns_peer_contract import LABEL, PRIVATE_ADDRESS, PUBLIC_ADDRESS, WITNESS_FILENAME
 from reference.daemon_compare.nat_contract import FIXTURES as NAT_REGISTRATIONS, IPV6_PROFILE as NAT_IPV6
@@ -213,6 +214,8 @@ def gns_peer_fixture(output, cases, *, attributed=False):
             row["peer_hellos"][phase] = replies
 
         def lookup(name, side, zone, duration, answer, exit_code=0):
+            if side == "c":
+                answer = b"|\rResolving... " + (answer if exit_code == 0 else b"\nResolution cancelled after 2000 ms\n")
             command(name, side, "client", ["--raw", "-T", duration, "-u", f"{LABEL}.{zone}", "-t", "ANY"],
                     content=answer, exit_code=exit_code)
 

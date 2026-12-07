@@ -10,6 +10,7 @@ import time
 
 import build_dns_client
 from daemon_compare.cases import comparison_case, comparison_main
+from daemon_compare.configuration import configuration_text, unix_service_options
 from daemon_compare.inputs import ReferenceBuild
 from daemon_compare.network import require_private_network
 from daemon_compare.processes import Harness, artifact, private_environment
@@ -100,26 +101,14 @@ def observe_reply(peer, transmitted, client):
 
 
 def write_config(config, runtime, helper):
-    config.write_text(f"""[PATHS]
-GNUNET_HOME = {runtime}
-GNUNET_USER_RUNTIME_DIR = {runtime}
-
-[dns]
-UNIXPATH = {runtime / 'dns.sock'}
-PORT = 0
-UNIX_MATCH_UID = YES
-DNS_EXIT = 127.0.0.1
-SKIP_ROUTING_SETUP = YES
-
-[dns-rust]
-HELPER_BINARY = {helper}
-MAX_CLIENTS = {CLIENTS}
-MAX_REQUESTS = {REQUESTS}
-SHUTDOWN_GRACE = 3 s
-
-[statistics]
-DISABLE = YES
-""", encoding="utf-8")
+    settings = {
+        "PATHS": {"GNUNET_HOME": runtime, "GNUNET_USER_RUNTIME_DIR": runtime},
+        "dns": unix_service_options(runtime / "dns.sock") | {"DNS_EXIT": "127.0.0.1", "SKIP_ROUTING_SETUP": "YES"},
+        "dns-rust": {"HELPER_BINARY": helper, "MAX_CLIENTS": CLIENTS, "MAX_REQUESTS": REQUESTS,
+                     "SHUTDOWN_GRACE": "3 s"},
+        "statistics": {"DISABLE": "YES"},
+    }
+    config.write_text(configuration_text(settings), encoding="utf-8")
 
 
 def compare(output, row, reference, c_client, rust_service):
