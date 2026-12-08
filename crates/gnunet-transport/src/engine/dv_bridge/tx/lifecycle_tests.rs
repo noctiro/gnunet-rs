@@ -110,6 +110,61 @@ fn send(engine: &mut Engine, core: &ClientId, peer: PeerId, payload: &[u8]) -> R
 }
 
 #[test]
+fn whole_unreliable_virtual_send_moves_the_original_at_the_byte_limit() -> Result<(), Error> {
+    use gnunet_client::transport::{SEND_PREFIX_LEN, send_preference};
+
+    let local = PeerId([1; 32]);
+    let peer = PeerId([2; 32]);
+    let payload = message(64, 32 * 1024)?;
+    let mut original =
+        FrameBuffer::zeroed(SEND_PREFIX_LEN + payload.len(), crate::CORE_SEND_HEADROOM)?;
+    CoreRequest::Send {
+        peer,
+        priority: send_preference::UNRELIABLE,
+        message: &payload,
+    }
+    .encode(&mut original)?;
+    let mut originals = [
+        FrameBuffer::copy_from(&original, crate::CORE_SEND_HEADROOM)?,
+        original,
+    ];
+    let backings = originals.each_ref().map(FrameBuffer::retained_bytes);
+    let limits = Limits {
+        bytes: backings.iter().sum(),
+        ..Limits::default()
+    };
+    let (mut engine, _, core, _) = fixture_with_limits(local, peer, payload.len(), limits)?;
+    check(announcements(&mut engine, &core, peer)? == (1, 0))?;
+
+    // The first send leaves enough room to retain the second original, but
+    // only its IPC prefix fits as an additional charge when staging it.
+    let addresses = originals
+        .each_ref()
+        .map(|buf| buf[SEND_PREFIX_LEN..].as_ptr());
+    for buffer in &mut originals {
+        engine.receive_from_at(
+            &core,
+            buffer.input(),
+            Times::shared_coordinate(0),
+            &mut NoSigning(local),
+            &mut Random(1),
+        )?;
+        check(buffer.is_empty())?;
+    }
+    check(engine.jobs.is_empty() && engine.buffered_bytes() == limits.bytes)?;
+    check(engine.snapshot().pending_remote_acks == 0)?;
+    for (address, remaining) in addresses.into_iter().zip([backings[1], 0]) {
+        let packet = engine.dv_virtual_packet().ok_or(Error::NotFound)?;
+        check(packet.bytes == payload && packet.bytes.as_ptr() == address)?;
+        let id = packet.id();
+        let claim = admit(&mut engine, &id)?;
+        check(engine.buffered_bytes() == remaining)?;
+        engine.dv_finish_virtual(claim).map_err(|r| r.reason)?;
+    }
+    check(engine.dv_virtual_packet().is_none() && engine.buffered_bytes() == 0)
+}
+
+#[test]
 fn virtual_admission_charges_the_loan_and_keeps_the_retryable_job() -> Result<(), Error> {
     let local = PeerId([1; 32]);
     let peer = PeerId([2; 32]);
@@ -614,7 +669,7 @@ fn oversized_old_ack_batch_expires_without_canceling_another_original_claim() ->
         )?;
     }
     // Prepare while128 fits, before a new64-byte actual path replaces it.
-    engine.flush_fragment_acks(13)?;
+    engine.flush_peer_acks(13)?;
     let old = engine
         .jobs
         .iter()

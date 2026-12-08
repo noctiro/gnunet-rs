@@ -3,7 +3,10 @@
 //! Raw QUIC accepts an existing pair or creates a new pair when both are absent.
 use super::{Failure, Pair};
 use crate::{Profile, credentials::Tls};
-use gnunet_certificate_host::{initialize_quic_credentials, recover_transport_credentials};
+use gnunet_certificate_host::{
+    TRANSPORT_CERTIFICATE_BYTES, TRANSPORT_KEY_BYTES, initialize_quic_credentials,
+    recover_transport_credentials,
+};
 use gnunet_native::{
     DirectorySync,
     filesystem::{Directory, validate_private_file},
@@ -16,8 +19,6 @@ use std::{
     sync::Arc,
 };
 use zeroize::Zeroizing;
-const KEY_BYTES: usize = 64 * 1024;
-const CERT_BYTES: usize = 1024 * 1024;
 const CHAIN: usize = 16;
 #[cfg(test)]
 mod tests;
@@ -94,7 +95,7 @@ impl CredentialFile {
 }
 
 fn read_key(path: &Path) -> Result<Zeroizing<Vec<u8>>, Failure> {
-    let input = CredentialFile::open(path, KEY_BYTES)?;
+    let input = CredentialFile::open(path, TRANSPORT_KEY_BYTES)?;
     validate_private_file(&input.file)?;
     input.read()
 }
@@ -133,7 +134,8 @@ fn load_key(path: &Path) -> Result<Zeroizing<PrivateKeyDer<'static>>, Failure> {
 
 fn load(profile: Profile, pair: &Pair) -> Result<Tls, Failure> {
     let key = load_key(&pair.key)?;
-    let mut certificate_body = CredentialFile::open(&pair.certificate, CERT_BYTES)?.read()?;
+    let mut certificate_body =
+        CredentialFile::open(&pair.certificate, TRANSPORT_CERTIFICATE_BYTES)?.read()?;
     let mut certificates = Vec::new();
     certificates.try_reserve_exact(CHAIN)?;
     if pem(&certificate_body) {

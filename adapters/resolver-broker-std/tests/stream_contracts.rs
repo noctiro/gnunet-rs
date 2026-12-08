@@ -26,6 +26,7 @@ use support::{Dir, Result, Value, cfg, frame, next, profile, response, runtime, 
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
+    sync::oneshot,
     time::{Instant, sleep, timeout},
 };
 
@@ -303,6 +304,7 @@ fn configured_mq_failure_times_out_without_blocking_local_fast_requests() -> Res
 }
 #[test]
 fn tcp_reverse_uses_raw_ip_and_name_callback_cancel_suppresses_end() -> Result {
+    const CLOCK_STEP: u64 = 10_000;
     runtime()?.block_on(async {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let mut cfg = Configuration::default();
@@ -312,6 +314,7 @@ fn tcp_reverse_uses_raw_ip_and_name_callback_cancel_suppresses_end() -> Result {
             b"PORT",
             Some(listener.local_addr()?.port().to_string().as_bytes()),
         )?;
+        let (canceled, wait_for_cancel) = oneshot::channel();
         let peer = tokio::spawn(async move {
             let (mut s, _) = listener.accept().await?;
             let bytes = frame(&mut s).await?;
@@ -324,27 +327,59 @@ fn tcp_reverse_uses_raw_ip_and_name_callback_cancel_suppresses_end() -> Result {
             let mut name_frame = response(q.id(), WireReply::Hostname(&padded))?;
             // The C-string callback exposes only the prefix before the first NUL.
             name_frame[RESPONSE_LEN + name.len()] = 0;
-            s.write_all(&[name_frame, response(q.id(), WireReply::End)?].concat())
-                .await?;
-            match timeout(Duration::from_secs(1), s.read(&mut [0])).await? {
-                Ok(0) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
-                result => return Err(format!("canceled socket stayed open: {result:?}").into()),
-            }
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+            s.write_all(&name_frame).await?;
+            wait_for_cancel.await?;
+            s.write_all(&response(q.id(), WireReply::End)?).await?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(s)
         });
-        let (ctx, mut driver) = setup::<8, 128>(LiveConfiguration::new(cfg))?;
+        let clock = Arc::new(Adjustable::frozen(CLOCK_START, 4)?);
+        let (ctx, mut driver) = broker::<8, 128>(
+            LiveConfiguration::new(cfg),
+            Limits {
+                io_chunk_bytes: 1,
+                ..Default::default()
+            },
+            profile()?,
+            clock.clone(),
+        )?;
         let mut query =
             ctx.hostname_get(Ipv4Addr::LOCALHOST.into(), true, QueryDuration(u64::MAX))?;
+        clock.set(CLOCK_START + CLOCK_STEP)?;
         assert_eq!(
             next(&mut driver, &mut query).await?,
             Value::Name(b"fixture.local".to_vec())
         );
         query.cancel()?;
+        assert_eq!(ctx.pending_requests()?, 1);
+        canceled
+            .send(())
+            .map_err(|()| "resolver peer exited before cancellation")?;
+        // Hold idle shutdown until the wire End, rather than the timer, retires the request.
+        let until = Instant::now() + Duration::from_secs(3);
+        while ctx.pending_requests()? != 0 {
+            let mut event = None;
+            let progress = driver
+                .drive(Some(until), |observed| event = Some(observed))
+                .await?;
+            if progress != Progress::Activity || event.is_some() {
+                return Err(
+                    format!("expected canceled End drain, got {progress:?}, {event:?}").into(),
+                );
+            }
+        }
         assert!(query.next().await?.is_none());
-        let until = Instant::now() + Duration::from_secs(1);
-        while driver.drive(Some(until), |_| {}).await? != Progress::Idle {}
-        peer.await??;
+        clock.set(CLOCK_START + 2 * CLOCK_STEP)?;
+        drive_until_event(&mut driver, |event| match event {
+            DriverEvent::IdleClosed(_) => Some(()),
+            _ => None,
+        })
+        .await?;
+        let mut stream = peer.await??;
+        match timeout(Duration::from_secs(1), stream.read(&mut [0])).await? {
+            Ok(0) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+            result => return Err(format!("canceled socket stayed open: {result:?}").into()),
+        }
         Ok(())
     })
 }

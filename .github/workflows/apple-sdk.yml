@@ -18,7 +18,6 @@ permissions:
   contents: read
 
 env:
-  DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
   GNUNET_APPLE_BUILD_JOBS: '2'
   RETAIN_REPLAY: ${{ inputs.retain-replay }}
 
@@ -50,6 +49,8 @@ jobs:
     needs: profiles
     runs-on: macos-15
     timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: &pinned-xcode /Applications/Xcode_26.3.app/Contents/Developer
     outputs:
       artifact: ${{ steps.distribution.outputs.artifact-id }}
     steps:
@@ -94,8 +95,18 @@ jobs:
     env:
       SDK_ARCHIVE: target/apple/ci-sdk/${{ needs.profiles.outputs.node-archive }}
       CONSUMER_PROFILE: ${{ matrix.id }}
+      XCODE_SELECTION: ${{ matrix.xcode }}
     steps:
       - *checkout
+      - &select-xcode
+        name: Select the Xcode toolchain
+        shell: bash
+        env:
+          PINNED_DEVELOPER_DIR: *pinned-xcode
+        run: |
+          if [[ $XCODE_SELECTION == pinned ]]; then
+            printf 'DEVELOPER_DIR=%s\n' "$PINNED_DEVELOPER_DIR" >> "$GITHUB_ENV"
+          fi
       - &consumer-python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -161,10 +172,12 @@ jobs:
     timeout-minutes: 90
     env:
       CONSUMER_PROFILE: ${{ fromJSON(needs.profiles.outputs.watch).id }}
+      XCODE_SELECTION: ${{ fromJSON(needs.profiles.outputs.watch).xcode }}
       ARCHIVE_NAME: ${{ fromJSON(needs.profiles.outputs.watch).archive }}
       GNS_PACKAGE: target/apple/consumer-ci/GNUnetGNSClient
     steps:
       - *checkout
+      - *select-xcode
       - *consumer-python
       - name: Package the standalone Swift GNS client
         shell: bash

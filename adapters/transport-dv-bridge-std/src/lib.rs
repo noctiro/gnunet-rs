@@ -5,9 +5,12 @@
 use gnunet_resources::{try_reserve_bounded, try_reserve_bounded_deque, validate_array_capacity};
 use gnunet_transport::{PeerId, Signer, Times, dv_bridge as engine};
 use gnunet_transport_dv_runtime_host::{self as runtime, Runtime, Token};
-use gnunet_transport_ipc_host::{Server, dv_bridge as native};
+use gnunet_transport_ipc_host::{AddressStore, Server, dv_bridge as native};
 use gnunet_types::Error as Protocol;
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    task::{Context, Poll},
+};
 mod delivery;
 mod native_turn;
 mod neighbours;
@@ -515,9 +518,55 @@ impl<'id> Bridge<'id> {
     }
     /// Release the same Owner source gate only after actual actor/worker join,
     /// original input/FC completion, all physical and reliability Jobs settled.
+    /// Use [`Self::poll_close`] when queued output can delay path retirement.
     pub fn close<const N: usize>(
         &mut self,
         server: &mut Server,
+        actor: &Actor<'id, '_, '_, '_, '_, N>,
+    ) -> Result<(), Error> {
+        self.check_close(server, actor)?;
+        self.detach(server).map_err(Into::into)
+    }
+
+    /// After the original actor has settled, retry a detach blocked by Engine
+    /// output by polling the same server without admitting new input. Detach
+    /// can finish after `hard` if it needs no write. The host registers a
+    /// wake at that original native retirement deadline.
+    pub fn poll_close<const N: usize>(
+        &mut self,
+        cx: &mut Context<'_>,
+        server: &mut Server,
+        actor: &Actor<'id, '_, '_, '_, '_, N>,
+        hard: Instant,
+        store: &mut impl AddressStore,
+    ) -> Poll<Result<(), Error>> {
+        self.check_close(server, actor)?;
+        match self.detach(server) {
+            Err(Protocol::WouldBlock) => {}
+            result => return Poll::Ready(result.map_err(Into::into)),
+        }
+        if let Poll::Ready(Err(error)) =
+            server.poll_retiring_dv_outputs(cx, &self.source, hard, store)
+        {
+            return Poll::Ready(Err(error.into()));
+        }
+        // Staging queued Engine output may free room before the socket write.
+        let engine_drained = !server.engine().has_queued_output();
+        match self.detach(server) {
+            Err(Protocol::WouldBlock) => {
+                if engine_drained {
+                    // The retry queued another peer's retirement output.
+                    cx.waker().wake_by_ref();
+                }
+                Poll::Pending
+            }
+            result => Poll::Ready(result.map_err(Into::into)),
+        }
+    }
+
+    fn check_close<const N: usize>(
+        &self,
+        server: &Server,
         actor: &Actor<'id, '_, '_, '_, '_, N>,
     ) -> Result<(), Error> {
         if self.active {
@@ -527,10 +576,13 @@ impl<'id> Bridge<'id> {
             || !actor.is_quiescent()
             || !self.sends.is_empty()
             || !self.finished.is_empty()
-            || server.dv_source_debts(&self.source) != 0
         {
             return Err(Protocol::NotReady.into());
         }
+        Ok(())
+    }
+
+    fn detach(&mut self, server: &mut Server) -> Result<(), Protocol> {
         if self.active {
             server.dv_retire_source(&self.source)?;
             self.active = false;

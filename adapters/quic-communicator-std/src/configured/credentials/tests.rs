@@ -52,7 +52,8 @@ fn http3_recovers_either_missing_file_without_rotating_a_complete_pair() -> Resu
         );
         let key = read_key(&pair.key)?;
         assert!(key.starts_with(b"-----BEGIN PRIVATE KEY-----"));
-        let certificate = CredentialFile::open(&pair.certificate, CERT_BYTES)?.read()?;
+        let certificate =
+            CredentialFile::open(&pair.certificate, TRANSPORT_CERTIFICATE_BYTES)?.read()?;
         assert!(certificate.starts_with(b"-----BEGIN CERTIFICATE-----"));
         let loaded = prepare(Profile::Http3, Some(&pair))?;
         assert_eq!(loaded.directory_sync, [None, None]);

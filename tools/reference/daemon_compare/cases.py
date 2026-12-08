@@ -18,6 +18,10 @@ class UpstreamBlocked(Exception):
     """A known upstream defect observed after all other case checks completed."""
 
 
+def failure_text(error):
+    return "; ".join((f"{type(error).__name__}: {error}", *getattr(error, "__notes__", ())))
+
+
 @contextmanager
 def comparison_case(rows, name, **fields):
     row = rows[name]
@@ -31,7 +35,7 @@ def comparison_case(rows, name, **fields):
     except UpstreamBlocked as error:
         row.update(status="blocked", blocker=str(error))
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-        row["failure"] = f"{type(error).__name__}: {error}"
+        row["failure"] = failure_text(error)
     else:
         row["status"] = "passed"
 
@@ -89,7 +93,7 @@ def execute(args, kind, run, group, cases):
                     row["blocker"] for row in rows.values() if row["status"] == "blocked"
                 }))
     except (Exception, KeyboardInterrupt) as error:
-        report["failure"] = f"{type(error).__name__}: {error}"
+        report["failure"] = failure_text(error)
     finally:
         signal.signal(signal.SIGTERM, previous)
         save(args.output / "result.json", report)

@@ -246,12 +246,13 @@ and the [CLI](../../apps/gnunet-cli/commands.md#transport-monitoring).
 
 ## Queue selection
 
-Choose the first eligible physical communicator owner, then the highest
-advertised queue priority for the peer on that owner; ties keep original
-order. For UDP that selects BOX (1) once it has credit and leaves KX (0)
-as a fallback. Explicitly route-bound controls keep their route; other
-controls must already fit the chosen queue. Priority adds no grants or
-validation bypass.
+Among eligible direct queues for a peer, choose the highest advertised
+priority; ties keep admission order. A route-bound job stays on its original
+queue. Other jobs may use a virtual path when no direct queue can stage the
+next frame. Every send with outstanding CORE credit needs an output slot for
+that credit. A direct send also needs a communicator output and callback slot.
+A virtual send needs a staging slot and is charged for the full retained
+allocation, even when it moves a whole frame from the job.
 
 ## Virtual paths
 

@@ -1,9 +1,8 @@
 //! Peer route publication. Installed generations outlive their send eligibility.
-use super::{Duration, Engine, Error, Output, OwnedFrame, Peer, PeerId, Role, Source, Times};
-use crate::{dv::BoxMtu, engine::message};
-use alloc::{sync::Arc, vec::Vec};
+use super::{Duration, Engine, Error, Peer, PeerId, Source, Times};
+use crate::dv::BoxMtu;
+use alloc::sync::Arc;
 use core::num::NonZeroU64;
-use gnunet_client::transport::Response as CoreResponse;
 use gnunet_types::MonoInstant;
 
 /// Identity of one installed virtual path, valid for its original Engine only.
@@ -42,25 +41,23 @@ pub(in crate::engine) struct InstalledPath {
     mtu: BoxMtu,
 }
 
-impl Peer {
-    fn live_path(&self, now: u64) -> Option<&InstalledPath> {
-        self.installed_path
-            .as_ref()
-            .filter(|path| path.deadline.0 > now)
-    }
-
-    pub(in crate::engine) fn virtual_mtu(&self, now: u64) -> Option<BoxMtu> {
-        self.live_path(now).map(|path| path.mtu)
-    }
-}
-
 impl Engine {
+    fn live_path<'p>(&self, peer: &'p Peer, now: u64) -> Option<&'p InstalledPath> {
+        peer.installed_path
+            .as_ref()
+            .filter(|path| self.dv_accepting() && path.deadline.0 > now)
+    }
+
+    pub(in crate::engine) fn virtual_mtu(&self, peer: &Peer, now: u64) -> Option<BoxMtu> {
+        self.live_path(peer, now).map(|path| path.mtu)
+    }
+
     pub(in crate::engine) fn virtual_path(
         &self,
         slot: usize,
         now: u64,
     ) -> Option<(PathId, BoxMtu)> {
-        let path = self.peers[slot].live_path(now)?;
+        let path = self.live_path(&self.peers[slot], now)?;
         Some((self.path_id(slot, path.generation), path.mtu))
     }
 
@@ -84,10 +81,21 @@ impl Engine {
             .ok_or(Error::Stale)
     }
 
-    pub(super) fn dv_clear_paths(&mut self) {
-        for peer in self.peers.iter_mut() {
-            peer.installed_path = None;
+    // Retiring the source disables every virtual route immediately. Keep its
+    // installed rows until the corresponding output can be published.
+    pub(super) fn dv_retire_paths(&mut self) -> Result<(), Error> {
+        debug_assert!(!self.dv_accepting());
+        for slot in 0..self.peers.len() {
+            if self.peers[slot].installed_path.is_none() {
+                continue;
+            }
+            let paths = self.peer_paths(slot, self.last_monotonic);
+            if !self.refresh_peer(slot, paths)? {
+                return Err(Error::WouldBlock);
+            }
+            self.peers[slot].installed_path = None;
         }
+        Ok(())
     }
 
     /// Install a route observed by the current host actor with its remaining
@@ -125,32 +133,7 @@ impl Engine {
             .and_then(NonZeroU64::new)
             .ok_or(Error::Overflow)?;
         let admission = self.reserve_peer(peer)?;
-        let mut notify = Vec::new();
-        if admission
-            .existing()
-            .is_none_or(|slot| !self.peers[slot].is_connected())
-        {
-            let cores = || {
-                self.clients
-                    .iter()
-                    .filter(|client| client.role == Role::Core)
-            };
-            let count = cores().count();
-            if !self.output_room(count) {
-                return Err(Error::WouldBlock);
-            }
-            notify
-                .try_reserve_exact(count)
-                .map_err(|_| Error::Capacity)?;
-            for client in cores() {
-                let mut bytes = message(0, 40)?;
-                CoreResponse::Connected(peer).encode(&mut bytes)?;
-                notify.push(Output::Frame {
-                    client: client.id.clone(),
-                    bytes: OwnedFrame::new(bytes).into(),
-                });
-            }
-        }
+        let notify = self.prepare_peer_connect(admission.existing(), peer, 0)?;
 
         self.commit_time(times);
         self.dv_bridge.serial = generation.get();
@@ -175,17 +158,18 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// A stale path or full output queue leaves the peer intact. Errors while
-    /// encoding notifications during refresh can follow successful removal.
+    /// A stale path, busy output queue or failed notification allocation
+    /// leaves the peer intact.
     pub fn dv_withdraw_path(&mut self, id: &PathId) -> Result<(), Error> {
         let peer = self.dv_path_peer(id)?.id();
         let slot = id.key.slot;
         let direct = self.routes.direct_paths(peer, self.last_monotonic);
-        if !self.output_room(self.refresh_outputs(slot, direct)?) {
-            return Err(Error::WouldBlock);
-        }
+        let refresh = self
+            .prepare_peer_refresh(slot, direct)?
+            .ok_or(Error::WouldBlock)?;
         self.peers[slot].installed_path = None;
         self.dv_bridge.cancel_withdrawn_path(slot);
-        self.refresh_peer(slot, direct)
+        self.commit_peer_refresh(refresh);
+        Ok(())
     }
 }

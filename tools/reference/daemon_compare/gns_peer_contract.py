@@ -11,6 +11,7 @@ RECORDS = (("A", PRIVATE_ADDRESS, "r", RECORD_LIFETIME_US),
 IMPORT_FILENAME = "peer-import.records"
 WITNESS_FILENAME = "peer-wire.json"
 DHT_CLIENT_CONFIG = "dht-client.conf"
+DHT_MONITOR_ARGS = ("-t", "11", "-T", "90 s")
 PUBLIC_RESOLVER_CONFIG = "public-resolver.conf"
 RELAY_SOCKET = "dht-relay.sock"
 IMAGE_PHASES = ("ready_images", "pre_stop_images")
@@ -47,12 +48,14 @@ def daemon_roles(source):
         "source-identity": f"{source}_identity_service",
         "source-namestore": f"{source}_namestore",
         "source-dht": f"{source}_dht",
-        "source-publisher": f"{source}_zonemaster",
-        "source-gns": f"{source}_service",
         "source-monitor": f"{source}_dht_monitor",
         "requester-dht": f"{reader}_dht",
         "warm-requester-monitor": f"{reader}_dht_monitor",
+        "peer-offer-route-monitor": "rust_dht_monitor",
+        "source-publisher": f"{source}_zonemaster",
+        "source-gns": f"{source}_service",
         "requester-dht-restarted": f"{reader}_dht",
         "requester-gns": f"{reader}_service",
         "cold-requester-monitor": f"{reader}_dht_monitor",
+        "peer-reoffer-route-monitor": "rust_dht_monitor",
     }

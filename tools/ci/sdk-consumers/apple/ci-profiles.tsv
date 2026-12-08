@@ -1,6 +1,6 @@
-ios	ios	-	macos-15	iPhone and iPad
-visionos	visionos	-	macos-15	Apple Vision Pro
-tvos	tvos	-	macos-15	Apple TV
-watchos	watchos	-	macos-15	Apple Watch
-mac-arm64	mac	arm64	macos-15	Mac (Apple silicon)
-mac-x86_64	mac	x86_64	macos-15-intel	Mac (Intel)
+ios	ios	-	macos-15	pinned	iPhone and iPad
+visionos	visionos	-	xcode-27	image	Apple Vision Pro
+tvos	tvos	-	macos-15	pinned	Apple TV
+watchos	watchos	-	macos-15	pinned	Apple Watch
+mac-arm64	mac	arm64	macos-15	pinned	Mac (Apple silicon)
+mac-x86_64	mac	x86_64	macos-15-intel	pinned	Mac (Intel)

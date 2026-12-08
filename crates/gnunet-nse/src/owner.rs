@@ -13,10 +13,12 @@ use gnunet_wire::official::{
 
 mod peers;
 mod round_history;
+mod search;
 mod subscribers;
 mod transmission;
 use peers::{Output, Peer, PeerAlarm, Peers, Phase, Slot};
 use round_history::{Entry, RecentRound, RoundHistory};
+pub use search::{CompletedWork, WorkBatch};
 use subscribers::Subscribers;
 pub use subscribers::{Notification, NotificationId, SubscriberId};
 pub use transmission::{Transmission, TransmissionId};
@@ -148,7 +150,7 @@ impl<'i> SignRequest<'i> {
     }
 }
 /// Bounded proof-search authority for one identity epoch and original counter.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WorkRequest<'i> {
     id: EffectId<'i>,
     epoch: EffectId<'i>,
@@ -503,7 +505,7 @@ impl<'i, const P: usize, const S: usize> Service<'i, P, S> {
     }
 
     /// Commit an identity with its explicitly present raw proof or search cursor.
-    /// An absent record starts at cursor zero without using the work arena.
+    /// Without a record, start at zero; zero-work mode needs no search.
     /// A present all-zero record is checked just like any other raw proof.
     pub fn finish_identity_change_from_saved(
         &mut self,
@@ -556,7 +558,14 @@ impl<'i, const P: usize, const S: usize> Service<'i, P, S> {
                 };
                 (Activation::Immediate, recovered)
             }
-            Recovery::Raw(None) => (Activation::Immediate, ProofRecovery::Missing),
+            Recovery::Raw(None) => (
+                Activation::Immediate,
+                if self.config.work_bits.get() == 0 {
+                    ProofRecovery::Confirmed([0; 8])
+                } else {
+                    ProofRecovery::Missing
+                },
+            ),
             Recovery::Durable(recovered) => {
                 if let ProofRecovery::Confirmed(raw) = recovered
                     && !crypto::valid_proof(self.config.work_bits, &key, &raw, memory)?
@@ -1048,24 +1057,54 @@ impl<'i, const P: usize, const S: usize> Service<'i, P, S> {
         now: u64,
         memory: &mut [ProofBlock],
     ) -> Result<WorkProgress, Error> {
+        let result = self
+            .prepare_work(request, budget)?
+            .evaluate(memory, || Ok(()))?;
+        self.complete_work(request, result, now)
+    }
+
+    /// Prepare a bounded computation while keeping the original request in the owner.
+    pub fn prepare_work(&self, request: &WorkRequest<'i>, budget: u16) -> Result<WorkBatch, Error> {
         self.live()?;
         if budget == 0 || budget > 1024 {
             return Err(Error::InvalidInput);
         }
-        if self.work_request().is_none_or(|owned| {
-            owned.id != request.id
-                || owned.epoch != request.epoch
-                || owned.counter != request.counter
-        }) {
+        let (_, input) = self.work_context(request)?;
+        Ok(WorkBatch { input, budget })
+    }
+
+    fn work_context(
+        &self,
+        request: &WorkRequest<'i>,
+    ) -> Result<(Identity<'i>, search::Input), Error> {
+        if self.work_request() != Some(*request) {
             return Err(Error::Stale);
         }
-        let mut identity = self.identity.ok_or(Error::Stale)?;
-        let LocalProof::Searching(mut search) = identity.proof else {
-            return Err(Error::Stale);
+        let identity = self.identity.ok_or(Error::Stale)?;
+        let input = search::Input {
+            key: identity.key,
+            bits: self.config.work_bits,
+            counter: request.counter,
         };
-        for _ in 0..budget {
-            let proof = search.counter.to_be_bytes();
-            if crypto::valid_proof(self.config.work_bits, &identity.key, &proof, memory)? {
+        Ok((identity, input))
+    }
+
+    /// Apply completed work whose inputs match the active branded request.
+    /// The caller samples `now` after computing the slice so the raw-file
+    /// profile waits the configured delay between slices.
+    pub fn complete_work(
+        &mut self,
+        request: &WorkRequest<'i>,
+        completed: CompletedWork,
+        now: u64,
+    ) -> Result<WorkProgress, Error> {
+        self.live()?;
+        let (mut identity, input) = self.work_context(request)?;
+        if input != completed.input {
+            return Err(Error::Stale);
+        }
+        let counter = match completed.outcome {
+            search::Outcome::Found(proof) => {
                 if identity.activation == Activation::Immediate {
                     self.subscribers.next_revision()?;
                 }
@@ -1082,16 +1121,16 @@ impl<'i, const P: usize, const S: usize> Service<'i, P, S> {
                 }
                 return Ok(WorkProgress::Found(proof));
             }
-            let Some(next) = search.counter.checked_add(1) else {
+            search::Outcome::Exhausted => {
                 if identity.activation == Activation::Durable {
                     let _revision = self.publish_proof_update(ProofUpdate::Exhausted)?;
                 }
                 identity.proof = LocalProof::Exhausted;
                 self.identity = Some(identity);
                 return Ok(WorkProgress::Exhausted);
-            };
-            search.counter = next;
-        }
+            }
+            search::Outcome::More(counter) => counter,
+        };
         let due = if identity.activation == Activation::Immediate {
             Some(
                 now.checked_add(self.config.work_delay_micros)
@@ -1100,7 +1139,7 @@ impl<'i, const P: usize, const S: usize> Service<'i, P, S> {
         } else {
             None
         };
-        let (next, alarm) = self.issue_search(search.counter, due)?;
+        let (next, alarm) = self.issue_search(counter, due)?;
         let _revision = self.publish_proof_update(ProofUpdate::Checkpoint(next.counter))?;
         identity.proof = LocalProof::Searching(next);
         self.identity = Some(identity);
@@ -1335,6 +1374,21 @@ mod resource_boundaries {
         assert_eq!(alarm.deadline(), 1);
         assert_eq!(service.alarm_fired(&alarm, 1)?, AlarmProgress::Work);
         assert_eq!(service.work_request().ok_or(Error::NotReady)?.counter, 0);
+        assert!(service.next_persist()?.is_none());
+        Ok(())
+    }
+    #[test]
+    fn absent_proof_qualifies_immediately_in_zero_work_mode() -> Result<(), Error> {
+        let mut instance = Instance::new();
+        let mut service = Service::<0, 0>::new(&mut instance, zero()?)?;
+        let barrier = service.begin_identity_change()?;
+        service.finish_identity_change_from_saved(&barrier, [1; 32], None, 1, &mut [])?;
+        assert_eq!(service.local_proof(), Some([0; 8]));
+        assert!(service.work_request().is_none());
+        assert_eq!(
+            service.next_alarm(1, &mut NoRandom)?.map(Alarm::deadline),
+            Some(1000)
+        );
         assert!(service.next_persist()?.is_none());
         Ok(())
     }

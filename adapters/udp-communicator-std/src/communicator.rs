@@ -2,12 +2,11 @@
 #[cfg(feature = "pils-identity")]
 use crate::driver::Time;
 use crate::{
-    address::PeerTarget,
     discovery::{self, Discovered},
     ipc::{Capacity, CheckedCapacity},
     plaintext,
     replay::{Journal, JournalError},
-    socket::{DatagramSocket, Receipt, SocketError},
+    socket::{DatagramSocket, PeerTarget, Receipt, SocketError},
     transport::{self, Event},
 };
 use gnunet_service_runtime::{
@@ -729,10 +728,9 @@ impl<'id> Communicator<'id> {
             .get(socket)
             .filter(|socket| !socket.is_closed())
             .ok_or(Error::Closed)?;
-        if !target.matches_bound(original.local_address()) {
-            return Err(Error::InvalidInput.into());
+        if !original.owns_target(target) {
+            return Err(Error::Stale.into());
         }
-        let family = original.family();
         let context = self.endpoint_context(now);
         self.endpoints.prepare(
             Path {
@@ -740,7 +738,6 @@ impl<'id> Communicator<'id> {
                 target,
                 socket,
             },
-            family,
             context,
             classify,
         )
@@ -828,7 +825,7 @@ impl<'id> Communicator<'id> {
                     return Ok(Some(Activity::Command));
                 };
                 let endpoint = self.endpoints.get_mut(index).ok_or(Error::Stale)?;
-                let target = endpoint.target();
+                let target = endpoint.native_target();
                 let socket = self
                     .sockets
                     .get_mut(endpoint.socket())
@@ -870,7 +867,7 @@ impl<'id> Communicator<'id> {
                             callback,
                         };
                         let reservation = reservation?;
-                        match socket.queue_with_completion(target, packet, reservation.slot()) {
+                        match socket.queue_peer(target, packet, Some(reservation.slot())) {
                             Ok(()) => {
                                 let _slot = reservation.insert(completion);
                             }

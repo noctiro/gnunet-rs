@@ -1,6 +1,7 @@
 //! Exact public UDP communicator TRANSPORT IPC fields, without callback authority.
 //! Numeric ids stay original wire bytes. Parsing/encoding alone admits no send,
 //! native completion, replay commit, cryptographic ACK or current identity.
+use gnunet_service_runtime::network::numeric_label;
 use gnunet_types::Error;
 use gnunet_udp_communicator_core::{PeerId, wire::Ack};
 use gnunet_wire::official::{
@@ -287,11 +288,7 @@ struct NumericAddress(SocketAddr);
 
 impl fmt::Display for NumericAddress {
     fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            output,
-            "{ADDRESS_PREFIX}{}",
-            crate::address::unscoped(self.0)
-        )
+        write!(output, "{ADDRESS_PREFIX}{}", numeric_label(self.0))
     }
 }
 

@@ -4,7 +4,10 @@ use crate::{
     wire::{BurstMessage, MESSAGE_BYTES},
 };
 use gnunet_service_runtime::clock::{ClockSample, ClockSubscription, RuntimeClock};
-use gnunet_service_runtime::network::{SocketOpenError, SocketPolicy};
+use gnunet_service_runtime::network::{
+    IpFamily, SocketOpenError, SocketPolicy,
+    listener_socket::{BindAddress, BindError, bind_datagram},
+};
 use gnunet_types::Error as Fault;
 use std::{
     future::{Future, poll_fn},
@@ -25,45 +28,11 @@ use zeroize::{Zeroize, Zeroizing};
 // filling this buffer is explicitly classified as possibly truncated, never as
 // a 36-byte burst and never as a complete ordinary application datagram.
 const RECEIVE_BYTES: usize = 65_536;
-fn bind_scan_socket(
-    address: SocketAddr,
-    socket_policy: &SocketPolicy,
-) -> Result<std::net::UdpSocket, (IoAction, io::Error)> {
-    let socket = socket_policy
-        .open_udp(address)
-        .map_err(|error| match error {
-            SocketOpenError::FamilyUnavailable(error) | SocketOpenError::Create(error) => {
-                (IoAction::Bind, error)
-            }
-            SocketOpenError::Protection(error) => (IoAction::Prepare, error),
-        })?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsSocket;
-        gnunet_native::network::set_exclusive_address_use(socket.as_socket())
-            .map_err(|error| (IoAction::Bind, error))?;
-    }
-    socket
-        .bind(&address.into())
-        .map_err(|error| (IoAction::Bind, error))?;
-    Ok(socket.into())
-}
 
-#[cfg(all(test, unix))]
-mod socket_policy_tests {
-    use super::*;
-
-    #[test]
-    fn preparation_refusal_cannot_be_an_occupied_scan_port() -> io::Result<()> {
-        let policy = SocketPolicy::protected(|_| Err(io::ErrorKind::AddrInUse.into()));
-        let result = bind_scan_socket(SocketAddr::from(([127, 0, 0, 1], 0)), &policy);
-        if !matches!(result, Err((IoAction::Prepare, error)) if error.kind() == io::ErrorKind::AddrInUse)
-        {
-            return Err(io::Error::other(
-                "protection refusal was reclassified as bind occupancy",
-            ));
-        }
-        Ok(())
+fn scan_bind_action(error: &BindError) -> IoAction {
+    match error {
+        BindError::Open(SocketOpenError::Protection(_)) => IoAction::Prepare,
+        _ => IoAction::Bind,
     }
 }
 
@@ -105,7 +74,7 @@ pub struct Burst<'id> {
     hard: Instant,
     alarm: Option<Pin<Box<Sleep>>>,
     default: Option<Arc<UdpSocket>>,
-    local: SocketAddr,
+    local: BindAddress,
     started: bool,
     default_written: bool,
     default_expires: Option<Instant>,
@@ -268,10 +237,11 @@ impl<'id> Burst<'id> {
         })?;
         if local.port() == 0
             || parameters.remote.port() == 0
-            || local.is_ipv4() != parameters.remote.is_ipv4()
+            || !IpFamily::from(local).matches_native(parameters.remote)
         {
             return Err(Fault::InvalidInput.into());
         }
+        let local_bind = BindAddress::new(local).map_err(|_| Fault::InvalidInput)?;
         match default.peer_addr() {
             Ok(_) => return Err(Fault::InvalidInput.into()),
             Err(error) if error.kind() == io::ErrorKind::NotConnected => {}
@@ -304,7 +274,7 @@ impl<'id> Burst<'id> {
             hard,
             alarm: None,
             default: Some(default),
-            local,
+            local: local_bind,
             started: false,
             default_written: false,
             default_expires: None,
@@ -624,7 +594,7 @@ impl<'id> Burst<'id> {
             self.finish(Cause::Deadline(DeadlineKind::Hard));
             return;
         }
-        if self.next_port == u32::from(self.local.port()) {
+        if self.next_port == u32::from(self.local.address().port()) {
             self.next_port += 1;
         }
         if self.next_port > u32::from(u16::MAX) {
@@ -637,28 +607,26 @@ impl<'id> Burst<'id> {
         if self.end.is_some() {
             return;
         }
-        let mut local = self.local;
-        local.set_port(port);
         // Anchor once before creating/exposing the descriptor. Attaching it to
         // the reactor or a later pending send cannot extend this original bound.
         let Some(expires) = self.later(self.limits.socket_lifetime) else {
             return;
         };
         self.report.ports_attempted += 1;
-        let std_socket = match bind_scan_socket(local, &self.socket_policy) {
+        let std_socket = match bind_datagram(self.local.with_port(port), &self.socket_policy) {
             Ok(socket) => socket,
-            Err((IoAction::Bind, error)) if error.kind() == io::ErrorKind::AddrInUse => {
+            Err(BindError::AddressInUse(error)) => {
                 observe(Event::Occupied {
                     port,
                     error: &error,
                 });
                 return;
             }
-            Err((action, error)) => {
+            Err(error) => {
                 self.finish(Cause::Io {
-                    action,
+                    action: scan_bind_action(&error),
                     port,
-                    error,
+                    error: error.into(),
                 });
                 return;
             }
@@ -679,7 +647,7 @@ impl<'id> Burst<'id> {
                 drop(std_socket);
                 self.finish(Cause::Io {
                     action: IoAction::ReceivePolicy,
-                    port: local.port(),
+                    port,
                     error,
                 });
                 return;
@@ -768,7 +736,8 @@ impl<'id> Burst<'id> {
             if self.expire_native() && self.end.is_some() {
                 return Poll::Ready(self.status());
             }
-            let packet = self.packet(self.local.port());
+            let local_port = self.local.address().port();
+            let packet = self.packet(local_port);
             let result = match &self.default {
                 Some(socket) => socket.poll_send_to(cx, &packet, self.parameters.remote),
                 None => {
@@ -777,7 +746,7 @@ impl<'id> Burst<'id> {
                 }
             };
             if let Poll::Ready(result) = result {
-                if !self.sent(result, self.local.port()) {
+                if !self.sent(result, local_port) {
                     return Poll::Ready(self.status());
                 }
                 self.default_written = true;
@@ -950,5 +919,41 @@ impl<'id> Burst<'id> {
 impl Drop for Burst<'_> {
     fn drop(&mut self) {
         self.finish(Cause::Cancelled);
+    }
+}
+
+#[cfg(test)]
+mod scan_bind_tests {
+    use super::*;
+
+    #[test]
+    fn each_family_can_scan_the_same_port() -> Result<(), Box<dyn std::error::Error>> {
+        use IpFamily::{V4, V6};
+
+        let policy = SocketPolicy::default();
+        for [first, second] in [[V4, V6], [V6, V4]] {
+            let first_socket = bind_datagram(BindAddress::wildcard(0, first), &policy)?;
+            let port = first_socket.local_addr()?.port();
+            let second_socket = bind_datagram(BindAddress::wildcard(port, second), &policy)?;
+            assert_eq!(second_socket.local_addr()?.port(), port);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preparation_refusal_cannot_be_an_occupied_scan_port() -> io::Result<()> {
+        let policy = SocketPolicy::protected(|_| Err(io::ErrorKind::AddrInUse.into()));
+        let address = BindAddress::new(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+        let Err(error @ BindError::Open(SocketOpenError::Protection(_))) =
+            bind_datagram(address, &policy)
+        else {
+            return Err(io::Error::other(
+                "protection refusal was reclassified as bind occupancy",
+            ));
+        };
+        assert_eq!(scan_bind_action(&error), IoAction::Prepare);
+        assert_eq!(io::Error::from(error).kind(), io::ErrorKind::AddrInUse);
+        Ok(())
     }
 }

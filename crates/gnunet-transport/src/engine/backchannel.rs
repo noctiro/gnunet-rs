@@ -48,11 +48,11 @@ impl Engine {
             c.role == Role::Communicator && c.prefix.as_deref() == Some(envelope.communicator)
         }) else {
             self.backchannel_drop(Error::NotFound);
-            return Ok(NetworkStep::Processed(false));
+            return Ok(NetworkStep::Handled);
         };
-        if !self.output_room(1) {
+        if !self.output.room(1) {
             self.backchannel_drop(Error::Capacity);
-            return Ok(NetworkStep::Processed(false));
+            return Ok(NetworkStep::Handled);
         }
         let client = client.id.clone();
         let range = envelope.message_range();
@@ -70,7 +70,7 @@ impl Engine {
                     client,
                     bytes: bytes.into(),
                 });
-                Ok(NetworkStep::Processed(false))
+                Ok(NetworkStep::Handled)
             }
             Err(error) => Ok(NetworkStep::LocalFailure(error)),
         }

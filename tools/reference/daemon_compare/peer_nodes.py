@@ -80,7 +80,7 @@ def node_config(harness, root, config, family, port, *, rust, transport=Transpor
 
 
 def start_c(harness, root, output, family, reference, program, private, *, transport=Transport.TCP, label="c",
-            readiness_interval=.02, start_actor=None, trace_validation=False):
+            readiness_interval=.02, start_actor=None, trace_transport=False):
     # C can advertise the configured port instead of the port assigned by bind.
     # Select a nonzero loopback port and verify its owner before sharing a HELLO.
     port = reserve_port(family, transport)
@@ -94,11 +94,12 @@ def start_c(harness, root, output, family, reference, program, private, *, trans
     for name in C_START_ORDER:
         options = {"cwd": root} if transport is Transport.QUIC and name == "communicator" else {}
         actor_env = env
-        if name == "transport" and trace_validation:
-            # Reuse the daemon stderr log and limit DEBUG to the validation exchange.
+        if name == "transport" and trace_transport:
+            # Trace admission and delivery metadata. CORE debug can log keys.
             actor_env = env | {"GNUNET_FORCE_LOG": "/".join(
                 f";gnunet-service-transport[.]c$;^{function}$;;DEBUG" for function in (
                     "validation_transmit_on_queue", "handle_validation_challenge", "handle_validation_response",
+                    "handle_client_send", "check_vl_transmission", "queue_send_msg", "finish_handling_raw_message",
                 )
             )}
         actor = launch(f"{label}-{name}", [program[name], "-c", config, "-L", "ERROR"], env=actor_env, **options)

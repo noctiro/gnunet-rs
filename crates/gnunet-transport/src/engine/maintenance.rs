@@ -38,10 +38,19 @@ impl Engine {
             return Ok(None);
         }
         let bytes = frame.bytes();
-        let kind = Frame::decode(bytes)?.header().message_type().value();
+        let kind = Frame::decode(bytes)?.header().message_type();
         if !matches!(
             kind,
-            1200 | 1201 | 1202 | 1204 | 1205 | 1207 | 1208 | 1210 | 1222 | 1254
+            mt::TRANSPORT_ADD_ADDRESS
+                | mt::TRANSPORT_DEL_ADDRESS
+                | mt::TRANSPORT_INCOMING_MSG
+                | mt::TRANSPORT_QUEUE_SETUP
+                | mt::TRANSPORT_QUEUE_TEARDOWN
+                | mt::TRANSPORT_QUEUE_CREATE_OK
+                | mt::TRANSPORT_QUEUE_CREATE_FAIL
+                | mt::TRANSPORT_SEND_MSG_ACK
+                | mt::TRANSPORT_QUEUE_UPDATE
+                | mt::TRANSPORT_BURST_FINISHED
         ) {
             return Ok(None);
         }
@@ -104,7 +113,7 @@ impl Engine {
         request: communicator::Request<'_>,
         times: Times,
     ) -> Result<bool, Error> {
-        let (needed, limit) = match request {
+        Ok(match request {
             communicator::Request::Register { .. } | communicator::Request::Backchannel { .. } => {
                 return Ok(false);
             }
@@ -122,12 +131,11 @@ impl Engine {
                 {
                     return Ok(false);
                 }
-                (0, self.limits.messages + self.limits.control_messages)
+                true
             }
-            communicator::Request::QueueDown { peer, id } => (
-                self.retirement_outputs(owner, peer, id, times.monotonic().0)?,
-                self.limits.messages + self.limits.control_messages,
-            ),
+            communicator::Request::QueueDown { peer, id } => {
+                self.queue_retirement_fits(owner, peer, id, times.monotonic().0)
+            }
             communicator::Request::Sent {
                 peer,
                 queue,
@@ -138,99 +146,80 @@ impl Engine {
                     a.key.matches_queue(&self.peers, owner, peer, queue) && !a.retired
                 }) =>
             {
-                (
-                    self.retirement_outputs(owner, peer, queue, times.monotonic().0)?,
-                    self.limits.messages + self.limits.control_messages,
-                )
+                self.queue_retirement_fits(owner, peer, queue, times.monotonic().0)
             }
             communicator::Request::Incoming {
+                peer,
                 flow_control,
                 message,
                 ..
-            } => {
-                let (needed, ordinary) = self.incoming_outputs(message)?;
-                (
-                    needed
-                        .checked_add(usize::from(flow_control))
-                        .ok_or(Error::Overflow)?,
-                    if ordinary {
-                        self.limits.messages
-                    } else {
-                        self.limits.messages + self.limits.control_messages
-                    },
-                )
-            }
-            _ => (0, self.limits.messages + self.limits.control_messages),
-        };
-        Ok(self
-            .output
-            .len()
-            .checked_add(needed)
-            .is_some_and(|n| n <= limit))
+            } => self.incoming_fits(peer, message, flow_control)?,
+            _ => true,
+        })
     }
 
     /// Upper bound for one decoded network envelope. Reassembly may expose a
     /// validation or CORE payload, so reserve both possibilities before its
     /// original assembly/FC ownership can change. No space means no mutation.
-    fn incoming_outputs(&self, bytes: &[u8]) -> Result<(usize, bool), Error> {
-        let cores = || self.clients.iter().filter(|c| c.role == Role::Core).count();
+    fn incoming_fits(&self, peer: PeerId, bytes: &[u8], flow_control: bool) -> Result<bool, Error> {
+        let credit = usize::from(flow_control);
         let Ok(frame) = Frame::decode(bytes) else {
             // A malformed remote body belongs to the original network drop
-            // path, not the physical communicator's local protocol errors.
-            return Ok((0, false));
+            // path; only its physical credit needs a slot.
+            return Ok(self.output.room(credit));
         };
-        Ok(match frame.header().message_type().value() {
-            1303 | 1221 | 1217 | 1218 | 1219 => (0, false),
-            1304 | 1214 => (cores().checked_add(1).ok_or(Error::Overflow)?, true),
-            1213 => (1, false),
-            1216 => {
+        let needed = match frame.header().message_type() {
+            mt::TRANSPORT_ADDRESS_VALIDATION_RESPONSE if Validation::decode(bytes).is_ok() => {
+                return Ok(self.output.room_within(1, self.limits.messages)
+                    && self.peer_connect_fits(self.peers.position(peer), 1 + credit));
+            }
+            mt::TRANSPORT_FRAGMENT => {
+                let cores = self.clients.iter().filter(|c| c.role == Role::Core).count();
+                let needed = cores.checked_add(1 + credit).ok_or(Error::Overflow)?;
+                return Ok(self.output.room_within(needed, self.limits.messages));
+            }
+            mt::TRANSPORT_ADDRESS_VALIDATION_CHALLENGE
+            | mt::TRANSPORT_ADDRESS_VALIDATION_RESPONSE
+            | mt::TRANSPORT_FLOW_CONTROL
+            | mt::TRANSPORT_RELIABILITY_ACK
+            | mt::TRANSPORT_DV_LEARN
+            | mt::TRANSPORT_DV_BOX => 0,
+            mt::TRANSPORT_BACKCHANNEL_ENCAPSULATION => 1,
+            mt::TRANSPORT_RELIABILITY_BOX => {
                 match p2p::Reliable::decode(bytes) {
                     Ok(boxed)
                         if Frame::decode(boxed.message).is_ok_and(|inner| {
-                            !matches!(inner.header().message_type().value(), 1214 | 1216)
+                            !matches!(
+                                inner.header().message_type(),
+                                mt::TRANSPORT_FRAGMENT | mt::TRANSPORT_RELIABILITY_BOX
+                            )
                         }) =>
                     {
-                        self.incoming_outputs(boxed.message)?
+                        return self.incoming_fits(peer, boxed.message, flow_control);
                     }
                     // The real network handler records the exact decode or
                     // nesting refusal and emits only the original FC response.
-                    Ok(_) | Err(_) => (0, false),
+                    Ok(_) | Err(_) => 0,
                 }
             }
-            _ => (
-                self.clients
-                    .iter()
-                    .filter(|c| c.role == Role::Core && c.payload)
-                    .count(),
-                false,
-            ),
-        })
+            _ => self
+                .clients
+                .iter()
+                .filter(|c| c.role == Role::Core && c.payload)
+                .count(),
+        };
+        Ok(self
+            .output
+            .room(needed.checked_add(credit).ok_or(Error::Overflow)?))
     }
 
-    /// Mirror only refresh's possible output count after this exact original
-    /// queue disappears. Keeping already-consumed FC/CORE debts is essential
-    /// when a full domain FIFO temporarily prevents their real responses.
-    fn retirement_outputs(
-        &self,
-        owner: &ClientId,
-        peer: PeerId,
-        queue: u32,
-        now: u64,
-    ) -> Result<usize, Error> {
+    /// Check publication against the paths that survive this exact queue.
+    fn queue_retirement_fits(&self, owner: &ClientId, peer: PeerId, queue: u32, now: u64) -> bool {
         let Some(slot) = self.peers.position(peer) else {
-            return Ok(0);
+            return true;
         };
-        let paths = if self.peers[slot].virtual_mtu(now).is_some() {
-            PathState::Reachable
-        } else {
-            PathState::direct(
-                self.routes
-                    .for_peer(peer)
-                    .filter(|q| !(q.owner == *owner && q.description.id == queue)),
-                now,
-            )
-        };
-        self.refresh_outputs(slot, paths)
+        let paths = self.peer_paths_except(slot, now, Some((owner, queue)));
+        self.peer_refresh_fits(slot, paths)
     }
 }
 

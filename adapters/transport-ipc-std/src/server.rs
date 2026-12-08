@@ -393,10 +393,12 @@ impl Server {
     /// Flush untagged output for the exact retiring DV source without reading
     /// new requests or closing unrelated CORE clients. Tagged output still
     /// belongs to the bridge. Queuing a flow-control reply grants no remote ACK.
+    /// The caller must register a wake at `hard` while this returns pending.
     pub fn poll_retiring_dv_outputs(
         &mut self,
         cx: &mut Context<'_>,
         source: &gnunet_transport::dv_bridge::Source,
+        hard: Instant,
         store: &mut impl AddressStore,
     ) -> Poll<Result<(), Error>> {
         if self.engine.dv_current_source() != Some(source) {
@@ -404,6 +406,9 @@ impl Server {
         }
         if self.engine.dv_source_accepting() {
             return Poll::Ready(Err(Error::NotReady));
+        }
+        if Instant::now() >= hard {
+            return Poll::Ready(Err(Error::Deadline));
         }
         self.poll_original_outputs(cx, store)
     }

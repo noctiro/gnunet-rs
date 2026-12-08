@@ -140,6 +140,7 @@ pub(super) struct Sends {
     // may move index entries, but never needs to move unrelated receipts.
     index: VecDeque<Entry>,
     rows: slots::Arena<Receipt>,
+    limit: usize,
 }
 
 impl Sends {
@@ -148,6 +149,7 @@ impl Sends {
         Ok(Self {
             index: VecDeque::new(),
             rows: slots::Arena::new(limit)?,
+            limit,
         })
     }
 
@@ -159,9 +161,13 @@ impl Sends {
         self.index.is_empty()
     }
 
-    pub(super) fn reserve(&mut self, limit: usize) -> Result<(), Error> {
-        slots::reserve_deque(&mut self.index, limit)?;
-        self.rows.reserve(limit)
+    pub(super) fn room(&self) -> bool {
+        self.len() < self.limit
+    }
+
+    pub(super) fn reserve(&mut self) -> Result<(), Error> {
+        slots::reserve_deque(&mut self.index, self.limit)?;
+        self.rows.reserve(self.limit)
     }
 
     pub(super) fn push(&mut self, mid: [u8; 8], receipt: Receipt) {

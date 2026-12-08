@@ -211,9 +211,12 @@ These checks observe current state; callers still serialize namespace
 administration around use. Dropping the owner releases the lock without unlinking.
 
 `PrivateFileSnapshot::confirm_read` uses metadata captured before reading to
-bind verified bytes to the selected name and held file. FreeBSD UFS ctime-only
-changes after publication require bounded SHA-256 readback of the same file,
-with stable metadata and a matching name, before updating the cached fence.
+bind verified bytes to the selected name and held file. `SnapshotStream`
+checks the transferred extent against the original observation.
+`FileSnapshot` holds a regular replacement target. FreeBSD can update ctime
+after rename or unlink; a ctime-only change requires bounded readback of the
+same bytes before updating the cached observation. Regular files beyond the
+caller's readback budget still require exact metadata.
 
 ### File observations and reads
 

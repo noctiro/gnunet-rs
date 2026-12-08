@@ -16,7 +16,7 @@ pub(super) struct Target(Authority);
 impl Target {
     pub(super) fn new(remote: SocketAddr) -> Result<Self, Failure> {
         Ok(Self(
-            Authority::try_from(crate::route::label(remote).to_string())
+            Authority::try_from(gnunet_service_runtime::network::numeric_label(remote).to_string())
                 .map_err(http::Error::from)?,
         ))
     }

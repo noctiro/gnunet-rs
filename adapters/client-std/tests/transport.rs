@@ -2,9 +2,11 @@
 #![forbid(unsafe_code)]
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use gnunet_client_host::Endpoint;
     use gnunet_client_host::channel::{Channel, ConnectionStep};
     use gnunet_client_host::resolution::{AddressLookup, ResolutionContext, ResolutionTimer};
-    use gnunet_client_host::{ConnectionAttempt, Endpoint, EndpointSource, LiveConfiguration};
+    use gnunet_client_host::{ConnectionAttempt, EndpointSource, LiveConfiguration};
     use gnunet_service_runtime::{
         clock::{RuntimeClock, SystemClock},
         connection::{Connection, ConnectionLease},

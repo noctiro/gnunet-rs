@@ -4,8 +4,7 @@ use crate::{P256Key, certificate_pem};
 use gnunet_native::{
     DirectorySync,
     filesystem::{
-        BoundDirectory, EntryInfo, FileIdentity, FileInfo, WriterNamespace, file_info,
-        private_parents,
+        BoundDirectory, EntryInfo, FileIdentity, FileSnapshot, WriterNamespace, private_parents,
         publication::{self, Destination, Published},
     },
 };
@@ -14,6 +13,10 @@ use std::{error::Error, ffi::OsStr, fmt, fs::File, io, path::Path};
 use time::{Duration, OffsetDateTime};
 
 const LOCK: &str = ".gnunet-transport-credentials.lock";
+/// Maximum encoded private key size for transport credential files.
+pub const TRANSPORT_KEY_BYTES: usize = 64 * 1024;
+/// Maximum encoded certificate chain size for transport credential files.
+pub const TRANSPORT_CERTIFICATE_BYTES: usize = 1024 * 1024;
 type Cause = Box<dyn Error + Send + Sync>;
 
 /// A newly published transport pair and its original in-memory TLS inputs.
@@ -98,10 +101,14 @@ fn publish_pair(
     } else {
         Some(cert_dir.lock_writer(LOCK.into())?)
     };
-    let key = Slot::select(&key_guard, key)?;
-    let cert = Slot::select(cert_guard.as_ref().unwrap_or(&key_guard), cert)?;
+    let key = Slot::select(&key_guard, key, TRANSPORT_KEY_BYTES as u64)?;
+    let cert = Slot::select(
+        cert_guard.as_ref().unwrap_or(&key_guard),
+        cert,
+        TRANSPORT_CERTIFICATE_BYTES as u64,
+    )?;
     if let (Some(key), Some(cert)) = (&key.prior, &cert.prior) {
-        if key.info.identity == cert.info.identity {
+        if key.initial().identity == cert.initial().identity {
             return Err(invalid("key and certificate select the same original file").into());
         }
         if !matches!(mode, PublicationMode::RotateHttps) {
@@ -210,19 +217,14 @@ impl<'a> OutputPath<'a> {
     }
 }
 
-struct Prior {
-    info: FileInfo,
-    _original: File,
-}
-
 struct Slot<'a> {
     parent: &'a WriterNamespace,
     output: OutputPath<'a>,
-    prior: Option<Prior>,
+    prior: Option<FileSnapshot>,
 }
 
 impl<'a> Slot<'a> {
-    fn select(parent: &'a WriterNamespace, output: OutputPath<'a>) -> io::Result<Self> {
+    fn select(parent: &'a WriterNamespace, output: OutputPath<'a>, limit: u64) -> io::Result<Self> {
         parent.verify()?;
         let directory = parent.directory();
         let name = output.name;
@@ -233,22 +235,16 @@ impl<'a> Slot<'a> {
                 if matches!(lock, EntryInfo::File(lock) if lock.identity == info.identity) {
                     return Err(invalid("credential path aliases the writer lock"));
                 }
-                if file_info(&original)? != EntryInfo::File(info) {
-                    return Err(io::Error::other(
-                        "credential destination changed during selection",
-                    ));
-                }
-                Some(Prior {
-                    info,
-                    _original: original,
-                })
+                Some(FileSnapshot::capture(
+                    directory, name, original, info, limit,
+                )?)
             }
             Ok(_) => return Err(invalid("credential destination is not a regular file")),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
         #[cfg(windows)]
-        output.verify_consumer_view(prior.as_ref().map(|prior| prior.info.identity))?;
+        output.verify_consumer_view(prior.as_ref().map(|prior| prior.initial().identity))?;
         Ok(Self {
             parent,
             output,
@@ -258,20 +254,23 @@ impl<'a> Slot<'a> {
 
     fn verify(&self) -> io::Result<()> {
         self.parent.verify()?;
-        let named = self.parent.directory().entry_info(self.output.name);
-        match (self.prior.as_ref(), named) {
-            (None, Err(error)) if error.kind() == io::ErrorKind::NotFound => {}
-            (Some(prior), Ok(EntryInfo::File(info))) if prior.info == info => {}
-            (_, Err(error)) => return Err(error),
-            _ => {
-                return Err(io::Error::other(
-                    "credential destination changed before replacement",
-                ));
+        let directory = self.parent.directory();
+        if let Some(prior) = &self.prior {
+            prior.verify(directory, self.output.name)?;
+        } else {
+            match directory.entry_info(self.output.name) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+                Ok(_) => {
+                    return Err(io::Error::other(
+                        "credential destination appeared before replacement",
+                    ));
+                }
             }
         }
         #[cfg(windows)]
         self.output
-            .verify_consumer_view(self.prior.as_ref().map(|prior| prior.info.identity))?;
+            .verify_consumer_view(self.prior.as_ref().map(|prior| prior.initial().identity))?;
         Ok(())
     }
 

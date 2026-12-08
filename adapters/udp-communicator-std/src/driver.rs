@@ -3,16 +3,16 @@
 //! enclosing communicator. No substitute TRANSPORT, PILS or service is created.
 pub use crate::ipc::Capacity;
 use crate::{
-    address::PeerTarget,
     ipc::{CheckedCapacity, RECEIVE_EFFECT_FRAMES, incoming_frame_bound},
     plaintext,
     replay::{Journal, JournalError},
-    socket::{DatagramSocket, Receipt, SocketError},
+    socket::{DatagramSocket, PeerTarget, Receipt, SocketError},
     transport::{self, Event, Queue},
 };
 use gnunet_service_runtime::{
     connection::Connection,
     framing::{Class, Framed, OwnedFrame, ReadStep},
+    network::numeric_label,
 };
 use gnunet_types::{Entropy, Error};
 use gnunet_udp_communicator_core::{
@@ -197,10 +197,7 @@ impl Driver {
             capacity,
             transmit: policy,
         } = configuration;
-        let target = PeerTarget::new(target)?;
-        if !target.matches_bound(socket.local_address()) {
-            return Err(Error::InvalidInput.into());
-        }
+        let target = socket.peer_target(target)?;
         let capacity = capacity.validate()?;
         let sender = Sender::new(local, peer, socket.layout(), policy, now)?;
         let receiver = Receiver::new(
@@ -418,9 +415,8 @@ impl Driver {
                 address,
             } => {
                 let accepted = peer == self.peer
-                    && transport::parse_address(address).is_ok_and(|target| {
-                        target == crate::address::unscoped(self.target.address())
-                    });
+                    && transport::parse_address(address)
+                        .is_ok_and(|target| target == numeric_label(self.target.address()));
                 self.push(frozen(8, |out| transport::created(request, accepted, out))?)?;
             }
             Event::Send {
@@ -448,7 +444,7 @@ impl Driver {
                     match prepared {
                         Ok(packet) => {
                             let mode = packet.mode();
-                            match self.socket.queue(self.target.address(), packet) {
+                            match self.socket.queue_peer(self.target, packet, None) {
                                 Ok(()) => self.completion = Some(Completion { mode, result }),
                                 Err(rejected) => {
                                     drop(rejected.value);

@@ -1,7 +1,7 @@
 //! Resolve official queue labels using native sockets and live endpoint state.
-use crate::address::{LinkLocal, PeerTarget, QueueDestination, bound_zone};
-use crate::discovery::validation::Scoped;
-use std::{io, net::SocketAddr, num::NonZeroU32};
+use crate::{address::QueueDestination, discovery::validation::Scoped, socket::PeerTarget};
+use gnunet_service_runtime::network::{LinkLocalEndpoint, link_local_zone};
+use std::{io, net::SocketAddr};
 
 use super::{
     Activity, AddressUse, Communicator, DatagramSocket, Endpoint, EndpointAdmission,
@@ -83,28 +83,23 @@ impl Communicator<'_> {
     ) -> Result<Route, Error> {
         match destination {
             QueueDestination::Portable(endpoint) => {
-                let target = PeerTarget::from(endpoint);
-                if let Some((_, endpoint)) = self.endpoints.contact(peer, target.address(), None) {
+                let mut existing = self.endpoints.contacts(peer, endpoint.address());
+                if let Some((_, first)) = existing.next() {
                     return Ok(Route::Existing {
-                        live: self.reusable(endpoint, now),
+                        live: self.reusable(first, now)
+                            || existing.any(|(_, endpoint)| self.reusable(endpoint, now)),
                     });
                 }
-                let (socket, _) = self
-                    .default_for(IpFamily::from(target.address()))
-                    .filter(|(_, local)| target.matches_bound(local.local_address()))
+                let (socket, local) = self
+                    .default_for(IpFamily::from(endpoint.address()))
                     .ok_or(Error::NotReady)?;
                 Ok(Route::New {
-                    target,
+                    target: local.portable_target(endpoint)?,
                     socket,
                     discovery: None,
                 })
             }
-            QueueDestination::LinkLocal(target) => {
-                let bound = self.default_for(IpFamily::V6).and_then(|(socket, local)| {
-                    bound_zone(local.local_address()).map(|zone| (socket, zone))
-                });
-                self.scoped_route(peer, target, bound, now)
-            }
+            QueueDestination::LinkLocal(target) => self.scoped_route(peer, target, now),
         }
     }
 
@@ -119,21 +114,22 @@ impl Communicator<'_> {
 
     fn reusable(&self, endpoint: &Endpoint, now: u64) -> bool {
         self.endpoints.live_at(endpoint, now)
-            && self.sockets.get(endpoint.socket()).is_some_and(|socket| {
-                !socket.is_closed()
-                    && endpoint
-                        .native_target()
-                        .matches_bound(socket.local_address())
-            })
+            && self
+                .sockets
+                .get(endpoint.socket())
+                .is_some_and(|socket| socket.owns_target(endpoint.native_target()))
     }
 
-    pub(super) fn scoped_route(
+    fn scoped_route(
         &self,
         peer: PeerId,
-        target: LinkLocal,
-        bound: Option<(usize, NonZeroU32)>,
+        target: LinkLocalEndpoint,
         now: u64,
     ) -> Result<Route, Error> {
+        let bound = self.default_for(IpFamily::V6).and_then(|(socket, local)| {
+            local.bound_link_target(target).map(|route| (socket, route))
+        });
+        let bound_zone = bound.and_then(|(_, route)| link_local_zone(route.address()));
         let mut live_zone = None;
         let mut retiring = false;
         for (_, endpoint) in self.endpoints.for_peer_from(peer, 0) {
@@ -141,10 +137,10 @@ impl Communicator<'_> {
             if !target.matches(address) {
                 continue;
             }
-            let Some(zone) = bound_zone(address) else {
+            let Some(zone) = link_local_zone(address) else {
                 continue;
             };
-            if bound.is_some_and(|(_, explicit)| explicit != zone) {
+            if bound_zone.is_some_and(|explicit| explicit != zone) {
                 continue;
             }
             if self.reusable(endpoint, now) {
@@ -163,9 +159,9 @@ impl Communicator<'_> {
                 live: live_zone.is_some(),
             });
         }
-        if let Some((socket, zone)) = bound {
+        if let Some((socket, target)) = bound {
             return Ok(Route::New {
-                target: target.through(zone),
+                target,
                 socket,
                 discovery: None,
             });
@@ -176,9 +172,12 @@ impl Communicator<'_> {
             .resolve(peer, target, now)?
             .ok_or(Error::NotReady)?;
         let socket = scope.socket();
-        if self.sockets.defaults().get(socket).is_none_or(|native| {
-            native.is_closed() || !native.local_address().ip().is_unspecified()
-        }) {
+        if self
+            .sockets
+            .defaults()
+            .get(socket)
+            .is_none_or(|native| !native.owns_target(scope.target()))
+        {
             return Err(Error::NotReady);
         }
         Ok(Route::New {

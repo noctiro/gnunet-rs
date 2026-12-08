@@ -269,7 +269,7 @@ class GnsProfileTests(TestCase):
     def test_actors_match_the_official_build_contract(self):
         services = {role for role, _ in (*SERVICE_ORDER, *RESOLUTION_SERVICES)}
         self.assertEqual(services - {"statistics"} | {"client", "identity-cli", "namestore-cli", "arm",
-                                                      "dht-hello", "dht-monitor"},
+                                                      "dht-get", "dht-hello", "dht-monitor"},
                          set(OPTIONAL_ACTORS["gns"].executables))
 
     def test_peer_configs_keep_the_resolver_mq_separate_from_its_backend(self):
@@ -404,7 +404,7 @@ class GnsProfileTests(TestCase):
         observe(2, request, 445, b"")
 
         def row(records):
-            return frame(443, pack("!IQHHHH", RID, 1, len(LABEL), 1, len(records), len(KEY)), records)
+            return frame(443, pack("!IQHHHH", RID, 1, len(LABEL), len(records), 1, len(KEY)), records)
 
         self.assertIs(observe(2, reply, 443, row(PRIVATE_A)), phase.stale_gate)
         self.assertIs(observe(1, reply, 443, row(TOMBSTONE)), phase.successor_gate)
@@ -457,7 +457,7 @@ class GnsProfileTests(TestCase):
 
         def monitor(*records):
             data = body(*records)
-            return frame(443, pack("!IQHHHH", RID, 1, len(LABEL), len(records), len(data), len(KEY)), data)
+            return frame(443, pack("!IQHHHH", RID, 1, len(LABEL), len(data), len(records), len(KEY)), data)
 
         self.assertIs(observe(1, reply, ns.RECORD_RESULT, monitor(private, old)), phase.stale_gate)
         self.assertIs(observe(1, reply, ns.RECORD_RESULT, monitor(new, private)), phase.successor_gate)
@@ -466,7 +466,7 @@ class GnsProfileTests(TestCase):
 
         def authoritative(*records):
             data = body(*records)
-            return frame(438, pack("!IHHHhHH", RID, len(LABEL), len(records), len(data), 1, 0, len(KEY)), data)
+            return frame(438, pack("!IHHHhHH", RID, len(LABEL), len(data), len(records), 1, 0, len(KEY)), data)
 
         with self.assertRaisesRegex(ValueError, "did not confirm replace-monitor"):
             observe(2, reply, ns.LOOKUP_RESPONSE, authoritative(private, old))
@@ -529,7 +529,7 @@ class GnsProfileTests(TestCase):
         def row(rid, *records):
             data = b"".join(pack("!QHHI", record.expiration, len(record.data), record.flags, record.record_type)
                             + record.data for record in records)
-            return frame(443, pack("!IQHHHH", rid, 1, len(LABEL), len(records), len(data), len(KEY)), data)
+            return frame(443, pack("!IQHHHH", rid, 1, len(LABEL), len(data), len(records), len(KEY)), data)
 
         def block(expiry, marker, derived=key):
             return pack("!II", 128, 65556) + derived + bytes(64) + pack("!Q", expiry) + marker * 16

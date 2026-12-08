@@ -23,6 +23,7 @@ use gnunet_transport::{
     Engine, PeerId, Signer, Times,
     signing::{ValidationId, ValidationMode, ValidationRequest},
 };
+use gnunet_transport_dv_bridge_host::{Actor, Bridge};
 use gnunet_transport_ipc_host::{
     NativeTurn, NativeWork, Server, Step as NativeStep, TurnProgress, maintenance::Maintenance,
 };
@@ -397,6 +398,23 @@ impl<'id, E: Entropy> Owner<'id, E> {
             return Err(Fault::Stale);
         }
         self.server.as_mut().ok_or(Fault::NotReady)
+    }
+    /// Poll the retiring scope's original server against its original output sink.
+    pub(crate) fn poll_dv_detach<'source>(
+        &mut self,
+        cx: &mut Context<'_>,
+        scope: &crate::sender::DvScope<'id>,
+        bridge: &mut Bridge<'source>,
+        actor: &Actor<'source, '_, '_, '_, '_>,
+        hard: Instant,
+    ) -> Poll<Result<(), Failure>> {
+        if self.dv_scope.as_ref() != Some(scope) {
+            return Poll::Ready(Err(Fault::Stale.into()));
+        }
+        let server = self.server.as_mut().ok_or(Fault::NotReady)?;
+        bridge
+            .poll_close(cx, server, actor, hard, &mut self.address_cache)
+            .map_err(Into::into)
     }
     /// Admit an original DV range under this actual current service identity.
     /// The scheduler keeps its original independent Actor/source/budget binding.

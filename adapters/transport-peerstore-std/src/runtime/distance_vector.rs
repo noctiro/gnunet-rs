@@ -9,6 +9,7 @@ use gnunet_transport_dv_bridge_host::{Actor, Bridge, Limits};
 use gnunet_types::{AbsoluteTime, MonoInstant};
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use tokio::time::Instant;
 
 /// The server remains owned by the runtime. The source can use its journal
 /// only while borrowing the same native ports and the verified signer.
@@ -121,11 +122,28 @@ impl<'id> Runtime<'id> {
         &mut self,
         cx: &mut Context<'_>,
         source: &Source,
+        hard: Instant,
     ) -> Poll<Result<(), Error>> {
         let (result, feed) = self.dv_retirement_turn(source, |server, journal| {
             server
-                .poll_retiring_dv_outputs(cx, source, journal)
+                .poll_retiring_dv_outputs(cx, source, hard, journal)
                 .map_err(Error::from)
+        })?;
+        native_poll_result(result, feed, &self.journal)
+    }
+
+    pub(crate) fn poll_dv_detach<'source>(
+        &mut self,
+        cx: &mut Context<'_>,
+        source: &Source,
+        bridge: &mut Bridge<'source>,
+        actor: &Actor<'source, '_, '_, '_, '_>,
+        hard: Instant,
+    ) -> Poll<Result<(), Error>> {
+        let (result, feed) = self.dv_retirement_turn(source, |server, journal| {
+            bridge
+                .poll_close(cx, server, actor, hard, journal)
+                .map_err(Error::DistanceVector)
         })?;
         native_poll_result(result, feed, &self.journal)
     }

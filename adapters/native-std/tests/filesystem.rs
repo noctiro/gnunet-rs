@@ -1,9 +1,9 @@
 //! Actual original-object reads and Windows read-only view lifetimes.
 #![cfg(any(unix, windows))]
 use gnunet_native::filesystem::{
-    BoundDirectory, Directory, EntryInfo, ExclusiveFile, FileIdentity, FileInfo, FileReader,
-    file_info, file_links, private_data_file_info, private_single_file_identity, publication,
-    validate_readonly,
+    BoundDirectory, Directory, EntryInfo, ExclusiveFile, FileIdentity, FileReader, FileSnapshot,
+    PrivateFileSnapshot, file_info, file_links, private_data_file_info,
+    private_single_file_identity, publication, validate_readonly,
 };
 use std::{
     ffi::OsStr,
@@ -15,7 +15,7 @@ use std::{
 type Result = std::result::Result<(), Box<dyn std::error::Error>>;
 
 #[test]
-fn published_file_snapshots_stay_exact_across_native_reads_and_detect_real_changes() -> Result {
+fn published_file_snapshots_survive_reads_and_detect_real_changes() -> Result {
     for destination in [
         publication::Destination::Create,
         publication::Destination::Replace,
@@ -42,25 +42,34 @@ fn published_file_snapshots_stay_exact_across_native_reads_and_detect_real_chang
                 file_info(&file), directory.entry_info(name), file_links(&file)
             ))
         })?;
-        let stage = |label| format!("{destination:?}: {label}; barrier={barrier:?}");
-        assert_published_snapshot(&directory, &file, original, &stage("published read lease"));
+        let snapshot = PrivateFileSnapshot::new(original, &expected);
+        snapshot.verify(&directory, name, &file)?;
         let reader = FileReader::from_file(&file)?;
-        assert_published_snapshot(&directory, &file, original, &stage("reader acquisition"));
         let mut bytes = [0; 32];
         reader.read_exact_at(&mut bytes, 0)?;
         assert_eq!(bytes, expected);
-        assert_published_snapshot(&directory, &file, original, &stage("exact data read"));
         assert_eq!(reader.read_at(&mut [0], 32)?, 0);
-        assert_published_snapshot(&directory, &file, original, &stage("EOF read"));
         drop(reader);
         directory.sync()?;
-        assert_published_snapshot(&directory, &file, original, &stage("directory barrier"));
+        snapshot.verify(&directory, name, &file)?;
+        let bounded = FileSnapshot::capture(&directory, name, file.try_clone()?, original, 32)?;
+        // A readback budget bounds I/O without excluding a replacement target.
+        let metadata_only = FileSnapshot::capture(
+            &directory,
+            name,
+            file.try_clone()?,
+            private_data_file_info(&file)?,
+            0,
+        )?;
 
         // The immutable read phase is over. A separately opened actual writer
         // must now invalidate the same original's exact extent fence.
         let writer = directory.open_file_for_update(name)?;
         writer.set_len(31)?;
         assert_ne!(file_info(&file)?, EntryInfo::File(original));
+        assert!(snapshot.verify(&directory, name, &file).is_err());
+        assert!(bounded.verify(&directory, name).is_err());
+        assert!(metadata_only.verify(&directory, name).is_err());
         gnunet_native::filesystem::close(writer)?;
         let (replacement, _) = publication::publish(
             &directory,
@@ -71,6 +80,9 @@ fn published_file_snapshots_stay_exact_across_native_reads_and_detect_real_chang
         )?
         .into_parts();
         assert!(!directory.same_file(name, &file)?);
+        assert!(snapshot.verify(&directory, name, &file).is_err());
+        assert!(bounded.verify(&directory, name).is_err());
+        assert!(metadata_only.verify(&directory, name).is_err());
         assert_ne!(
             FileIdentity::of(&replacement)?,
             original.identity,
@@ -80,26 +92,10 @@ fn published_file_snapshots_stay_exact_across_native_reads_and_detect_real_chang
     Ok(())
 }
 
-fn assert_published_snapshot(directory: &Directory, file: &File, expected: FileInfo, stage: &str) {
-    let held = file_info(file);
-    let named = directory.entry_info(OsStr::new("image"));
-    let links = file_links(file);
-    let qualified = private_data_file_info(file);
-    let selected = directory.same_file(OsStr::new("image"), file);
-    assert!(
-        matches!(&held, Ok(EntryInfo::File(observed)) if *observed == expected)
-            && matches!(&named, Ok(EntryInfo::File(observed)) if *observed == expected)
-            && matches!(&qualified, Ok(observed) if *observed == expected)
-            && matches!(links, Ok(1))
-            && matches!(selected, Ok(true)),
-        "{stage}: expected={expected:?}; held={held:?}; named={named:?}; private={qualified:?}; links={links:?}; selected={selected:?}"
-    );
-}
-
 #[cfg(target_os = "freebsd")]
 #[test]
 fn file_snapshot_rechecks_bytes_if_only_ctime_changed() -> Result {
-    use gnunet_native::filesystem::PrivateFileSnapshot;
+    use gnunet_native::filesystem::SnapshotStream;
 
     let scratch = Scratch::create()?;
     let directory = Directory::open(&scratch.0)?;
@@ -116,8 +112,12 @@ fn file_snapshot_rechecks_bytes_if_only_ctime_changed() -> Result {
     // Reproduce the two observations around a delayed inode change without
     // depending on when UFS happens to process its pending metadata work.
     before.times.changed -= 1;
-    let confirmed =
-        PrivateFileSnapshot::new(before, b"one").confirm_read(&directory, name, &file)?;
+    let mut input = SnapshotStream::new(&file);
+    assert_eq!(io::copy(&mut input, &mut io::sink())?, before.bytes);
+    let confirmed = input
+        .finish()
+        .private_snapshot(before)?
+        .confirm_read(&directory, name, &file)?;
     assert_eq!(confirmed.initial().identity, before.identity);
     assert_ne!(confirmed.initial().times.changed, before.times.changed);
     confirmed.verify(&directory, name, &file)?;

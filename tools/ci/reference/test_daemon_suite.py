@@ -113,13 +113,18 @@ def gns_wire_fixture():
 
 def gns_peer_fixture(output, cases, *, attributed=False):
     sides = {"c": (b"A" * 52, 6666), "rust": (b"B" * 52, 6667)}
-    from reference.daemon_compare.gns_peer_contract import IMPORT_FILENAME, NODE_DEPENDENCIES, daemon_roles, import_bytes
+    from reference.daemon_compare.dht_contract import TEST_MONITOR_ARGS, get_arguments
+    from reference.daemon_compare.gns_peer_contract import (
+        DHT_MONITOR_ARGS, IMPORT_FILENAME, NODE_DEPENDENCIES, daemon_roles, import_bytes,
+    )
 
     roles = ("client", "dht", "dht_hello", "dht_monitor", "identity_cli", "service", "zonemaster",
              "arm", "identity_service", "namestore", "namestore_cli", *NODE_DEPENDENCIES)
     participants = {f"{side}_{role}": {"path": str(output / f"{side}-{role}"),
                                        "sha256": hashlib.sha256(f"{side}-{role}".encode()).hexdigest()}
                     for side in sides for role in roles}
+    participants["c_dht_get"] = {"path": str(output / "c-dht_get"),
+                                 "sha256": hashlib.sha256(b"c-dht_get").hexdigest()}
     events, block = gns_wire_fixture()
     if attributed:
         store = output / "runtime-images"
@@ -198,7 +203,7 @@ def gns_peer_fixture(output, cases, *, attributed=False):
             return filename
 
         def monitor(name, side):
-            command(name, side, "dht_monitor", ["-t", "11", "-T", "90 s"], configuration="dht-client", daemon=True)
+            command(name, side, "dht_monitor", DHT_MONITOR_ARGS, configuration="dht-client", daemon=True)
 
         def connect(phase, offer):
             replies = {}
@@ -212,6 +217,9 @@ def gns_peer_fixture(output, cases, *, attributed=False):
                     rust_url = url.decode()
             command(offer, "c", "dht_hello", [rust_url])
             row["peer_hellos"][phase] = replies
+            marker = ("1" if phase == "warm" else "2") * 102 + "0"
+            command(offer + "-route-monitor", "rust", "dht_monitor", TEST_MONITOR_ARGS, daemon=True)
+            command(offer + "-route-get", "c", "dht_get", get_arguments(marker))
 
         def lookup(name, side, zone, duration, answer, exit_code=0):
             if side == "c":
@@ -234,13 +242,13 @@ def gns_peer_fixture(output, cases, *, attributed=False):
         command("peer-import", publisher, "namestore_cli", ["--from-stdin", "--batch-size", "1"])
         (directory / IMPORT_FILENAME).write_bytes(import_bytes())
         row["commands"][-1]["stdin"] = {"path": IMPORT_FILENAME, "sha256": hashlib.sha256(import_bytes()).hexdigest()}
-        command("source-publisher", publisher, "zonemaster", configuration="dht-client", daemon=True)
-        command("source-gns", publisher, "service", daemon=True)
-        lookup("peer-source-local", publisher, ZONE, "3 s", private + public)
         monitor("source-monitor", publisher)
         command("requester-dht", requester, "dht", daemon=True)
         monitor("warm-requester-monitor", requester)
         connect("warm", "peer-offer")
+        command("source-publisher", publisher, "zonemaster", configuration="dht-client", daemon=True)
+        command("source-gns", publisher, "service", daemon=True)
+        lookup("peer-source-local", publisher, ZONE, "3 s", private + public)
         command("requester-dht-restarted", requester, "dht", daemon=True)
         command("requester-gns", requester, "service", configuration="public-resolver", daemon=True)
         monitor("cold-requester-monitor", requester)

@@ -143,8 +143,8 @@ jobs:
               printf '%s\n' 'TMPDIR=/tmp' >> "$GITHUB_ENV"
               ;;
             Windows:*)
-              # Win32 and POSIX tools use different temporary-directory variables.
-              printf '%s\n' "TMP=$RUNNER_TEMP" "TEMP=$RUNNER_TEMP" "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+              # Preserve the account's Win32 temp directory and its ACLs.
+              printf '%s\n' "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
               ;;
           esac
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0

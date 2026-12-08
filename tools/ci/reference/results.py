@@ -23,8 +23,43 @@ from peer_tcp_result import require_live_peer_tcp_case, require_peer_tcp_case
 from retained_linux_images import RetainedLinuxImages
 
 
+def failure_lines(profile, report):
+    """Show case failures from the runner without printing payloads or logs."""
+    if isinstance(reason := report.get("failure"), str):
+        yield reason
+    contract = PROFILES[profile]
+    rows = report.get(contract.group)
+    if not isinstance(rows, dict):
+        return
+    for case in contract.cases:
+        row = rows.get(case)
+        if not isinstance(row, dict) or row.get("status") != "failed":
+            continue
+        reason = row.get("failure")
+        detail = ""
+        checks = row.get("checks")
+        if isinstance(checks, list):
+            for check in checks:
+                if isinstance(check, dict) and check.get("passed") is False:
+                    observation = check.get("observation")
+                    if isinstance(observation, dict):
+                        actual, expected = observation.get("actual"), observation.get("expected")
+                        if type(actual) is int and type(expected) is int:
+                            detail = f" (actual={actual}, expected={expected})"
+                    if not isinstance(reason, str) and isinstance(name := check.get("name"), str):
+                        reason = name
+                    break
+        yield f"{case}: {reason if isinstance(reason, str) else 'failed'}{detail}"
+
+
+def print_failure(profile, failure):
+    # Collapse multiline exceptions into one bounded plain-text CI line.
+    text = "".join(char if char.isprintable() else " " for char in failure[:300])
+    print(f"{profile}: {text}", file=sys.stderr)
+
+
 def record_failure(output, profile, origin, phase, failure, **details):
-    print(f"{profile}: {failure}", file=sys.stderr)
+    lines = [failure]
     try:
         output.mkdir(parents=True, mode=0o700, exist_ok=True)
         result = output / "result.json"
@@ -34,7 +69,8 @@ def record_failure(output, profile, origin, phase, failure, **details):
             except ValueError:
                 observed = None
             if isinstance(observed, dict) and observed.get("status") == "failed":
-                return  # The runner already recorded the failed observation.
+                lines = list(failure_lines(profile, observed)) or lines
+                return  # Keep the runner's original report.
             # Keep rejected observations for diagnosis, outside release intake.
             result.rename(output / "runner-result.json")
         report = {"kind": "daemon-comparison-" + phase, "status": "failed", "profile": profile,
@@ -46,6 +82,9 @@ def record_failure(output, profile, origin, phase, failure, **details):
         pass
     except OSError as error:
         print(f"{profile}: cannot retain failure in {output}: {error}", file=sys.stderr)
+    finally:
+        for line in lines:
+            print_failure(profile, line)
 
 
 def observation_rows(profile, case, row):

@@ -4,7 +4,7 @@ from pathlib import Path
 import re
 
 from reference.daemon_compare.dht_contract import (
-    HELLO, RUNTIME_PREFIX, TEST_KEY, CacheMode, configuration,
+    HELLO, RUNTIME_PREFIX, TEST_KEY, TEST_MONITOR_ARGS, CacheMode, configuration,
     get_arguments, put_arguments, dht_daemon_roles, test_get_line, test_result,
 )
 from reference.daemon_compare.dht_observations import PEER_DIRECTIONS, PEER_PORTS, test_block_line
@@ -13,7 +13,6 @@ from campaign_artifacts import retained_bytes
 
 
 PROFILE = "DHT direct IPv4 peers"
-MONITOR_ARGS = ["-t", "8", "-T", "30 s"]
 MAX_COMMANDS = 512
 CLIENT_ROLES = {"get": "client", "put": "put", "hello": "hello", "monitor": "monitor",
                 "offer-peer-hello": "hello", "reoffer-peer-hello": "hello"}
@@ -120,7 +119,7 @@ class Node:
         elif name == "hello":
             expected = []
         elif name == "monitor":
-            expected = MONITOR_ARGS
+            expected = TEST_MONITOR_ARGS
         else:
             if (self.side != "c" or len(args) != 1 or not isinstance(args[0], str) or not args[0].isascii()
                     or HELLO.fullmatch((args[0] + "\n").encode()) is None):
@@ -166,7 +165,7 @@ class Node:
         return index, hello[1], raw[:-1].decode("ascii")
 
     def monitor(self, log):
-        index, raw = self.log(log, "monitor", "monitor", MONITOR_ARGS, daemon=True)
+        index, raw = self.log(log, "monitor", "monitor", TEST_MONITOR_ARGS, daemon=True)
         return index, raw.splitlines()
 
     def operations(self, role, key):

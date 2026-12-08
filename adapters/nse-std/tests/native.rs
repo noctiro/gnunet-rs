@@ -113,6 +113,38 @@ enum Disruption {
     PilsClosed,
     RejectFirstCoreSend,
 }
+
+#[derive(Clone, Default)]
+struct FixtureRetirement(Arc<AtomicBool>);
+
+impl FixtureRetirement {
+    fn begin(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    fn io<T>(&self, stage: &str, result: Result<T, Failure>) -> Result<Option<T>, Failure> {
+        match result {
+            Ok(value) => Ok(Some(value)),
+            // Host::close drops the physical streams even if a frame is in flight.
+            Err(error)
+                if self.0.load(Ordering::Relaxed)
+                    && error.downcast_ref::<io::Error>().is_some_and(|cause| {
+                        matches!(
+                            cause.kind(),
+                            io::ErrorKind::UnexpectedEof
+                                | io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::ConnectionAborted
+                                | io::ErrorKind::BrokenPipe
+                        )
+                    }) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(format!("{stage}: {error}").into()),
+        }
+    }
+}
+
 async fn core_frame(
     stream: &mut UnixStream,
     armed: &AtomicBool,
@@ -240,13 +272,18 @@ async fn composition_profile(
     let nse_listener = UnixListener::bind(scratch.0.join("nse")).await?;
     let loss_armed = Arc::new(AtomicBool::new(false));
     let loss_cut = Arc::new(AtomicBool::new(false));
+    let retirement = FixtureRetirement::default();
+    let pils_retirement = retirement.clone();
     let pils_armed = loss_armed.clone();
     let pils_cut = loss_cut.clone();
     let pils_task = tokio::spawn(async move {
         let (mut stream, _) = pils_listener.socket.accept().await?;
         stream.write_all(pils.announcement()).await?;
         let mut signed = 0;
-        while let Some(bytes) = frame(&mut stream).await? {
+        while let Some(bytes) = pils_retirement
+            .io("read PILS request", frame(&mut stream).await)?
+            .flatten()
+        {
             if disruption == Some(Disruption::PilsClosed) && pils_armed.load(Ordering::SeqCst) {
                 pils_cut.store(true, Ordering::SeqCst);
                 break;
@@ -263,8 +300,16 @@ async fn composition_profile(
                     len,
                     crypto_error: None,
                 } => {
+                    if pils_retirement
+                        .io(
+                            "write PILS signature",
+                            stream.write_all(&output[..len]).await.map_err(Into::into),
+                        )?
+                        .is_none()
+                    {
+                        break;
+                    }
                     signed += 1;
-                    stream.write_all(&output[..len]).await?;
                 }
                 _ => return Err("PILS action was not an actual successful signature".into()),
             }
@@ -297,6 +342,7 @@ async fn composition_profile(
         Arc::new(AtomicBool::new(false))
     };
     let core_cut = loss_cut.clone();
+    let core_retirement = retirement.clone();
     let core_task = tokio::spawn(async move {
         let (mut stream, _) = core_listener.socket.accept().await?;
         let init = frame(&mut stream).await?.ok_or("missing CORE init")?;
@@ -347,8 +393,14 @@ async fn composition_profile(
         let blocks = WorkBits::default().memory_blocks();
         memory.try_reserve_exact(blocks)?;
         memory.resize_with(blocks, ProofBlock::default);
-        while let Some(bytes) = core_frame(&mut stream, &core_armed, &core_cut).await? {
-            match Request::decode(&bytes)? {
+        while let Some(bytes) = core_retirement
+            .io(
+                "read CORE request",
+                core_frame(&mut stream, &core_armed, &core_cut).await,
+            )?
+            .flatten()
+        {
+            let reply = match Request::decode(&bytes)? {
                 Request::SendRequest {
                     peer,
                     size,
@@ -367,15 +419,11 @@ async fn composition_profile(
                     } else {
                         size
                     };
-                    response(
-                        &mut stream,
-                        Response::SendReady {
-                            peer,
-                            size,
-                            request_id,
-                        },
-                    )
-                    .await?;
+                    Response::SendReady {
+                        peer,
+                        size,
+                        request_id,
+                    }
                 }
                 Request::Send { peer, messages, .. } => {
                     assert!(
@@ -398,17 +446,19 @@ async fn composition_profile(
                     }
                     gnunet_nse::crypto::admit(messages, WorkBits::new(bits)?, &mut memory)?;
                     sends += 1;
-                    response(
-                        &mut stream,
-                        Response::Traffic {
-                            direction: official::core::Direction::Inbound,
-                            peer,
-                            traffic: official::core::Traffic::Full(messages),
-                        },
-                    )
-                    .await?;
+                    Response::Traffic {
+                        direction: official::core::Direction::Inbound,
+                        peer,
+                        traffic: official::core::Traffic::Full(messages),
+                    }
                 }
                 _ => return Err("unexpected CORE request".into()),
+            };
+            if core_retirement
+                .io("write CORE response", response(&mut stream, reply).await)?
+                .is_none()
+            {
+                break;
             }
         }
         assert!(!refuse_next, "the first CORE request was never received");
@@ -417,12 +467,16 @@ async fn composition_profile(
     let subscriber_path = scratch.0.join("nse");
     let estimates = Arc::new(AtomicU64::new(0));
     let estimate_count = estimates.clone();
+    let subscriber_retirement = retirement.clone();
     let subscriber = tokio::spawn(async move {
         let mut stream = UnixStream::connect(subscriber_path).await?;
         let mut start = [0; 4];
         nse::encode_start(&mut start)?;
         stream.write_all(&start).await?;
-        while let Some(bytes) = frame(&mut stream).await? {
+        while let Some(bytes) = subscriber_retirement
+            .io("read NSE estimate", frame(&mut stream).await)?
+            .flatten()
+        {
             let estimate = nse::Estimate::decode(&bytes)?;
             assert!(estimate.timestamp.as_micros() > 1_000_000_000_000);
             estimate_count.fetch_add(1, Ordering::SeqCst);
@@ -582,31 +636,28 @@ async fn composition_profile(
             }
         }
     }
-    // Let already admitted original replies/notifications reach a quiet native wait
-    // before intentional shutdown, so the fixture does not mistake a valid full-MQ
-    // retirement during its next fragmented write for a protocol failure.
-    for _ in 0..if scheduling_probe { 0 } else { 1024 } {
-        if matches!(
-            host.drive(
-                &listeners,
-                &mut |_| {},
-                Some(Instant::now() + Duration::from_millis(20))
-            )
-            .await?,
-            Progress::WaitDeadline
-        ) {
-            break;
+    if expect_loss {
+        // Continue driving after the induced loss to catch a submission replay.
+        let until = Instant::now() + Duration::from_millis(20);
+        while Instant::now() < until {
+            if matches!(
+                host.drive(&listeners, &mut |_| {}, Some(until)).await?,
+                Progress::WaitDeadline
+            ) {
+                break;
+            }
         }
+        assert_eq!(Some(host.report().submissions), loss_before);
     }
     let report = host.report();
-    if expect_loss {
-        assert_eq!(Some(report.submissions), loss_before);
-    }
     if reject_first {
         assert!(refusal_observed);
+    }
+    if !expect_loss {
         assert_eq!(report.core_losses, 0);
         assert_eq!(report.pils_losses, 0);
     }
+    retirement.begin();
     host.close()?;
     assert_eq!(shared.listeners()?, 0);
     assert!(matches!(

@@ -15,11 +15,11 @@ import sys
 import time
 
 from build_reference import sha256
-from reference.build_targets import OPTIONAL_ACTORS
 from daemon_compare import gns_delegation_contract as delegation_case, namestore_wire as ns
 from daemon_compare.build_logs import MAX_CARGO_LOG, bind_build_logs
 from daemon_compare.cases import comparison_case, comparison_main
 from daemon_compare.configuration import configuration_bytes
+from daemon_compare.dht_contract import TEST_MONITOR_ARGS, get_arguments
 from daemon_compare.frame_relay import UnixFrameRelay
 from daemon_compare.gns_local_contract import (
     CONFIGURATIONS, DIRECTIONS, IMAGE_PHASES, PROFILE, RECORD_LIFETIME, RECORD_LIFETIME_US, RECORDS,
@@ -36,7 +36,8 @@ from daemon_compare.profiles import GNS_PEER_CASES
 from daemon_compare.processes import Harness, artifact, private_environment
 from reference.daemon_compare import gns_peer_contract as peer_contract
 from daemon_compare.sqlite_witness import MAGIC, database_open_by, database_witness
-from dht.node import Daemon, read_hello
+from dht.node import Daemon, new_key, read_hello
+from dht.operations import monitored_miss
 from linux_image_contract import MAP_BYTES
 from linux_images import Images
 
@@ -50,6 +51,8 @@ DELEGATION_LEAF = delegation_case.LEAF
 PUBLIC_KEY = re.compile(rb"[0123456789ABCDEFGHJKMNPQRSTVWXYZ]{58}\n")
 EXEC_TRACER = Path(__file__).resolve().with_name("linux_exec_trace.py")
 MAX_COMPILER_INFO = 16 * 1024
+RUST_ROLES = tuple(role.removeprefix("rust_").replace("_", "-")
+                   for role in RUST_LOG_TARGETS if role != "rust_helper")
 
 
 @dataclass(frozen=True)
@@ -638,16 +641,17 @@ class GnsPeer:
     def argv(self, role, config=None):
         return [self.programs.binaries[role], "-c", config or self.configs.service, "-L", "ERROR"]
 
-    def command(self, label, role, *args, stdin=None):
-        return self.harness.command_logs(label, [*self.argv(role), *args], env=self.environment, stdin=stdin)
+    def command(self, label, role, *args, stdin=None, timeout=15):
+        return self.harness.command_logs(label, [*self.argv(role), *args], env=self.environment, stdin=stdin,
+                                         timeout=timeout)
 
     def daemon(self, role, socket_name, *, config=None):
         return Daemon(self.harness, self.programs.binaries[role], config or self.configs.service,
                       self.runtime / (socket_name + ".sock"), self.environment)
 
     def monitor(self, label):
-        return self.harness.start(label, [*self.argv("dht-monitor", self.configs.publisher), "-t", "11", "-T", "90 s"],
-                                  env=self.environment)
+        argv = self.argv("dht-monitor", self.configs.publisher)
+        return self.harness.start(label, [*argv, *peer_contract.DHT_MONITOR_ARGS], env=self.environment)
 
     def relay(self, observe, *, connected=None):
         return UnixFrameRelay(self.relay_path, self.runtime / "dht.sock", observe, connected=connected)
@@ -693,22 +697,21 @@ def compare_peer_publication(output, row, source, rust, official, rust_helper, *
             authority = read_zone_key(harness, "peer-zone-key",
                                       publisher.command("peer-get-zone", "identity-cli", "-d", "-e", ZONE, "-q"))
             import_group(harness, publisher.command, "peer-import", peer_contract.LABEL, PEER_RECORDS)
-            with (publisher.daemon("zonemaster", "zonemaster", config=publisher.configs.publisher).running("source-publisher"),
-                  publisher.daemon("service", "gns").running("source-gns")):
-                trace.wait("the original publisher PUT", lambda: trace.published is not None)
-                wait_for_cache(lambda name, _label, kind: publisher.query(name, ZONE, kind),
-                               tuple((peer_contract.LABEL, record.kind, record.value) for record in PEER_RECORDS))
-                local = publisher.query("peer-source-local", ZONE).splitlines(keepends=True)
-                harness.check("peer-source-exact-local", sorted(local) == sorted(peer_answers(PEER_RECORDS)))
-
             source_monitor = publisher.monitor("source-monitor")
             with (reader.relay(trace.warm_reader, connected=trace.connection_observer("warm")),
                   reader.daemon("dht", "dht").running("requester-dht")):
                 warm_monitor = reader.monitor("warm-requester-monitor")
                 original = connect_peers(c, rs, "peer-offer")
                 row["peer_hellos"] = {"warm": {node: hello.stdout for node, hello in original.items()}}
-                trace.wait("the original PUT arriving at the requester", lambda: trace.warm_hops is not None)
-                harness.check("peer-put-observed", trace.warm_hops > 0, {"hops": trace.warm_hops})
+                verify_peer_route(c, rs, "peer-offer")
+                with (publisher.daemon("zonemaster", "zonemaster", config=publisher.configs.publisher).running("source-publisher"),
+                      publisher.daemon("service", "gns").running("source-gns")):
+                    trace.wait("the original PUT arriving at the requester", lambda: trace.warm_hops is not None)
+                    harness.check("peer-put-observed", trace.warm_hops > 0, {"hops": trace.warm_hops})
+                    wait_for_cache(lambda name, _label, kind: publisher.query(name, ZONE, kind),
+                                   tuple((peer_contract.LABEL, record.kind, record.value) for record in PEER_RECORDS))
+                    local = publisher.query("peer-source-local", ZONE).splitlines(keepends=True)
+                    harness.check("peer-source-exact-local", sorted(local) == sorted(peer_answers(PEER_RECORDS)))
                 for monitor in (source_monitor, warm_monitor):
                     harness.capture_images(monitor, peer_contract.IMAGE_PHASES[0])
                 harness.finish(warm_monitor, require_stop=True)
@@ -729,6 +732,7 @@ def compare_peer_publication(output, row, source, rust, official, rust_helper, *
                               original[reader.name].identity == restarted[reader.name].identity)
                 harness.check("peer-source-identity-preserved",
                               original[publisher.name].identity == restarted[publisher.name].identity)
+                verify_peer_route(c, rs, "peer-reoffer")
                 remote = reader.query("peer-remote", authority, duration="12 s", timeout=15)
                 harness.check("peer-remote-public-only", remote == b"".join(peer_answers(
                     record for record in PEER_RECORDS if record.public)))
@@ -766,6 +770,23 @@ def connect_peers(c, rs, label):
     c.harness.check(label + "-distinct-peers", c_hello.identity != rust_hello.identity)
     c.command(label, "dht-hello", rust_hello.url)
     return {"c": c_hello, "rust": rust_hello}
+
+
+def verify_peer_route(c, rust, label):
+    # C can dial the signed Rust endpoint. A fresh C GET establishes the
+    # return route even when C still has the same target after Rust restarted.
+    # Keep TEST traffic on the normal DHT socket, outside the GNS relays.
+    harness = rust.harness
+    monitor = harness.start(label + "-route-monitor", [*rust.argv("dht-monitor"), *TEST_MONITOR_ARGS],
+                            env=rust.environment, watch=True)
+
+    def lookup(node, key):
+        return node.command(label + "-route-get", "dht-get", *get_arguments(key), timeout=5).stdout
+
+    monitored_miss(c, rust, monitor, new_key(), lookup=lookup,
+                   miss=label + "-route-miss", observed=label + "-route-observed")
+    harness.capture_images(monitor, peer_contract.IMAGE_PHASES[0])
+    harness.finish(monitor, require_stop=True)
 
 
 def bind_statistics_watch_build(output, report, source, statistics):
@@ -838,7 +859,7 @@ def run(args, report):
     local_profile = args.comparison_profile if args.comparison_profile in (PROFILE, delegation_case.PROFILE) else None
     reference = ReferenceBuild.load(args.reference, REFERENCE_PROFILE, expected_origin=args.expect_origin)
     rust = Programs({role: getattr(args, "rust_" + role.replace("-", "_")).resolve(strict=True)
-                     for role in reference.executables} | {"statistics": args.rust_statistics.resolve(strict=True)},
+                     for role in RUST_ROLES} | {"statistics": args.rust_statistics.resolve(strict=True)},
                     {}, official_c=False)
     official = Programs(reference.executables | {"statistics": reference.statistics["service"]},
                         reference.environment, official_c=True)
@@ -907,7 +928,7 @@ def add_options(parser):
 
 
 if __name__ == "__main__":
-    actors = tuple("rust-" + role for role in OPTIONAL_ACTORS[REFERENCE_PROFILE].executables)
+    actors = tuple("rust-" + role for role in RUST_ROLES)
     raise SystemExit(comparison_main(__doc__, REFERENCE_PROFILE, run, alternate_profiles=(PROFILE, delegation_case.PROFILE),
                                      actors=(*actors, "rust-statistics", "rust-helper"), select_cases=True,
                                      add_options=add_options))

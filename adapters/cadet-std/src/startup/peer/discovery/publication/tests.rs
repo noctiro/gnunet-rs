@@ -27,10 +27,13 @@ fn writes_current_pils_hello_and_refreshes_it_on_the_original_socket() -> Result
 
 async fn exercise() -> Result<()> {
     let path = std::env::temp_dir().join(format!("cadet-ad-{}", std::process::id()));
-    let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(&path)?;
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir(&path)?;
     let directory = TestDirectory(path);
     let socket = directory.0.join("dht");
     let listener = Listener::bind(&socket)?;

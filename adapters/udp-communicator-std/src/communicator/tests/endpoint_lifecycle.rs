@@ -7,8 +7,7 @@ fn add_endpoint(
     peer: PeerId,
     target: SocketAddr,
 ) -> Result<(Slot, u32), Box<dyn std::error::Error>> {
-    let EndpointAdmission::New(plan) =
-        owner.prepare_endpoint(peer, PeerTarget::new(target)?, 100, &mut |_| Ok(1))?
+    let EndpointAdmission::New(plan) = owner.prepare_endpoint(peer, target, 100, &mut |_| Ok(1))?
     else {
         return Err("expected a new endpoint".into());
     };
@@ -84,12 +83,8 @@ async fn due_retirement_keeps_the_next_alarm_and_lets_a_smaller_withdrawal_pass(
             .is_some_and(|e| e.queues().boxed.is_some()),
     )?;
     owner.advance_liveness(101)?;
-    let EndpointAdmission::New(plan) = owner.prepare_endpoint(
-        peer,
-        PeerTarget::new(([127, 0, 0, 1], 31002).into())?,
-        101,
-        &mut |_| Ok(1),
-    )?
+    let EndpointAdmission::New(plan) =
+        owner.prepare_endpoint(peer, ([127, 0, 0, 1], 31002).into(), 101, &mut |_| Ok(1))?
     else {
         return Err("expected future endpoint".into());
     };
@@ -334,8 +329,7 @@ async fn a_reacquired_route_cancels_orphan_expiry_without_resetting_receive_time
     let other = ([127, 0, 0, 1], other_port).into();
     drain(&mut owner).await?;
     owner.advance_liveness(101)?;
-    let EndpointAdmission::New(plan) =
-        owner.prepare_endpoint(peer, PeerTarget::new(other)?, 101, &mut |_| Ok(1))?
+    let EndpointAdmission::New(plan) = owner.prepare_endpoint(peer, other, 101, &mut |_| Ok(1))?
     else {
         return Err("expected second route".into());
     };
@@ -350,8 +344,7 @@ async fn a_reacquired_route_cancels_orphan_expiry_without_resetting_receive_time
     check(owner.next_wakeup() == Some(rx_limit))?;
 
     owner.advance_liveness(102)?;
-    let EndpointAdmission::New(plan) =
-        owner.prepare_endpoint(peer, PeerTarget::new(target)?, 102, &mut |_| Ok(1))?
+    let EndpointAdmission::New(plan) = owner.prepare_endpoint(peer, target, 102, &mut |_| Ok(1))?
     else {
         return Err("expected replacement route".into());
     };

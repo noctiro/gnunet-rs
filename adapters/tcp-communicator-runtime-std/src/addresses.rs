@@ -11,7 +11,7 @@ use gnunet_eddsa::EddsaPublicKey;
 use gnunet_nat_client_host as nat;
 use gnunet_native::interfaces::{self, InterfaceAddress};
 use gnunet_service_runtime::{
-    clock::{ClockSubscription, RuntimeClock},
+    clock::{AbsoluteTime, Bounds, BoundsError, ClockSample, ClockSubscription, RuntimeClock},
     network::{InterfaceRefresh, InterfaceRefreshResult, IpFamilies, validate_portable_unicast},
     network_change::NetworkChanges,
 };
@@ -44,6 +44,38 @@ pub struct Options {
     pub freshness: Duration,
     /// Finite original retirement grace; queued removals still need Pool drain.
     pub retirement: Duration,
+}
+
+impl Options {
+    /// Translate the canonical deadline once and check every derivative timer.
+    fn deadline(
+        self,
+        at: Instant,
+        sample: ClockSample,
+        capacity_retry: Duration,
+    ) -> Result<Option<Instant>, Failure> {
+        let hard = if self.until == u64::MAX {
+            None
+        } else {
+            Some(
+                Bounds::at_sample(AbsoluteTime::from_micros(self.until), at, sample)
+                    .map_err(|error| match error {
+                        BoundsError::Deadline => Failure::Protocol(Fault::Deadline),
+                        BoundsError::Overflow => Failure::Protocol(Fault::Overflow),
+                        BoundsError::Clock(error) => Failure::Clock(error),
+                    })?
+                    .hard(),
+            )
+        };
+        let latest = hard
+            .unwrap_or(at)
+            .checked_add(self.retirement)
+            .ok_or(Fault::Overflow)?;
+        for interval in [self.scan_interval, self.freshness, capacity_retry] {
+            latest.checked_add(interval).ok_or(Fault::Overflow)?;
+        }
+        Ok(hard)
+    }
 }
 /// Explicit bounds for native interface capture and address publication.
 #[derive(Clone, Copy, Debug)]
@@ -404,6 +436,29 @@ fn nat_candidate(address: SocketAddr, families: IpFamilies) -> Option<SocketAddr
     }
     candidate(address, families)
 }
+fn publication_bindings(
+    listeners: &Listeners,
+    families: IpFamilies,
+    limit: usize,
+) -> Result<Vec<SocketAddr>, Fault> {
+    let mut bindings = reserve(limit.min(listeners.addresses().len()))?;
+    for &address in listeners.addresses() {
+        if address.port() == 0 || !permits_address(families, address) {
+            return Err(Fault::InvalidInput);
+        }
+        if !bindings.contains(&address) {
+            if bindings.len() == limit {
+                return Err(Fault::Capacity);
+            }
+            bindings.push(address);
+        }
+    }
+    if bindings.is_empty() && listeners.mode() != crate::settings::PeerMode::OutboundOnly {
+        return Err(Fault::InvalidInput);
+    }
+    Ok(bindings)
+}
+
 fn candidate(address: SocketAddr, families: IpFamilies) -> Option<SocketAddr> {
     if !permits_address(families, address) {
         return None;
@@ -500,10 +555,6 @@ impl<'id, 'pool, 'listeners> PublishedPool<'id, 'pool, 'listeners> {
         )
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "All fallible source, metadata and registration preparation precedes the single original Pool transfer"
-    )]
     pub(crate) fn try_adopt_with_nat(
         pool: &mut Option<Pool<'pool>>,
         listeners: &'listeners Listeners,
@@ -533,52 +584,10 @@ impl<'id, 'pool, 'listeners> PublishedPool<'id, 'pool, 'listeners> {
             return Err(Fault::InvalidInput.into());
         }
         let sample = clock.sample().map_err(Failure::Clock)?;
-        let hard = if options.until == u64::MAX {
-            None
-        } else {
-            let remaining = options
-                .until
-                .checked_sub(sample.now.as_micros())
-                .filter(|n| *n > 0)
-                .ok_or(Fault::Deadline)?;
-            Some(
-                at.checked_add(Duration::from_micros(remaining))
-                    .ok_or(Fault::Overflow)?,
-            )
-        };
-        let latest = hard
-            .unwrap_or(at)
-            .checked_add(options.retirement)
-            .ok_or(Fault::Overflow)?;
-        latest
-            .checked_add(options.scan_interval)
-            .ok_or(Fault::Overflow)?;
-        latest
-            .checked_add(options.freshness)
-            .ok_or(Fault::Overflow)?;
-        latest
-            .checked_add(limits.capacity_retry)
-            .ok_or(Fault::Overflow)?;
-        at.checked_add(options.freshness).ok_or(Fault::Overflow)?;
-        at.checked_add(limits.capacity_retry)
-            .ok_or(Fault::Overflow)?;
+        let hard = options.deadline(at, sample, limits.capacity_retry)?;
         let refresh = InterfaceRefresh::new(limits.interfaces, at, options.scan_interval)
             .map_err(Failure::Interfaces)?;
-        let mut bindings = reserve(limits.bindings)?;
-        for &a in listeners.addresses() {
-            if a.port() == 0 || !permits_address(families, a) {
-                return Err(Fault::InvalidInput.into());
-            }
-            if !bindings.contains(&a) {
-                if bindings.len() == limits.bindings {
-                    return Err(Fault::Capacity.into());
-                }
-                bindings.push(a);
-            }
-        }
-        if bindings.is_empty() && listeners.mode() != crate::settings::PeerMode::OutboundOnly {
-            return Err(Fault::InvalidInput.into());
-        }
+        let bindings = publication_bindings(listeners, families, limits.bindings)?;
         if listeners.mode() == crate::settings::PeerMode::OutboundOnly && nat.is_some() {
             return Err(Fault::InvalidInput.into());
         }

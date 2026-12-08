@@ -431,23 +431,27 @@ impl<'owner> ActiveEpoch<'_, '_, '_, '_, '_, 'owner> {
                 break;
             }
         }
-        match owner.dv_server(scope) {
-            Ok(server) => {
-                let result = bridge.close(server, actor);
-                if let Some(original) = server.take_native_retirement() {
-                    service
-                        .reports
-                        .observe(crate::owner::Event::NativeRetired(original));
-                }
-                if let Err(error) = result {
-                    cleanup.push(Box::new(error));
-                    safe = false;
-                }
-            }
-            Err(error) => {
-                cleanup.push(Box::new(error));
-                safe = false;
-            }
+        let detached = match hard {
+            Some(hard) => tokio::time::timeout_at(
+                hard,
+                poll_fn(|cx| {
+                    let result = owner.poll_dv_detach(cx, scope, bridge, actor, hard);
+                    drive.retirements(owner, scope);
+                    result
+                }),
+            )
+            .await
+            .map_err(|_| Failure::from(Error::Deadline))
+            .flatten(),
+            None => owner
+                .dv_server(scope)
+                .map_err(Failure::from)
+                .and_then(|server| bridge.close(server, actor).map_err(Failure::from)),
+        };
+        drive.retirements(owner, scope);
+        if let Err(error) = detached {
+            cleanup.push(error);
+            safe = false;
         }
         safe &= cleanup.is_empty();
         (cleanup, safe)

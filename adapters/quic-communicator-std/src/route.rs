@@ -1,6 +1,7 @@
 //! Native route authority of one original UDP listener.
 use gnunet_service_runtime::network::{
-    IpFamily, listener_socket::BoundEndpoint, validate_portable_unicast,
+    IpFamily, LinkLocalEndpoint, PortableEndpoint, link_local_zone, listener_socket::BoundEndpoint,
+    numeric_label,
 };
 use gnunet_types::Error;
 use std::{
@@ -27,34 +28,22 @@ impl Listener {
     }
 
     pub(crate) const fn zone(self) -> Option<NonZeroU32> {
-        match self.0 {
-            SocketAddr::V6(v6) => NonZeroU32::new(v6.scope_id()),
-            SocketAddr::V4(_) => None,
-        }
+        link_local_zone(self.0)
     }
 
-    pub(crate) fn peer(self, mut address: SocketAddr) -> Result<PeerRoute, Error> {
+    pub(crate) fn peer(self, address: SocketAddr) -> Result<PeerRoute, Error> {
         if !IpFamily::from(self.0).matches_native(address) {
             return Err(Error::Unsupported);
         }
-        if address.port() == 0 || address.ip().is_unspecified() {
-            return Err(Error::InvalidInput);
-        }
-        if let Some(zone) = self.zone() {
-            let SocketAddr::V6(v6) = &mut address else {
+        let address = if let Some(zone) = self.zone() {
+            let SocketAddr::V6(address) = address else {
                 return Err(Error::Unsupported);
             };
-            if !v6.ip().is_unicast_link_local() {
-                return Err(Error::Unsupported);
-            }
-            if v6.flowinfo() != 0 || v6.scope_id() != 0 && v6.scope_id() != zone.get() {
-                return Err(Error::InvalidInput);
-            }
             // Only an explicitly scoped bind supplies a missing zone.
-            v6.set_scope_id(zone.get());
+            LinkLocalEndpoint::resolve(address, zone)?.into()
         } else {
-            validate_portable_unicast(address)?;
-        }
+            PortableEndpoint::new(address)?.address()
+        };
         Ok(PeerRoute(address))
     }
 }
@@ -69,13 +58,8 @@ impl PeerRoute {
     }
 
     pub(crate) const fn label(self) -> SocketAddr {
-        label(self.0)
+        numeric_label(self.0)
     }
-}
-
-/// The official numeric queue/HTTP authority spelling carries no local zone.
-pub(crate) const fn label(address: SocketAddr) -> SocketAddr {
-    SocketAddr::new(address.ip(), address.port())
 }
 
 pub(crate) const fn is_link_local(ip: IpAddr) -> bool {

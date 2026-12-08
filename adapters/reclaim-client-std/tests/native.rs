@@ -6,12 +6,12 @@ use gnunet_gnsrecord::{ZoneKey, ZoneKeyType};
 use gnunet_reclaim_client_host::{
     Attribute, AttributeList, AttributeType, Cancellation, Client, ControlKind, Credential,
     CredentialType, EndpointSource, Identifier, Instance, Iterator, Limits, ListLimits,
-    LocalReason, Name, Operation, Outcome, PresentationList, Progress, RelativeTime, Reply,
-    SecretKeyView, Sensitive, Submission, Ticket, Uri,
+    LocalReason, LossCause, Name, Operation, Outcome, PresentationList, Progress, RelativeTime,
+    Reply, SecretKeyView, Sensitive, Submission, Ticket, Uri,
     clock::{RuntimeClock, SystemClock},
     ipc::{self, Request, Response},
 };
-use gnunet_types::Error as Fault;
+use gnunet_types::{Duration as LogicalDuration, Error as Fault};
 use gnunet_wire::official::MessageHeader;
 use std::{error::Error, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
@@ -26,6 +26,8 @@ const PUBLIC_MOCK: [u8; 36] = [
     3, 3, 3, 3, 3,
 ];
 const LARGE_VALUE_BYTES: usize = 8 * 1024;
+const OPERATION_BUDGET: LogicalDuration = LogicalDuration(6_000_000);
+const OBSERVATION_BUDGET: Duration = Duration::from_secs(7);
 static LARGE_VALUE: [u8; LARGE_VALUE_BYTES] = {
     let mut bytes = [b'x'; LARGE_VALUE_BYTES];
     bytes[LARGE_VALUE_BYTES - 1] = 0;
@@ -256,24 +258,30 @@ async fn actor(listener: UnixListener) -> Result<(), Failure> {
     eof(&mut tickets).await?;
     Ok(())
 }
-async fn done<'id>(
-    c: &mut Client<'id>,
-    operation: Operation<'id>,
-    wait: Option<Instant>,
-) -> Result<Reply, Failure> {
+async fn done<'id>(c: &mut Client<'id>, operation: Operation<'id>) -> Result<Reply, Failure> {
+    let wait = Some(Instant::now() + OBSERVATION_BUDGET);
     loop {
         match c.drive(wait).await? {
-            Progress::Completed(c) => {
-                assert_eq!(c.operation, operation);
-                let Outcome::Reply(r) = c.outcome else {
-                    return Err(Fault::Malformed.into());
+            Progress::Completed(completion) => {
+                assert_eq!(completion.operation, operation);
+                return match completion.outcome {
+                    Outcome::Reply(reply) => Ok(reply),
+                    outcome => {
+                        Err(format!("{:?} completed locally: {outcome:?}", completion.kind).into())
+                    }
                 };
-                return Ok(r);
             }
-            Progress::WaitDeadline | Progress::Closed => return Err(Fault::Deadline.into()),
-            Progress::Lost { .. } => return Err(Fault::Io.into()),
-            _ => tokio::task::yield_now().await,
+            progress => expect_activity(progress, "request reply")?,
         }
+    }
+}
+fn expect_activity(progress: Progress<'_>, phase: &str) -> Result<(), Failure> {
+    match progress {
+        Progress::WaitDeadline
+        | Progress::Closed
+        | Progress::Lost { .. }
+        | Progress::Completed(_) => Err(format!("{phase}: unexpected {progress:?}").into()),
+        _ => Ok(()),
     }
 }
 async fn client_flow(path: PathBuf) -> Result<(), Failure> {
@@ -284,13 +292,9 @@ async fn client_flow(path: PathBuf) -> Result<(), Failure> {
         retirement_grace: Duration::from_secs(1),
         ..Limits::default()
     };
-    let until = clock
-        .sample()?
-        .now
-        .as_micros()
-        .checked_add(6_000_000)
-        .ok_or(Fault::Overflow)?;
-    let wait = Some(Instant::now() + Duration::from_secs(7));
+    // Give each request and dedicated iterator its own original deadline.
+    let deadline = || Ok::<_, Fault>(clock.sample()?.now.after(OPERATION_BUDGET)?.as_micros());
+    let wait_deadline = || Some(Instant::now() + OBSERVATION_BUDGET);
     let source = || EndpointSource::unix_with_clock(path.clone(), clock.clone());
     let key = SecretKeyView::new(&PUBLIC_MOCK)?;
     let attr = attribute()?;
@@ -298,64 +302,71 @@ async fn client_flow(path: PathBuf) -> Result<(), Failure> {
     let ticket = Ticket::new(b"MOCK.example.invalid")?;
     let uri = Uri::new(b"urn:example:mock")?;
     let mut c = Client::new(&instance, source(), limits)?;
-    let op = c.store_attribute(key, attr, RelativeTime::FOREVER, until)?;
+    let op = c.store_attribute(key, attr, RelativeTime::FOREVER, deadline()?)?;
     assert!(matches!(
-        done(&mut c, op, wait).await?.view()?,
+        done(&mut c, op).await?.view()?,
         Response::Success { result: 1, .. }
     ));
-    let op = c.store_credential(key, cred, RelativeTime::FOREVER, until)?;
-    done(&mut c, op, wait).await?;
-    let op = c.delete_attribute(key, attr, until)?;
-    done(&mut c, op, wait).await?;
-    let op = c.delete_credential(key, cred, until)?;
-    done(&mut c, op, wait).await?;
-    let op = c.issue_ticket(key, uri, AttributeList::empty(), until)?;
+    let op = c.store_credential(key, cred, RelativeTime::FOREVER, deadline()?)?;
+    done(&mut c, op).await?;
+    let op = c.delete_attribute(key, attr, deadline()?)?;
+    done(&mut c, op).await?;
+    let op = c.delete_credential(key, cred, deadline()?)?;
+    done(&mut c, op).await?;
+    let op = c.issue_ticket(key, uri, AttributeList::empty(), deadline()?)?;
     assert!(matches!(
-        done(&mut c, op, wait).await?.view()?,
+        done(&mut c, op).await?.view()?,
         Response::Ticket {
             ticket: Some(_),
             ..
         }
     ));
-    let op = c.revoke_ticket(key, ticket, until)?;
-    done(&mut c, op, wait).await?;
-    let op = c.consume_ticket(ticket, uri, until)?;
-    let consumed = done(&mut c, op, wait).await?;
-    let old = c.store_attribute(key, attr, RelativeTime::FOREVER, until)?;
+    let op = c.revoke_ticket(key, ticket, deadline()?)?;
+    done(&mut c, op).await?;
+    let op = c.consume_ticket(ticket, uri, deadline()?)?;
+    let consumed = done(&mut c, op).await?;
+    let old = c.store_attribute(key, attr, RelativeTime::FOREVER, deadline()?)?;
+    let wait = wait_deadline();
     loop {
-        if matches!(
-            c.drive(wait).await?,
+        match c.drive(wait).await? {
             Progress::Activity {
-                written_bytes: 1,
-                ..
-            }
-        ) {
-            break;
+                written_bytes: 1, ..
+            } => break,
+            progress => expect_activity(progress, "partial request write")?,
         }
-        tokio::task::yield_now().await;
     }
     assert_eq!(c.cancel(old)?, Cancellation::Draining);
     loop {
-        if let Progress::Completed(done) = c.drive(wait).await? {
-            assert_eq!(done.operation, old);
-            assert!(matches!(
-                done.outcome,
-                Outcome::Local {
-                    reason: LocalReason::Cancelled,
-                    submission: Submission::Written { .. }
-                }
-            ));
-            break;
+        match c.drive(wait).await? {
+            Progress::Completed(done) => {
+                assert_eq!(done.operation, old);
+                assert!(
+                    matches!(
+                        done.outcome,
+                        Outcome::Local {
+                            reason: LocalReason::Cancelled,
+                            submission: Submission::Written { .. }
+                        }
+                    ),
+                    "canceled request outcome: {:?}",
+                    done.outcome
+                );
+                break;
+            }
+            progress => expect_activity(progress, "canceled request drain")?,
         }
-        tokio::task::yield_now().await;
     }
-    let fresh = c.store_attribute(key, attr, RelativeTime::FOREVER, until)?;
-    done(&mut c, fresh, wait).await?;
+    let fresh = c.store_attribute(key, attr, RelativeTime::FOREVER, deadline()?)?;
+    done(&mut c, fresh).await?;
+    let wait = wait_deadline();
     loop {
-        if matches!(c.drive(wait).await?, Progress::Lost { .. }) {
-            break;
+        match c.drive(wait).await? {
+            Progress::Lost {
+                cause: LossCause::Eof,
+                ..
+            } => break,
+            progress => expect_activity(progress, "general peer EOF")?,
         }
-        tokio::task::yield_now().await;
     }
     assert!(c.epoch().is_none());
     let _closed = c.close();
@@ -373,6 +384,8 @@ async fn client_flow(path: PathBuf) -> Result<(), Failure> {
         attribute.value.expose() == LARGE_VALUE.as_slice(),
         "retained consumed attribute changed"
     );
+    let until = deadline()?;
+    let wait = wait_deadline();
     let mut attrs = Iterator::new(
         &instance,
         source(),
@@ -393,12 +406,15 @@ async fn client_flow(path: PathBuf) -> Result<(), Failure> {
                 attrs.next(until)?;
             }
             Progress::Completed(c) => {
-                assert!(matches!(c.outcome, Outcome::Reply(_)));
+                assert!(
+                    matches!(c.outcome, Outcome::Reply(_)),
+                    "attribute iterator outcome: {:?}",
+                    c.outcome
+                );
                 assert!(attrs.epoch().is_none());
                 break item.ok_or(Fault::Malformed)?;
             }
-            Progress::WaitDeadline => return Err(Fault::Deadline.into()),
-            _ => tokio::task::yield_now().await,
+            progress => expect_activity(progress, "attribute iterator")?,
         }
     };
     let Response::Attribute {
@@ -414,6 +430,8 @@ async fn client_flow(path: PathBuf) -> Result<(), Failure> {
         attribute.value.expose() == LARGE_VALUE.as_slice(),
         "retained iteration attribute changed"
     );
+    let until = deadline()?;
+    let wait = wait_deadline();
     let mut creds = Iterator::new(
         &instance,
         source(),
@@ -441,20 +459,25 @@ async fn client_flow(path: PathBuf) -> Result<(), Failure> {
             } => stop_written = true,
             Progress::Completed(c) => {
                 assert!(stop_written);
-                assert!(matches!(
-                    c.outcome,
-                    Outcome::Local {
-                        reason: LocalReason::Cancelled,
-                        ..
-                    }
-                ));
+                assert!(
+                    matches!(
+                        c.outcome,
+                        Outcome::Local {
+                            reason: LocalReason::Cancelled,
+                            ..
+                        }
+                    ),
+                    "credential iterator outcome: {:?}",
+                    c.outcome
+                );
                 assert!(creds.epoch().is_none());
                 break;
             }
-            Progress::WaitDeadline => return Err(Fault::Deadline.into()),
-            _ => tokio::task::yield_now().await,
+            progress => expect_activity(progress, "credential iterator")?,
         }
     }
+    let until = deadline()?;
+    let wait = wait_deadline();
     let mut tickets = Iterator::new(
         &instance,
         source(),
@@ -478,12 +501,15 @@ async fn client_flow(path: PathBuf) -> Result<(), Failure> {
             }
             Progress::Completed(c) => {
                 assert_eq!(count, 2);
-                assert!(matches!(c.outcome, Outcome::Reply(_)));
+                assert!(
+                    matches!(c.outcome, Outcome::Reply(_)),
+                    "ticket iterator outcome: {:?}",
+                    c.outcome
+                );
                 assert!(tickets.epoch().is_none());
                 break;
             }
-            Progress::WaitDeadline => return Err(Fault::Deadline.into()),
-            _ => tokio::task::yield_now().await,
+            progress => expect_activity(progress, "ticket iterator")?,
         }
     }
     Ok(())
@@ -493,14 +519,10 @@ async fn model() -> Result<(), Failure> {
     let path = scratch.0.join("s");
     let listener = UnixListener::bind(&path)?;
     let mut actor = tokio::spawn(actor(listener));
-    let result = tokio::time::timeout(Duration::from_secs(8), client_flow(path)).await;
-    if !matches!(&result, Ok(Ok(()))) {
+    if let Err(error) = client_flow(path).await {
         actor.abort();
         let _joined = actor.await;
-        return match result {
-            Ok(v) => v,
-            Err(e) => Err(e.into()),
-        };
+        return Err(error);
     }
     match tokio::time::timeout(Duration::from_secs(1), &mut actor).await {
         Ok(result) => result??,

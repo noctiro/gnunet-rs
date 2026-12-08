@@ -131,7 +131,7 @@ def compare(output, row, reference, c_client, rust_service):
             listener.settimeout(2)
             row["helper_fixture"] = harness.retain_bytes("helper-bridge.py", fixture)
             row["configuration"] = harness.record_configuration(config)
-            service = harness.start("dns", [rust_service, *options])
+            service = harness.start("dns", [rust_service, *options], manages_children=True)
             harness.ready_owned_unix(service, service_socket, READY)
             peer, _ = listener.accept()
             with peer:

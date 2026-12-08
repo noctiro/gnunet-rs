@@ -26,7 +26,7 @@ pub(super) struct Pending {
 }
 impl DatagramSocket {
     pub(crate) fn join_discovery(&self, group: &Ipv6Addr, index: u32) -> Result<(), SocketError> {
-        if self.family != IpFamily::V6 || index == 0 {
+        if self.family() != IpFamily::V6 || index == 0 {
             return Err(Error::InvalidInput.into());
         }
         let socket = self.socket.as_ref().ok_or(Error::Closed)?.io.as_ref();
@@ -50,7 +50,8 @@ impl DatagramSocket {
         if self.has_pending_send() {
             return Err(Error::WouldBlock.into());
         }
-        if !self.family.matches_native(source) || !self.family.matches_native(target) {
+        let family = self.family();
+        if !family.matches_native(source) || !family.matches_native(target) {
             return Err(Error::InvalidInput.into());
         }
         if Instant::now() >= hard {
@@ -60,7 +61,7 @@ impl DatagramSocket {
         let source = DatagramSource::new(source, index)?;
         let socket = self.socket.as_mut().ok_or(Error::Closed)?;
         // SO_BROADCAST stays set on this descriptor when a packet is retired.
-        if self.family == IpFamily::V4 && !socket.broadcast_enabled {
+        if family == IpFamily::V4 && !socket.broadcast_enabled {
             SockRef::from(socket.io.as_ref()).set_broadcast(true)?;
             socket.broadcast_enabled = true;
         }

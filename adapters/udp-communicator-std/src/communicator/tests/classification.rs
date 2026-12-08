@@ -96,6 +96,48 @@ async fn invalid_create_creates_no_route_and_keeps_transport_usable() -> Test {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn portable_create_reuses_a_live_route_when_another_socket_is_retiring() -> Test {
+    let identity = Identity::from_seed([3; 32]);
+    let peer = Identity::from_seed([5; 32]).peer();
+    for (bind, peer_address) in [("127.0.0.1:0", "127.0.0.1:2086"), ("[::1]:0", "[::1]:2086")] {
+        let default = DatagramSocket::bind(bind.parse()?, Default::default())?;
+        let scanned = DatagramSocket::adopt_scan(UdpSocket::bind(bind).await?, &default)?;
+        let address = peer_address.parse()?;
+        let (mut owner, _service) = owner_on(&identity, default).await?;
+        owner.sockets.enable_scans(sockets::Scans::new(1)?);
+        let entry = owner.sockets.reserve_scan()?;
+        let scan_index = entry.index();
+        entry.install(scanned)?;
+
+        for index in [0, scan_index] {
+            let target = owner
+                .sockets
+                .get(index)
+                .ok_or(Error::Stale)?
+                .peer_target(address)?;
+            let EndpointAdmission::New(plan) =
+                owner.prepare_endpoint_on(peer, target, index, 100, &mut |_| Ok(1))?
+            else {
+                return Err("expected one route per socket".into());
+            };
+            owner.commit_endpoint(plan)?;
+        }
+        let first = owner
+            .endpoints
+            .contact(peer, address, Some(0))
+            .ok_or(Error::Stale)?
+            .0;
+        owner.endpoints.mark_retiring(first)?;
+        let destination = QueueDestination::Portable(PortableEndpoint::new(address)?);
+        check(matches!(
+            owner.queue_route(peer, destination, 100)?,
+            create_queue::Route::Existing { live: true }
+        ))?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn link_local_create_uses_only_a_live_exact_native_route() -> Test {
     tokio::time::timeout(Duration::from_secs(5), async {
         let scratch = Scratch::new()?;
@@ -108,8 +150,9 @@ async fn link_local_create_uses_only_a_live_exact_native_route() -> Test {
         drain(&mut owner).await?;
         let _register = read_frame(&mut service).await?;
         let label: SocketAddr = "[fe80::1]:2086".parse()?;
-        let first = PeerTarget::new("[fe80::1%2]:2086".parse()?)?;
-        let second = PeerTarget::new("[fe80::1%3]:2086".parse()?)?;
+        let native = &owner.sockets.defaults()[0];
+        let first = native.peer_target("[fe80::1%2]:2086".parse()?)?;
+        let second = native.peer_target("[fe80::1%3]:2086".parse()?)?;
 
         // Model routes already learned from native receipts. These scoped
         // addresses stay in the endpoint table; the fixture sends only MQ.
@@ -226,27 +269,25 @@ async fn create_existing(
 
 #[tokio::test(flavor = "current_thread")]
 async fn explicit_bind_supplies_a_zone_without_putting_it_on_mq() -> Test {
-    let local = Identity::from_seed([3; 32]);
+    let identity = Identity::from_seed([3; 32]);
     let peer = Identity::from_seed([5; 32]).peer();
-    let (owner, _service) = owner(&local).await?;
     let label = b"udp-[fe80::1]:2086";
-    let QueueDestination::LinkLocal(target) = QueueDestination::parse(label)? else {
-        return Err("expected link-local destination".into());
-    };
     // Supply the metadata an explicitly scoped socket reports on a host
     // with a link-local interface, without binding a system interface.
     let local: SocketAddr = "[fe80::a%7]:2086".parse()?;
-    let zone = crate::address::bound_zone(local).ok_or(Error::InvalidInput)?;
+    let native =
+        DatagramSocket::bind("[::1]:0".parse()?, Default::default())?.with_fixture_bind(local);
+    let (owner, _service) = owner_on(&identity, native).await?;
     let create_queue::Route::New {
         target,
         socket,
         discovery: None,
-    } = owner.scoped_route(peer, target, Some((1, zone)), 100)?
+    } = owner.queue_route(peer, QueueDestination::parse(label)?, 100)?
     else {
         return Err("expected new route on explicitly bound interface".into());
     };
-    check(socket == 1 && target.address() == "[fe80::1%7]:2086".parse()?)?;
-    check(crate::address::bound_zone(target.address()) == Some(zone))?;
+    check(socket == 0 && target.address() == "[fe80::1%7]:2086".parse()?)?;
+    check(owner.sockets.defaults()[socket].owns_target(target))?;
     check(transport::AddressText::new(target.address())?.bytes() == label)
 }
 

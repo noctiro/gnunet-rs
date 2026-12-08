@@ -1,11 +1,13 @@
-//! Bind new TCP listeners and UDP ingress sockets to one native IP family each.
+//! Bind TCP listeners and datagram sockets to one native IP family each.
 
-use super::{BindAttemptError, IpFamily, SocketOpenError, SocketPolicy, validate_portable_unicast};
+use super::{
+    BindAttemptError, IpFamily, SocketOpenError, SocketPolicy, link_local_zone,
+    validate_portable_unicast,
+};
 use socket2::Socket;
 use std::{
     fmt, io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener, UdpSocket},
-    num::NonZeroU32,
 };
 
 const TCP_ACCEPT_BACKLOG: i32 = 5;
@@ -21,7 +23,7 @@ impl BindAddress {
         if let SocketAddr::V6(v6) = address
             && v6.ip().is_unicast_link_local()
         {
-            if v6.scope_id() == 0 || v6.flowinfo() != 0 {
+            if link_local_zone(address).is_none() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "link-local bind requires a local interface index and no flow label",
@@ -89,24 +91,17 @@ impl BoundEndpoint {
     pub const fn address(self) -> SocketAddr {
         self.0
     }
-
-    /// The original explicit IPv6 link-local scope, if this bind has one.
-    #[must_use]
-    pub const fn link_local_zone(self) -> Option<NonZeroU32> {
-        match self.0 {
-            SocketAddr::V6(address) => NonZeroU32::new(address.scope_id()),
-            SocketAddr::V4(_) => None,
-        }
-    }
 }
 
-/// Distinguish an unavailable family during socket creation from a failure
-/// configuring, binding or listening on a socket that was already created.
+/// Preserve open failures and distinguish a genuinely occupied bind address
+/// from failures preparing or operating on the socket.
 #[derive(Debug)]
 pub enum BindError {
     /// Socket creation or required application protection failed.
     Open(SocketOpenError),
-    /// A native operation on the original socket failed.
+    /// The native bind operation reported that the requested address was in use.
+    AddressInUse(io::Error),
+    /// Another native operation on the original socket failed.
     Native(io::Error),
 }
 
@@ -114,7 +109,7 @@ impl fmt::Display for BindError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Open(error) => error.fmt(formatter),
-            Self::Native(error) => error.fmt(formatter),
+            Self::AddressInUse(error) | Self::Native(error) => error.fmt(formatter),
         }
     }
 }
@@ -123,7 +118,7 @@ impl std::error::Error for BindError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Open(error) => Some(error),
-            Self::Native(error) => Some(error),
+            Self::AddressInUse(error) | Self::Native(error) => Some(error),
         }
     }
 }
@@ -132,7 +127,7 @@ impl From<BindError> for io::Error {
     fn from(error: BindError) -> Self {
         match error {
             BindError::Open(error) => error.into(),
-            BindError::Native(error) => error,
+            BindError::AddressInUse(error) | BindError::Native(error) => error,
         }
     }
 }
@@ -160,7 +155,8 @@ pub fn tcp(
     let socket = policy.open_tcp(address.0).map_err(BindError::Open)?;
     #[cfg(unix)]
     socket.set_reuse_address(true).map_err(BindError::Native)?;
-    bind(&socket, address.0).map_err(BindError::Native)?;
+    socket.set_nonblocking(true).map_err(BindError::Native)?;
+    bind(&socket, address)?;
     socket
         .listen(TCP_ACCEPT_BACKLOG)
         .map_err(BindError::Native)?;
@@ -172,6 +168,17 @@ pub fn tcp(
 }
 
 /// Open and protect the original datagram socket and bind in its native family.
+/// The caller owns nonblocking mode, bound-address inspection and reactor registration.
+///
+/// # Errors
+/// Returns the original open, protection, option, or bind failure.
+pub fn bind_datagram(address: BindAddress, policy: &SocketPolicy) -> Result<UdpSocket, BindError> {
+    let socket = policy.open_udp(address.0).map_err(BindError::Open)?;
+    bind(&socket, address)?;
+    Ok(socket.into())
+}
+
+/// Open and bind a nonblocking datagram socket and report its bound endpoint.
 /// The caller owns protocol options, receive buffers and reactor registration.
 ///
 /// # Errors
@@ -180,33 +187,39 @@ pub fn udp(
     address: BindAddress,
     policy: &SocketPolicy,
 ) -> Result<(UdpSocket, BoundEndpoint), BindError> {
-    let socket = policy.open_udp(address.0).map_err(BindError::Open)?;
-    bind(&socket, address.0).map_err(BindError::Native)?;
-    let socket: UdpSocket = socket.into();
+    let socket = bind_datagram(address, policy)?;
+    socket.set_nonblocking(true).map_err(BindError::Native)?;
     let bound = address
         .complete(socket.local_addr().map_err(BindError::Native)?)
         .map_err(BindError::Native)?;
     Ok((socket, bound))
 }
 
-fn bind(socket: &Socket, address: SocketAddr) -> io::Result<()> {
+fn bind(socket: &Socket, address: BindAddress) -> Result<(), BindError> {
     #[cfg(windows)]
     {
         use std::os::windows::io::AsSocket;
-        gnunet_native::network::set_exclusive_address_use(socket.as_socket())?;
+        gnunet_native::network::set_exclusive_address_use(socket.as_socket())
+            .map_err(BindError::Native)?;
     }
     // Each requested family owns an independent listener, even for wildcards.
     // Do this before bind; the host's default may allow IPv4-mapped traffic.
-    if address.is_ipv6() {
-        socket.set_only_v6(true)?;
+    if address.0.is_ipv6() {
+        socket.set_only_v6(true).map_err(BindError::Native)?;
     }
-    socket.set_nonblocking(true)?;
-    socket.bind(&address.into())
+    socket.bind(&address.0.into()).map_err(|error| {
+        if error.kind() == io::ErrorKind::AddrInUse {
+            BindError::AddressInUse(error)
+        } else {
+            BindError::Native(error)
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::num::NonZeroU32;
 
     #[test]
     fn original_scoped_bind_preserves_its_port_and_zone() -> Result<(), Box<dyn std::error::Error>>
@@ -214,7 +227,7 @@ mod tests {
         let requested = BindAddress::new("[fe80::1%7]:0".parse()?)?;
         let bound = requested.complete("[fe80::1]:2086".parse()?)?;
         assert_eq!(bound.address(), "[fe80::1%7]:2086".parse()?);
-        assert_eq!(bound.link_local_zone(), NonZeroU32::new(7));
+        assert_eq!(link_local_zone(bound.address()), NonZeroU32::new(7));
         assert_eq!(bound, requested.complete(bound.address())?);
         for other in [
             "[fe80::1%8]:2086",
@@ -240,7 +253,7 @@ mod tests {
             let observed = observed.parse()?;
             let bound = BindAddress::new(bind.parse()?)?.complete(observed)?;
             assert_eq!(bound.address(), observed);
-            assert!(bound.link_local_zone().is_none());
+            assert!(link_local_zone(bound.address()).is_none());
         }
         let fixed = BindAddress::new("[::1]:2086".parse()?)?;
         assert!(fixed.complete("[::1]:2087".parse()?).is_err());

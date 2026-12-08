@@ -63,21 +63,15 @@ pub(super) fn read(
     Ok((cache, retired))
 }
 
-pub(super) fn write(output: &mut impl Write, cache: &Cache) -> io::Result<u64> {
+pub(super) fn write(output: &mut impl Write, cache: &Cache) -> io::Result<()> {
     let blocks = cache.retained_blocks();
     output.write_all(&MAGIC)?;
     output.write_all(&length_bytes(blocks.len())?)?;
-    let mut bytes = HEADER_BYTES as u64;
     for block in blocks {
-        let length = length_bytes(block.len())?;
-        output.write_all(&length)?;
+        output.write_all(&length_bytes(block.len())?)?;
         output.write_all(block)?;
-        bytes = bytes
-            .checked_add((length.len() + block.len()) as u64)
-            .ok_or_else(|| io::Error::other(Fault::Overflow))?;
     }
-    output.flush()?;
-    Ok(bytes)
+    output.flush()
 }
 
 fn read_length(input: &mut impl Read) -> io::Result<usize> {

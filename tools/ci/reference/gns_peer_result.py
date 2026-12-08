@@ -9,7 +9,7 @@ from reference.daemon_compare.dht_contract import ALPHABET, HELLO
 from reference.daemon_compare.gns_local_contract import CONFIGURATIONS, ZONE
 from reference.daemon_compare.gns_peer import MAX_WITNESS_BYTES, replay_witness
 from reference.daemon_compare.gns_peer_contract import (
-    DHT_CLIENT_CONFIG, GNS_PEER_CASES, IMAGE_PHASES, LABEL, PRIVATE_ADDRESS, PUBLIC_ADDRESS,
+    DHT_CLIENT_CONFIG, DHT_MONITOR_ARGS, GNS_PEER_CASES, IMAGE_PHASES, LABEL, PRIVATE_ADDRESS, PUBLIC_ADDRESS,
     PUBLIC_RESOLVER_CONFIG, RELAY_SOCKET, WITNESS_FILENAME, daemon_roles,
 )
 from reference.daemon_compare.gns_query_output import MAX_LOOKUP_OUTPUT, lookup_answers
@@ -267,9 +267,8 @@ def require_gns_peer_result(directory, case, row, checks, participants, *, image
     if len({source_pid, warm_pid, cold_pid}) != 3:
         raise ValueError("GNS peer DHT epochs do not have distinct process owners")
 
-    monitor_args = ("-t", "11", "-T", "90 s")
     source_monitor, warm_monitor, cold_monitor = (
-        commands.command(label, side, "dht_monitor", monitor_args, config=DHT_CLIENT_CONFIG, daemon=True)[0]
+        commands.command(label, side, "dht_monitor", DHT_MONITOR_ARGS, config=DHT_CLIENT_CONFIG, daemon=True)[0]
         for label, side in (("source-monitor", source), ("warm-requester-monitor", reader),
                             ("cold-requester-monitor", reader))
     )
@@ -301,7 +300,7 @@ def require_gns_peer_result(directory, case, row, checks, participants, *, image
     hellos = row.get("peer_hellos")
     if not isinstance(hellos, dict) or hellos.keys() != {"warm", "restarted"}:
         raise ValueError("missing original and restarted GNS peer HELLOs")
-    identities, ports, stages = {}, [], []
+    identities, ports, stages = {}, [], {}
     for phase, label in (("warm", "peer-offer"), ("restarted", "peer-reoffer")):
         names = hellos[phase]
         if not isinstance(names, dict) or names.keys() != {"c", "rust"}:
@@ -316,12 +315,12 @@ def require_gns_peer_result(directory, case, row, checks, participants, *, image
         if c[1] == rust[1] or address is None:
             raise ValueError("expected distinct GNS peers and a loopback IPv4 Rust HELLO")
         ports.append(int(address[1]))
-        stages.extend((rust_hello, c_hello, offer))
+        stages[phase] = (rust_hello, c_hello, offer)
     rust_port = configured_nodes(commands, source, reader)
     if ports != [rust_port, rust_port]:
         raise ValueError("retained Rust HELLO does not advertise its configured IPv4 endpoint")
-    order = (source_dht, zone, publisher, local_gns, local, source_monitor, warm, warm_monitor,
-             *stages[:3], cold, remote_gns, cold_monitor, isolated, *stages[3:], remote)
+    order = (source_dht, zone, source_monitor, warm, warm_monitor, *stages["warm"], publisher, local_gns, local,
+             cold, remote_gns, cold_monitor, isolated, *stages["restarted"], remote)
     if not all(before < after for before, after in zip(order, order[1:])):
         raise ValueError("GNS peer commands do not follow the warm, isolated and connected sequence")
     if (commands.observation("peer-put-observed") != {"hops": trace.warm_hops}

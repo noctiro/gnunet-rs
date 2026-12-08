@@ -1,6 +1,7 @@
 //! Stable peer rows and their ordered identity index.
 use super::{
-    Engine, FragmentAcks, InboundAllocation, PeerId, dv_bridge::InstalledPath, p2p, slots,
+    ClientId, CoreResponse, Engine, FragmentAcks, InboundAllocation, Output, PeerId, Role,
+    dv_bridge::InstalledPath, p2p, slots,
 };
 use alloc::{collections::VecDeque, vec::Vec};
 use core::{
@@ -38,6 +39,7 @@ pub(super) struct Peer {
     pub(super) rtt: u64,
     pub(super) core_window: i64,
     pub(super) received: VecDeque<InboundAllocation>,
+    pub(super) receive_release_pending: bool,
 }
 
 impl Peer {
@@ -69,6 +71,7 @@ impl Peer {
             rtt: 0,
             core_window: 4,
             received: VecDeque::new(),
+            receive_release_pending: false,
         }
     }
 
@@ -82,6 +85,48 @@ impl Peer {
 }
 
 impl Engine {
+    fn peer_connect_clients(&self, slot: Option<usize>) -> impl Iterator<Item = &ClientId> + Clone {
+        let needed = slot.is_none_or(|slot| !self.peers[slot].is_connected());
+        self.clients
+            .iter()
+            .filter(move |client| needed && client.role == Role::Core)
+            .map(|client| &client.id)
+    }
+
+    fn peer_connect_room(&self, clients: usize, additional: usize) -> bool {
+        clients
+            .checked_add(additional)
+            .is_some_and(|needed| self.output.room(needed))
+    }
+
+    pub(super) fn peer_connect_fits(&self, slot: Option<usize>, additional: usize) -> bool {
+        self.peer_connect_room(self.peer_connect_clients(slot).count(), additional)
+    }
+
+    pub(super) fn prepare_peer_connect(
+        &self,
+        slot: Option<usize>,
+        peer: PeerId,
+        additional: usize,
+    ) -> Result<Vec<Output>, Error> {
+        let clients = self.peer_connect_clients(slot);
+        let count = clients.clone().count();
+        if !self.peer_connect_room(count, additional) {
+            return Err(Error::WouldBlock);
+        }
+        let mut output = Vec::new();
+        output
+            .try_reserve_exact(count)
+            .map_err(|_| Error::Capacity)?;
+        for client in clients {
+            output.push(Self::core_output(
+                client.clone(),
+                CoreResponse::Connected(peer),
+            )?);
+        }
+        Ok(output)
+    }
+
     // Direct validation, virtual path installation, and final path loss all
     // publish the same reachability transition to the discovery scheduler.
     pub(super) fn set_peer_connected(&mut self, slot: usize, connected: bool) -> bool {

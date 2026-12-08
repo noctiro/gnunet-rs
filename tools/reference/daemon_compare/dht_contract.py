@@ -11,6 +11,7 @@ TEST_KEY = re.compile("[" + ALPHABET.decode("ascii") + "]{103}")
 C_IPV4_PORT = 6666
 RUNTIME_PREFIX = "gn-dht-"
 DHT_PEERS = "DHTU-IP-peers"
+TEST_MONITOR_ARGS = ("-t", "8", "-T", "30 s")
 
 RUST_TARGETS = {
     f"rust_{role}": ("bin", binary, f"apps/{owner}/Cargo.toml")

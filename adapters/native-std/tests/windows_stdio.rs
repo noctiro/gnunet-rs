@@ -95,10 +95,8 @@ mod windows {
         let mut original_stdout = stdout_file()?;
         let stderr_claim = claim()?;
         // SAFETY: the child is quiescent; the active test claim must refuse overlap.
-        check(
-            unsafe { suppress_output() }.is_err(),
-            "overlapping output claim",
-        )?;
+        let overlap = unsafe { suppress_output() };
+        check(overlap.is_err(), "overlapping output claim")?;
         drop(stderr_claim);
         // SAFETY: all stream users are quiescent, and the original stdout is an owned duplicate.
         unsafe { suppress_output()? };

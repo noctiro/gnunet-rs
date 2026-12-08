@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 mod egress;
 mod histogram;
+mod search;
 /// Actual raw8 proof persistence, OS fencing and explicit unknown recovery.
 pub use gnunet_nse_proof_host as proof;
 /// Foreground official configuration and shared process resources.
@@ -107,13 +108,21 @@ pub enum Error {
     Io(io::Error),
     /// Actual fenced raw8 persistence cause.
     Backend(proof::Error),
-    /// Two actual independent original close failures, neither replaced by the other.
+    /// An original failure and an independent cleanup failure.
     Cleanup {
-        /// Original CORE/client close failure.
+        /// Original operation failure.
         original: Box<Error>,
-        /// Independent original proof flush or service settlement failure.
+        /// Failure while retiring or closing the affected resources.
         cleanup: Box<Error>,
     },
+}
+impl Error {
+    fn with_cleanup(self, cleanup: Self) -> Self {
+        Self::Cleanup {
+            original: Box::new(self),
+            cleanup: Box::new(cleanup),
+        }
+    }
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -270,7 +279,9 @@ pub struct Host<'a, const P: usize = 64, const S: usize = 32> {
     backend_fault: bool,
     persist: Option<PersistRequest<'a>>,
     persist_at: u64,
+    search: search::Search<'a>,
     memory: Vec<ProofBlock>,
+    proof_blocks: usize,
     limits: Limits,
     options: ServiceOptions,
     unix: UnixAccess,
@@ -298,10 +309,21 @@ fn reserve<T>(capacity: usize) -> Result<Vec<T>, ProtocolError> {
         .map_err(|_| ProtocolError::Capacity)?;
     Ok(v)
 }
+fn proof_scratch(
+    memory: &mut Vec<ProofBlock>,
+    blocks: usize,
+) -> Result<&mut [ProofBlock], ProtocolError> {
+    if blocks > memory.len() {
+        memory
+            .try_reserve_exact(blocks - memory.len())
+            .map_err(|_| ProtocolError::Capacity)?;
+        memory.resize_with(blocks, ProofBlock::default);
+    }
+    Ok(&mut memory[..blocks])
+}
 impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
-    /// Initialize the bounded runtime and proof scratch. Subscriber storage grows on
-    /// admission. Sources must share the supplied clock; no lookup, background task
-    /// or application I/O occurs.
+    /// Initialize the bounded runtime. Subscriber and proof storage grow on demand.
+    /// Sources must share the supplied clock; construction starts no background work.
     pub fn new(
         instances: Instances<'a>,
         ports: Ports,
@@ -349,8 +371,6 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
         }
         let subscription = ports.clock.subscribe().map_err(Error::Clock)?;
         let proof_blocks = config.work_bits.memory_blocks();
-        let mut memory = reserve(proof_blocks)?;
-        memory.resize_with(proof_blocks, ProofBlock::default);
         let mut service = Service::new(instances.nse, config)?;
         let barrier = Some(service.begin_identity_change()?);
         let core = CoreClient::new(
@@ -407,7 +427,9 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
             backend_fault: false,
             persist: None,
             persist_at: 0,
-            memory,
+            search: search::Search::default(),
+            memory: Vec::new(),
+            proof_blocks,
             limits,
             options,
             unix,
@@ -496,8 +518,7 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
             }
         }
     }
-    /// Explicitly re-reserve a refused canonical-clock listener. Original alarms,
-    /// frames, signing leases and identity barriers remain retained.
+    /// Re-reserve a refused canonical-clock listener and resume pending work.
     pub fn recover_clock(&mut self) -> Result<(), Error> {
         if self.closed {
             return Err(ProtocolError::Closed.into());
@@ -539,6 +560,7 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
         if self.barrier.is_none() {
             self.barrier = Some(self.service.begin_identity_change()?);
         }
+        self.search.retire();
         if self.core.epoch().is_some() {
             match self.core.reconnect() {
                 Ok(_) | Err(core::Error::Protocol(ProtocolError::Conflict)) => {}
@@ -555,8 +577,16 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
         self.sleep = None;
         Ok(())
     }
+    fn fail_backend(&mut self, error: proof::Error) -> Error {
+        self.backend_fault = true;
+        let original = Error::Backend(error);
+        match self.retire_identity() {
+            Ok(()) => original,
+            Err(cleanup) => original.with_cleanup(cleanup),
+        }
+    }
     fn activate(&mut self, now: u64) -> Result<Option<Progress>, Error> {
-        if self.backend_fault || !self.store.quiescent()? {
+        if self.backend_fault || !self.search.ready_for_work() || !self.store.quiescent()? {
             return Ok(None);
         }
         let (Some(identity), Some(local), Some(barrier)) =
@@ -568,9 +598,17 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
         if key != local.identity().0 {
             return Ok(None);
         }
-        let saved = self.store.loaded()?.unwrap_or([0; 8]);
+        let saved = self.store.loaded()?;
+        let memory = proof_scratch(
+            &mut self.memory,
+            if saved.is_some() {
+                self.proof_blocks
+            } else {
+                0
+            },
+        )?;
         self.service
-            .finish_identity_change(barrier, key, saved, now, &mut self.memory)?;
+            .finish_identity_change_from_saved(barrier, key, saved, now, memory)?;
         self.barrier = None;
         self.report.activations = self.report.activations.saturating_add(1);
         Ok(Some(Progress::Activated(key)))
@@ -642,7 +680,8 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
                         {
                             histogram.receive(now);
                         }
-                        match self.service.receive(p.nse, bytes, &mut self.memory) {
+                        let memory = proof_scratch(&mut self.memory, self.proof_blocks)?;
+                        match self.service.receive(p.nse, bytes, memory) {
                             Ok(pure::Received::SelfUpdate) => {
                                 self.report.self_updates =
                                     self.report.self_updates.saturating_add(1)
@@ -867,11 +906,7 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
         match self.activate(now) {
             Ok(Some(progress)) => return Poll::Ready(Ok(progress)),
             Ok(None) => {}
-            Err(Error::Backend(error)) => {
-                self.backend_fault = true;
-                self.retire_identity()?;
-                return Poll::Ready(Err(Error::Backend(error)));
-            }
+            Err(Error::Backend(error)) => return Poll::Ready(Err(self.fail_backend(error))),
             Err(error) => return Poll::Ready(Err(error)),
         }
         if self
@@ -882,7 +917,7 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
             return Poll::Ready(Ok(Progress::Activity));
         }
         if self.service.identity().is_none() {
-            return Poll::Pending;
+            return self.poll_search(cx);
         }
         if self.persist.is_none() && now >= self.persist_at {
             self.persist = self.service.next_persist()?;
@@ -896,11 +931,7 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
                     self.report.commits = self.report.commits.saturating_add(1);
                     return Poll::Ready(Ok(Progress::Committed));
                 }
-                Err(error) => {
-                    self.backend_fault = true;
-                    self.retire_identity()?;
-                    return Poll::Ready(Err(error.into()));
-                }
+                Err(error) => return Poll::Ready(Err(self.fail_backend(error))),
             }
         }
         if self.waiting_sign.is_none() && self.signs.len() < P {
@@ -927,17 +958,6 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
             .offer(&mut self.service, &mut self.core, &self.peers)?
         {
             return Poll::Ready(Ok(Progress::Activity));
-        }
-        if let Some(request) = self.service.work_request() {
-            let progress =
-                self.service
-                    .work(&request, self.limits.work_budget, now, &mut self.memory)?;
-            self.report.work_calls = self.report.work_calls.saturating_add(1);
-            if matches!(progress, pure::WorkProgress::Found(_)) {
-                self.persist_at = now;
-                self.report.proofs = self.report.proofs.saturating_add(1);
-            }
-            return Poll::Ready(Ok(Progress::Work(progress)));
         }
         let selected = self.service.next_alarm(now, &mut NoRandom)?;
         if self.alarm != selected {
@@ -981,8 +1001,44 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
                 Poll::Pending => {}
             }
         }
+        self.poll_search(cx)
+    }
+
+    fn poll_search(&mut self, cx: &mut Context<'_>) -> Poll<Result<Progress, Error>> {
+        let result = self.search.poll_result(cx, || {
+            self.clock
+                .sample()
+                .inspect_err(|error| self.clock_error = Some(*error))
+                .map(|sample| sample.now.as_micros())
+                .map_err(Error::Clock)
+        });
+        if let Poll::Ready(result) = result {
+            let (evaluated, at) = result?;
+            let progress = self
+                .service
+                .complete_work(&evaluated.request, evaluated.work, at)?;
+            self.report.work_calls = self.report.work_calls.saturating_add(1);
+            if matches!(progress, pure::WorkProgress::Found(_)) {
+                self.persist_at = at;
+                self.report.proofs = self.report.proofs.saturating_add(1);
+            }
+            if progress != pure::WorkProgress::More {
+                self.search.retire();
+            }
+            return Poll::Ready(Ok(Progress::Work(progress)));
+        }
+        if self.search.ready_for_work()
+            && let Some(request) = self.service.work_request()
+        {
+            let batch = self
+                .service
+                .prepare_work(&request, self.limits.work_budget)?;
+            self.search.submit(request, batch)?;
+            return Poll::Ready(Ok(Progress::Activity));
+        }
         Poll::Pending
     }
+
     /// Explicitly settle the original unknown raw8 commit before reactivation.
     /// The original pure identity barrier remains in place throughout recovery.
     pub fn recover_backend(&mut self) -> Result<(), Error> {
@@ -998,8 +1054,13 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
         self.backend_fault = false;
         Ok(())
     }
-    /// Permanently stop original physical clients/subscribers before pure authority.
+    /// Join the original proof worker, close physical streams and flush the proof store.
     pub fn close(&mut self) -> Result<(), Error> {
+        let search_closed = self.search.stop().map_err(Error::from);
+        self.close_sources(search_closed)
+    }
+
+    fn close_sources(&mut self, search_closed: Result<(), Error>) -> Result<(), Error> {
         if self.closed {
             return Ok(());
         }
@@ -1029,14 +1090,15 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
             Ok::<_, Error>(())
         })();
         self.service.close();
-        match (core_closed.map_err(Error::from), flush) {
-            (Ok(_), result) => result,
-            (Err(original), Ok(())) => Err(original),
-            (Err(original), Err(cleanup)) => Err(Error::Cleanup {
-                original: Box::new(original),
-                cleanup: Box::new(cleanup),
-            }),
-        }
+        [
+            core_closed.map(|_| ()).map_err(Error::from),
+            search_closed,
+            flush,
+        ]
+        .into_iter()
+        .filter_map(Result::err)
+        .reduce(Error::with_cleanup)
+        .map_or(Ok(()), Err)
     }
     fn poll_drive(
         &mut self,
@@ -1048,28 +1110,31 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
         if self.closed {
             return Poll::Ready(Ok(Progress::Closed));
         }
+        let retirement = self.search.poll_retirement(cx)?;
         let now = match self.now(cx) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(now) => now?,
         };
-        if self.backend_fault {
+        if self.backend_fault && retirement.is_ready() {
             return Poll::Ready(Ok(Progress::BackendQuiescent));
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Poll::Ready(Ok(Progress::WaitDeadline));
         }
-        for offset in 0..5 {
-            let group = (self.cursor + offset) % 5;
-            let result = match group {
-                0 => self.poll_core(cx, now),
-                1 => self.poll_pils(cx),
-                2 => self.poll_subscribers(cx),
-                3 => self.poll_accept(cx, listeners, observe),
-                _ => self.effects(now, cx),
-            };
-            if result.is_ready() {
-                self.cursor = (group + 1) % 5;
-                return result;
+        if !self.backend_fault {
+            for offset in 0..5 {
+                let group = (self.cursor + offset) % 5;
+                let result = match group {
+                    0 => self.poll_core(cx, now),
+                    1 => self.poll_pils(cx),
+                    2 => self.poll_subscribers(cx),
+                    3 => self.poll_accept(cx, listeners, observe),
+                    _ => self.effects(now, cx),
+                };
+                if result.is_ready() {
+                    self.cursor = (group + 1) % 5;
+                    return result;
+                }
             }
         }
         if let Some(deadline) = deadline {
@@ -1111,6 +1176,7 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
 }
 impl<const P: usize, const S: usize> Drop for Host<'_, P, S> {
     fn drop(&mut self) {
-        let _closed = self.close();
+        self.search.retire();
+        let _closed = self.close_sources(Ok(()));
     }
 }

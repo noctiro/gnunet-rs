@@ -75,8 +75,20 @@ impl Payload {
         self.0.retained_bytes().saturating_sub(SEND_PREFIX_LEN)
     }
 
+    pub(crate) fn virtual_handoff_cost(&self) -> usize {
+        // The virtual queue charges the full allocation; the job already paid
+        // for everything except its fixed IPC prefix.
+        self.0.retained_bytes() - self.charge()
+    }
+
     fn take_packet(&mut self, prefix: SendPrefix) -> FrameBuffer {
         self.0[..SEND_PREFIX_LEN].copy_from_slice(&prefix.0);
+        mem::take(&mut self.0)
+    }
+
+    fn take_virtual(&mut self) -> FrameBuffer {
+        let len = self.len();
+        self.0.retain_suffix(len);
         mem::take(&mut self.0)
     }
 }
@@ -90,8 +102,9 @@ impl Deref for Payload {
 }
 
 pub(crate) enum Packet {
-    /// A whole direct handoff ends the job and takes its original allocation.
+    /// A whole handoff ends the job and takes its original allocation.
     DirectOriginal(SendPrefix),
+    VirtualOriginal,
     /// Encoded fragments, reliability wrappers or bare virtual network bytes.
     Encoded(FrameBuffer),
 }
@@ -116,6 +129,7 @@ impl Packet {
     pub(crate) fn finish(self, payload: &mut Payload) -> FrameBuffer {
         match self {
             Self::DirectOriginal(prefix) => payload.take_packet(prefix),
+            Self::VirtualOriginal => payload.take_virtual(),
             Self::Encoded(bytes) => bytes,
         }
     }

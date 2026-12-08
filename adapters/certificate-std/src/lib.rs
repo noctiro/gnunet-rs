@@ -15,8 +15,8 @@ use std::fmt;
 mod transport_files;
 #[cfg(feature = "files")]
 pub use transport_files::{
-    GeneratedTransportCredentials, create_transport_credentials, initialize_quic_credentials,
-    recover_transport_credentials,
+    GeneratedTransportCredentials, TRANSPORT_CERTIFICATE_BYTES, TRANSPORT_KEY_BYTES,
+    create_transport_credentials, initialize_quic_credentials, recover_transport_credentials,
 };
 
 /// Encode a public X.509 certificate with its standard PEM label.

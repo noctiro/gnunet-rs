@@ -184,7 +184,7 @@ async fn drain_native<'id>(
                     && server.dv_source_debts(source) == 0;
                 Ok((changed, settled))
             })?;
-            if let Poll::Ready(result) = runtime.poll_dv_retirement(cx, source) {
+            if let Poll::Ready(result) = runtime.poll_dv_retirement(cx, source, hard) {
                 result?;
             }
             // The original 1203 is now owned by IPC; unrelated queued output
@@ -251,8 +251,18 @@ pub(super) async fn retire<'id, 'owner>(
             }
         }
     }
-    errors.record(runtime.with_dv_retirement(&source, |server| {
-        bridge.close(server, actor).map_err(Error::DistanceVector)
-    }));
+    let detached = match hard {
+        Some(hard) => tokio::time::timeout_at(
+            hard,
+            poll_fn(|cx| runtime.poll_dv_detach(cx, &source, bridge, actor, hard)),
+        )
+        .await
+        .map_err(|_| Error::Protocol(Fault::Deadline))
+        .flatten(),
+        None => runtime.with_dv_retirement(&source, |server| {
+            bridge.close(server, actor).map_err(Error::DistanceVector)
+        }),
+    };
+    errors.record(detached);
     errors.finish().map(|()| completion)
 }

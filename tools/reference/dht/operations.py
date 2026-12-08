@@ -7,6 +7,8 @@ from daemon_compare.dht_contract import get_arguments, put_arguments, test_get_l
 from daemon_compare.dht_observations import test_block_line
 from dht.node import new_key
 
+MONITORED_MISS_ATTEMPTS = 5
+
 
 class Visibility(Enum):
     LOCAL = "local-test-block"
@@ -53,16 +55,17 @@ def lookup_stdout(node, key):
     return node.harness.command_logs("get", [*node.argv("client"), *get_arguments(key)], timeout=5).stdout
 
 
-def monitored_miss(sender, receiver, monitor, query, *, miss="empty-query", observed="observed-get"):
+def monitored_miss(sender, receiver, monitor, query, *, miss="empty-query", observed="observed-get",
+                   lookup=lookup_stdout):
     """Observe the exact GET at the receiver as well as empty client output."""
-    for attempt in range(1, 6):
-        stdout = lookup_stdout(sender, query)
+    for attempt in range(1, MONITORED_MISS_ATTEMPTS + 1):
+        stdout = lookup(sender, query)
         sender.harness.check(miss, not stdout.read_bytes(), {"key": query, "stdout": stdout.name})
         try:
             receiver.harness.watch_line(monitor, observed, test_get_line(0, query), timeout=.5)
             return attempt
         except TimeoutError:
-            if attempt == 5:
+            if attempt == MONITORED_MISS_ATTEMPTS:
                 raise
 
 

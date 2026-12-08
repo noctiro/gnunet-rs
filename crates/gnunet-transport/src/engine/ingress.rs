@@ -161,7 +161,7 @@ impl Engine {
             expires = expires.tighten(original);
         }
 
-        let step = self.network(owner, peer, &mut input, timing, times, signer);
+        let step = self.network(owner, &packet, &mut input, timing, times, signer);
         let (step, body) = match step {
             Ok(NetworkStep::Decapsulated { inner, expiry }) => {
                 expires = expires.tighten(expiry);
@@ -169,11 +169,11 @@ impl Engine {
                 // retain only its inner frame, with the same allocation when owned.
                 match inner {
                     InnerMessage::Suffix => (
-                        self.network(owner, peer, &mut input, timing, times, signer),
+                        self.network(owner, &packet, &mut input, timing, times, signer),
                         IncomingBody::Input(input),
                     ),
                     InnerMessage::Owned(mut body) => (
-                        self.network(owner, peer, &mut body.input()?, timing, times, signer),
+                        self.network(owner, &packet, &mut body.input()?, timing, times, signer),
                         IncomingBody::Owned(body),
                     ),
                 }
@@ -182,11 +182,12 @@ impl Engine {
         };
 
         match step {
-            Ok(NetworkStep::Processed(hold)) => {
+            Ok(NetworkStep::Handled) => {
                 if let Some(token) = packet.token {
-                    self.settle_core_input(owner.clone(), peer, token, hold)?;
+                    self.ack(owner.clone(), peer, token)?;
                 }
             }
+            Ok(NetworkStep::OwnsCredit) => {}
             Ok(NetworkStep::Diverted) => {
                 let source = match native {
                     Some(original) => original.source,
@@ -285,32 +286,13 @@ impl Engine {
         Ok(())
     }
 
-    pub(super) fn settle_core_input(
-        &mut self,
-        owner: ClientId,
-        peer: PeerId,
-        token: [u8; 8],
-        hold: bool,
-    ) -> Result<(), Error> {
-        if hold {
-            let receipt = self
-                .peers
-                .find_mut(peer)
-                .and_then(|p| p.received.back_mut())
-                .ok_or(Error::Stale)?;
-            receipt.ack = Some((owner, token));
-            Ok(())
-        } else {
-            self.ack(owner, peer, token)
-        }
-    }
-
     pub(super) fn deliver(
         &mut self,
         p: usize,
         peer: PeerId,
         input: &mut FrameInput<'_>,
-    ) -> Result<bool, Error> {
+        ack: Option<(&ClientId, [u8; 8])>,
+    ) -> Result<(), Error> {
         let length = input.bytes().len();
         if length > MAX_MESSAGE_SIZE - RECEIVE_PREFIX_LEN {
             return Err(Error::TooLarge);
@@ -331,6 +313,29 @@ impl Engine {
             .iter()
             .filter(|c| c.role == Role::Core && c.payload);
         let receivers = clients.clone().count();
+        let window = self.peers[p].core_window;
+        if receivers != 0 && window <= 0 {
+            return Err(Error::WouldBlock);
+        }
+        let next_window = window
+            .checked_sub(i64::try_from(receivers).map_err(|_| Error::Overflow)?)
+            .ok_or(Error::Overflow)?;
+        let (immediate_ack, deferred_ack) = if receivers != 0 && next_window <= 0 {
+            (None, ack)
+        } else {
+            (ack, None)
+        };
+        let outputs = receivers
+            .checked_add(usize::from(immediate_ack.is_some()))
+            .ok_or(Error::Overflow)?;
+        // CORE delivery and its immediate communicator credit share the same
+        // preallocated output queue. Admit both before moving the input backing.
+        if !self.output.room(outputs) {
+            return Err(Error::WouldBlock);
+        }
+        let callback = immediate_ack
+            .map(|(owner, token)| Self::incoming_ack(owner.clone(), peer, token))
+            .transpose()?;
         if receivers == 0 {
             let released = self.peers[p]
                 .inbound_released
@@ -340,33 +345,15 @@ impl Engine {
             self.peers[p].inbound_used = new_used;
             self.peers[p].inbound_released = released;
             self.peers[p].flow_dirty = true;
-            return Ok(false);
-        }
-        if self.peers[p].core_window <= 0 {
-            return Err(Error::WouldBlock);
+            self.output.extend(callback);
+            return Ok(());
         }
         // Later smaller grants do not revoke already-in-flight data.
         let room = self.receive_room();
         if self.peers[p].received.len() == self.limits.messages || length > room {
             return Err(Error::TooLarge);
         }
-        let next_window = self.peers[p]
-            .core_window
-            .checked_sub(i64::try_from(receivers).map_err(|_| Error::Overflow)?)
-            .ok_or(Error::Overflow)?;
-        if self
-            .output
-            .len()
-            .checked_add(receivers)
-            .ok_or(Error::Overflow)?
-            > self.limits.messages + self.limits.control_messages
-        {
-            return Err(Error::WouldBlock);
-        }
         slots::reserve_deque(&mut self.peers[p].received, self.limits.messages)?;
-        self.output
-            .try_reserve(receivers)
-            .map_err(|_| Error::Capacity)?;
         let last = clients.next_back().ok_or(Error::Stale)?;
         let mut serials = Vec::new();
         if receivers > 1 {
@@ -398,16 +385,17 @@ impl Engine {
             CapacityUsers::One(last.id.serial)
         };
         publish(&last.id, frame);
+        self.output.extend(callback);
         self.peers[p].inbound_used = new_used;
         self.peers[p].core_window = next_window;
         self.peers[p].received.push_back(InboundAllocation {
             size: length,
             charge,
             capacity_users,
-            ack: None,
+            ack: deferred_ack.map(|(owner, token)| (owner.clone(), token)),
         });
         self.buffered_other += charge;
-        Ok(next_window <= 0)
+        Ok(())
     }
 
     pub(super) fn grant_receive_window(
@@ -426,31 +414,51 @@ impl Engine {
             let users = &mut self.peers[p].received[index].capacity_users;
             if users.remove(client) {
                 remaining -= 1;
-                if users.is_empty() {
-                    self.release_receive(p, index)?;
-                    continue;
-                }
             }
             index += 1;
         }
         self.peers[p].flow_dirty = true;
-        self.release_callbacks(p)
+        self.release_receive_receipts(p)
     }
 
-    pub(super) fn release_receive(&mut self, p: usize, index: usize) -> Result<(), Error> {
-        let peer = &mut self.peers[p];
-        let size = peer.received.get(index).ok_or(Error::Stale)?.size;
-        let released = peer
-            .inbound_released
-            .checked_add(size as u64)
-            .ok_or(Error::Overflow)?;
-        let receipt = peer.received.remove(index).ok_or(Error::Stale)?;
-        peer.inbound_released = released;
-        peer.flow_dirty = true;
-        self.buffered_other -= receipt.charge;
-        if let Some((owner, token)) = receipt.ack {
-            self.ack(owner, self.peers[p].id(), token)?;
+    pub(super) fn release_receive_receipts(&mut self, p: usize) -> Result<(), Error> {
+        self.peers[p].receive_release_pending = true;
+        let mut index = 0;
+        while let Some(receipt) = self.peers[p].received.get(index) {
+            let released = if receipt.capacity_users.is_empty() {
+                Some(
+                    self.peers[p]
+                        .inbound_released
+                        .checked_add(receipt.size as u64)
+                        .ok_or(Error::Overflow)?,
+                )
+            } else {
+                None
+            };
+            if let Some((owner, token)) = &receipt.ack
+                && (released.is_some() || self.peers[p].core_window > 0)
+            {
+                if self.client(owner).is_ok() {
+                    if !self.output.room(1) {
+                        // Preserve the original receipt until output can admit
+                        // its credit. The CORE grant itself is already consumed.
+                        return Ok(());
+                    }
+                    self.ack(owner.clone(), self.peers[p].id(), *token)?;
+                }
+                self.peers[p].received[index].ack = None;
+            }
+            if let Some(released) = released {
+                let peer = &mut self.peers[p];
+                let receipt = peer.received.remove(index).ok_or(Error::Stale)?;
+                peer.inbound_released = released;
+                peer.flow_dirty = true;
+                self.buffered_other -= receipt.charge;
+            } else {
+                index += 1;
+            }
         }
+        self.peers[p].receive_release_pending = false;
         Ok(())
     }
 }

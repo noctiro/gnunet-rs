@@ -6,37 +6,24 @@ use gnunet_transport_peerstore_runtime::{
     Limits,
     startup::{self, ServiceStartup},
 };
-use std::{
-    error::Error,
-    path::PathBuf,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    time::Duration,
+use std::{error::Error, io, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::oneshot,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-static NEXT: AtomicU64 = AtomicU64::new(0);
-struct Directory(PathBuf);
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _removed = std::fs::remove_dir_all(&self.0);
-    }
-}
+
 #[tokio::test(flavor = "current_thread")]
 async fn pending_identity_does_not_repoll_completed_original_resolver_future()
 -> Result<(), Box<dyn Error>> {
-    let path = std::env::temp_dir().join(format!(
-        "gnrs-tr-start-resolver-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::SeqCst)
-    ));
-    std::fs::create_dir(&path)?;
-    let d = Directory(path);
-    let resolver_path = d.0.join("resolver");
+    let directory = gnunet_test_fixtures::private_directory()?;
+    let root = directory.path();
+    let resolver_path = root.join("resolver");
     let listener = UnixListener::bind(&resolver_path)?;
     let mut cfg = Configuration::default();
     for (section, path) in [
         (b"resolver".as_slice(), resolver_path),
-        (b"transport", d.0.join("transport")),
-        (b"peerstore", d.0.join("peerstore")),
+        (b"transport", root.join("transport")),
+        (b"peerstore", root.join("peerstore")),
     ] {
         cfg.set_value(
             section,
@@ -50,8 +37,7 @@ async fn pending_identity_does_not_repoll_completed_original_resolver_future()
         Some(b"original-identity-lookup.invalid"),
     )?;
     cfg.set_value(b"pils", b"PORT", Some(b"1"))?;
-    let seen = AtomicBool::new(false);
-    let announced = AtomicBool::new(false);
+    let (retired, resolver_retired) = oneshot::channel();
     let resolver = async {
         let (mut stream, _) = listener.accept().await?;
         let mut header = [0; 4];
@@ -70,36 +56,39 @@ async fn pending_identity_does_not_repoll_completed_original_resolver_future()
         end[2..4].copy_from_slice(&5_u16.to_be_bytes());
         end[4..].copy_from_slice(&request[12..16]);
         stream.write_all(&end).await?;
-        seen.store(true, Ordering::SeqCst);
         assert_eq!(stream.read(&mut [0]).await?, 0);
+        retired
+            .send(())
+            .map_err(|()| "foreground stopped before Resolver retired")?;
         Ok::<_, Box<dyn Error>>(())
     };
     let service = startup::foreground_service(
         ServiceStartup {
             config: &cfg,
             activation: Activation::default(),
-            state_directory: d.0.join("state"),
+            state_directory: root.join("state"),
             included_hellos: None,
             limits: startup::ConfiguredLimits::read(&cfg, Limits::default())?,
         },
         async |_, _, _| {
-            announced.store(true, Ordering::SeqCst);
-            Ok(())
+            Err(io::Error::other(
+                "foreground became ready without a PILS identity",
+            ))
         },
         async {
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            resolver_retired.await.map_err(io::Error::other)?;
+            // Give the foreground another poll while the Resolver is idle.
+            tokio::task::yield_now().await;
             Ok(())
         },
         |_| {},
         |_| {},
     );
-    let (report, response) = tokio::time::timeout(Duration::from_secs(3), async {
-        tokio::join!(service, resolver)
+    let (report, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::try_join!(service, resolver)
     })
-    .await?;
-    response?;
-    assert_eq!(report?.activations, 0);
-    assert!(seen.load(Ordering::SeqCst));
-    assert!(!announced.load(Ordering::SeqCst));
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "transport Resolver did not retire"))??;
+    assert_eq!(report.activations, 0);
     Ok(())
 }

@@ -263,10 +263,10 @@ fn check_direct_queue_precedence(extra_peers: u8) -> Result<(), Error> {
     let peer = PeerId([4; 32]);
     let other = PeerId([3; 32]);
     for (owner, id, target, priority) in [
-        (&first, 1, peer, 1),
+        (&first, 1, peer, 2),
         (&second, 2, other, 100),
-        (&second, 3, peer, 100),
-        (&first, 4, peer, 2),
+        (&second, 3, peer, 2),
+        (&first, 4, peer, 3),
     ] {
         let q = wire::Queue {
             id,
@@ -315,6 +315,7 @@ fn check_direct_queue_precedence(extra_peers: u8) -> Result<(), Error> {
     expect_send(&mut engine, &first, peer, 4)?;
 
     send_queue_request(&mut engine, &first, wire::Request::QueueDown(4, peer.0))?;
+    // Removing the winner reveals a tie. The original queue order survives.
     send(&mut engine, peer)?;
     expect_send(&mut engine, &first, peer, 1)?;
 

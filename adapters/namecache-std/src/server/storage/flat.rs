@@ -4,14 +4,14 @@ mod image;
 
 use gnunet_namecache::{Cache, Limits, Retention};
 use gnunet_native::filesystem::{
-    BoundDirectory, EntryInfo, FileInfo, WriterNamespace, private_data_file_info, private_parents,
-    publication,
+    BoundDirectory, Directory, FileInfo, PrivateFileSnapshot, SnapshotStream, WriterNamespace,
+    private_data_file_info, private_parents, publication,
 };
 use gnunet_wire::official::AbsoluteTime;
 use std::{
     ffi::{OsStr, OsString},
     fs::File,
-    io::{self, BufReader, BufWriter},
+    io::{self, BufReader, BufWriter, Read},
     path::Path,
 };
 
@@ -28,7 +28,7 @@ pub(super) struct Flat {
 
 struct Original {
     file: File,
-    info: FileInfo,
+    snapshot: PrivateFileSnapshot,
 }
 
 impl Flat {
@@ -49,15 +49,15 @@ impl Flat {
         let owner = directory.lock_writer(companion(target, LOCK_SUFFIX))?;
         let stage = companion(target, STAGE_SUFFIX);
         let target = target.to_os_string();
-        let original = open_original(&owner, &target)?;
-        let (cache, dirty) = match &original {
-            Some(body) => image::read(
-                &mut BufReader::new(&body.file),
-                body.info.bytes,
-                limits,
-                now,
-            )?,
-            None => (empty(limits)?, true),
+        let (original, cache, dirty) = match open_original(&owner, &target)? {
+            Some((file, info)) => {
+                let mut input =
+                    SnapshotStream::new(BufReader::new(&file).take(info.bytes.saturating_add(1)));
+                let (cache, dirty) = image::read(&mut input, info.bytes, limits, now)?;
+                let snapshot = input.finish().private_snapshot(info)?;
+                (Some(Original { file, snapshot }), cache, dirty)
+            }
+            None => (None, empty(limits)?, true),
         };
         let storage = Self {
             owner,
@@ -66,12 +66,10 @@ impl Flat {
             original,
             dirty,
         };
-        storage.verify()?;
-
         // A staged but unpublished replacement never authorizes new rows.
-        let directory = storage.owner.directory();
-        if let Some(staged) = open_original(&storage.owner, &storage.stage)? {
-            directory.remove_file(&storage.stage, &staged.file)?;
+        let directory = storage.verify()?;
+        if let Some((staged, _)) = open_original(&storage.owner, &storage.stage)? {
+            directory.remove_file(&storage.stage, &staged)?;
             directory.sync()?;
         }
         Ok((storage, cache))
@@ -81,38 +79,46 @@ impl Flat {
         self.dirty = true;
     }
 
-    pub(super) fn close(mut self, cache: &Cache) -> io::Result<()> {
+    pub(super) fn close(self, cache: &Cache) -> io::Result<()> {
         if self.dirty {
             self.publish(cache)
         } else {
-            self.verify()
+            self.verify().map(drop)
         }
     }
 
-    fn verify(&self) -> io::Result<()> {
+    fn verified_directory(&self) -> io::Result<&Directory> {
         self.owner.verify()?;
         let directory = self.owner.directory();
         directory.validate_private()?;
-        match (&self.original, directory.entry_info(&self.target)) {
-            (Some(original), Ok(EntryInfo::File(info)))
-                if info == original.info && private_data_file_info(&original.file)? == info =>
-            {
-                Ok(())
-            }
-            (None, Err(error)) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            (_, Err(error)) => Err(error),
-            _ => Err(io::Error::other("original NAMECACHE flat file changed")),
+        Ok(directory)
+    }
+
+    fn verify(&self) -> io::Result<&Directory> {
+        let directory = self.verified_directory()?;
+        if let Some(original) = &self.original {
+            original
+                .snapshot
+                .verify(directory, &self.target, &original.file)?;
+            return Ok(directory);
+        }
+        match directory.entry_info(&self.target) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(directory),
+            Err(error) => Err(error),
+            Ok(_) => Err(io::Error::other(
+                "NAMECACHE flat file appeared after selection",
+            )),
         }
     }
 
-    fn publish(&mut self, cache: &Cache) -> io::Result<()> {
-        self.verify()?;
-        let directory = self.owner.directory();
+    fn publish(&self, cache: &Cache) -> io::Result<()> {
+        let directory = self.verify()?;
         let mut writer = directory.create_private_file(&self.stage)?;
-        let written = image::write(&mut BufWriter::new(&mut writer), cache);
-        let length = match written {
-            Ok(length) => length,
+        let mut output = SnapshotStream::new(BufWriter::new(&mut writer));
+        let contents = match image::write(&mut output, cache) {
+            Ok(()) => output.finish(),
             Err(cause) => {
+                drop(output);
                 if let Err(cleanup) = directory.remove_file(&self.stage, &writer) {
                     return Err(io::Error::other(format!(
                         "{cause}; remove flat-file stage: {cleanup}"
@@ -121,8 +127,8 @@ impl Flat {
                 return Err(cause);
             }
         };
-        let staged =
-            publication::seal(directory, &self.stage, writer, length).map_err(io::Error::other)?;
+        let staged = publication::seal(directory, &self.stage, writer, contents.bytes())
+            .map_err(io::Error::other)?;
         if let Err(cause) = self.verify() {
             if let Err(cleanup) = staged.discard() {
                 return Err(io::Error::other(format!(
@@ -135,11 +141,10 @@ impl Flat {
         replaced?;
         publication::synchronize_published(directory, &self.target, &file)
             .map_err(io::Error::other)?;
-        self.original = Some(Original {
-            info: private_data_file_info(&file)?,
-            file,
-        });
-        self.verify()
+        let directory = self.verified_directory()?;
+        contents
+            .private_snapshot(private_data_file_info(&file)?)?
+            .verify(directory, &self.target, &file)
     }
 }
 
@@ -147,14 +152,14 @@ fn empty(limits: Limits) -> io::Result<Cache> {
     Cache::with_retention(limits, Retention::LatestWrite).map_err(io::Error::other)
 }
 
-fn open_original(owner: &WriterNamespace, name: &OsStr) -> io::Result<Option<Original>> {
+fn open_original(owner: &WriterNamespace, name: &OsStr) -> io::Result<Option<(File, FileInfo)>> {
     let file = match owner.directory().open_file(name) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
     let info = private_data_file_info(&file)?;
-    Ok(Some(Original { file, info }))
+    Ok(Some((file, info)))
 }
 
 fn companion(name: &OsStr, suffix: &str) -> OsString {

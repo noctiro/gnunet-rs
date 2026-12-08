@@ -63,12 +63,11 @@ def private_environment(runtime, *, empty_path=False):
     return {**env, "LC_ALL": "C"}
 
 
-def signal_owned(process, signum):
+def signal_owned(process, signum, *, group=True):
     try:
-        os.killpg(process.pid, signum)
+        (os.killpg if group else os.kill)(process.pid, signum)
     except ProcessLookupError:
-        # It exited between poll and the signal. wait() still reaps that exact
-        # owned child; no replacement PID or unrelated process is signalled.
+        # The target exited before the signal. The caller still reaps the child.
         return False
     return True
 
@@ -150,7 +149,8 @@ class Harness:
         return CommandLogs(owned["out_path"], owned["err_path"])
 
     def start(self, name, argv, watch=False, diagnostic=False, pass_fds=(), env=None, one_shot=False,
-              *, stdin: Path | None = None, cwd: Path | None = None):
+              *, stdin: Path | None = None, cwd: Path | None = None, manages_children: bool = False):
+        """Give a process that manages its own children sole receipt of a graceful stop."""
         self.serial += 1
         stem = f"{self.serial:02d}-{name}"
         out, err = self.output / (stem + ".stdout"), self.output / (stem + ".stderr")
@@ -166,7 +166,8 @@ class Harness:
         if pass_fds:
             row["inherited_fds"] = list(pass_fds)
         owned = {"process": None, "row": row, "stdout": None, "stderr": None,
-                 "master": None, "slave": None, "pending": b"", "out_path": out, "err_path": err}
+                 "master": None, "slave": None, "pending": b"", "out_path": out, "err_path": err,
+                 "manages_children": manages_children}
         # Register resources before launch. Handled signals record at most one
         # pending intent per kind until Popen has returned and ownership is set.
         # No blocked signal mask is inherited by the exec child.
@@ -228,11 +229,17 @@ class Harness:
             previous[signum](signum, frame)
         return owned
 
+    @staticmethod
+    def _request_stop(owned):
+        # Escalation still targets the whole group. During graceful shutdown,
+        # a manager must be able to order its own pipe closure and child stop.
+        return signal_owned(owned["process"], signal.SIGTERM, group=not owned["manages_children"])
+
     def finish(self, owned, expected=0, *, require_stop=False, timeout=10):
         process = owned["process"]
         if "ready_images" in owned["row"]:
             self.capture_images(owned, "pre_stop_images")
-        if process.poll() is None and signal_owned(process, signal.SIGTERM):
+        if process.poll() is None and self._request_stop(owned):
             owned["row"]["stop_signal"] = "SIGTERM"
         try:
             code = process.wait(timeout=timeout)
@@ -307,7 +314,7 @@ class Harness:
         if process is not None:
             ok, code = attempt("poll", process.poll)
             if not ok or code is None:
-                attempt("SIGTERM", lambda: signal_owned(process, signal.SIGTERM))
+                attempt("SIGTERM", lambda: self._request_stop(owned))
                 try:
                     process.wait(timeout=3)
                 except subprocess.TimeoutExpired:

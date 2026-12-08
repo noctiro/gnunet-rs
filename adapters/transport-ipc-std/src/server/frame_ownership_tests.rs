@@ -20,6 +20,7 @@ use std::{future::poll_fn, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
+    time::Instant,
 };
 
 const CORE_PREFIX: usize = SEND_PREFIX - CORE_SEND_HEADROOM;
@@ -107,18 +108,41 @@ async fn dv_retirement_leaves_core_native_until_identity_withdrawal()
     let mut server = Server::new(Engine::new(local.identity(), Limits::default())?, 1, 65535)?;
     let (native, mut remote) = crate::test_support::pair().await?;
     let core = server.admit(native)?;
-    register_core(&mut server.engine, &core, &mut local, &mut EntropyFixture)?;
-    let source = server.dv_attach_source(local.identity(), tokio::time::Instant::now())?;
+    let slot = server.clients.slot_of(&core).ok_or(Error::Stale)?;
+    let mut entropy = EntropyFixture;
+    register_core(&mut server.engine, &core, &mut local, &mut entropy)?;
+    let source = server.dv_attach_source(local.identity(), Instant::now())?;
+    let hard = Instant::now()
+        .checked_add(Duration::from_secs(2))
+        .ok_or(Error::Overflow)?;
     let mut addresses = IgnoreAddresses;
-    let active = poll_fn(|cx| server.poll_retiring_dv_outputs(cx, &source, &mut addresses)).await;
+    let active =
+        poll_fn(|cx| server.poll_retiring_dv_outputs(cx, &source, hard, &mut addresses)).await;
     assert_eq!(active, Err(Error::NotReady));
 
+    // A CORE SEND to an unknown peer queues SEND_OK on this native stream.
+    server.engine.receive_at(
+        &core,
+        &send(PeerId([9; 32]), 4)?,
+        NOW,
+        &mut local,
+        &mut entropy,
+    )?;
+    assert!(server.engine().has_queued_output());
     server.dv_begin_retire_source(&source)?;
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        poll_fn(|cx| server.poll_retiring_dv_outputs(cx, &source, &mut addresses)),
+    let expired = Instant::now();
+    let result =
+        poll_fn(|cx| server.poll_retiring_dv_outputs(cx, &source, expired, &mut addresses)).await;
+    assert_eq!(result, Err(Error::Deadline));
+    assert!(server.engine().has_queued_output());
+    assert_eq!(server.clients[slot].io.written_cursor(), 0);
+
+    tokio::time::timeout_at(
+        hard,
+        poll_fn(|cx| server.poll_retiring_dv_outputs(cx, &source, hard, &mut addresses)),
     )
     .await??;
+    assert!(server.clients[slot].io.written_cursor() > 0);
     server.dv_retire_source(&source)?;
     assert!(server.clients.slot_of(&core).is_some());
 
@@ -152,6 +176,37 @@ async fn read_original(io: &mut Framed, peer: &mut TcpStream, frame: &[u8]) -> s
         Ok(())
     })
     .await?
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dv_cleanup_error_keeps_source_and_native_epoch_for_retry()
+-> Result<(), Box<dyn std::error::Error>> {
+    let local = Key(EddsaPrivateKey::from_seed([3; 32]));
+    let mut server = Server::new(Engine::new(local.identity(), Limits::default())?, 1, 65535)?;
+    let (native, mut remote) = crate::test_support::pair().await?;
+    let client = server.admit(native)?;
+    let slot = server.clients.slot_of(&client).ok_or(Error::Stale)?;
+    let epoch = tokio::time::Instant::now();
+    let source = server.dv_attach_source(local.identity(), epoch)?;
+    let [hi, lo] = gnunet_transport::dv::LEARN_TYPE.to_be_bytes();
+    let input = encode(incoming(PeerId([4; 32]), &[0, 4, hi, lo], None))?;
+    read_original(server.clients.io_mut(slot), &mut remote, &input).await?;
+    let hard = server.clients[slot].lease();
+    server.clients.start_input(slot, hard, Some(source.clone()));
+    server.dv_begin_retire_source(&source)?;
+
+    // Inject a close failure: the native input still owns the old source, but
+    // its Engine client has already gone away.
+    server.engine.close(&client)?;
+    assert_eq!(server.dv_retire_source(&source), Err(Error::Stale));
+    assert!(server.clients.slot_of(&client).is_none());
+    assert_eq!(server.engine().dv_current_source(), Some(&source));
+    assert_eq!(server.dv_native_epoch, Some(epoch));
+
+    server.dv_retire_source(&source)?;
+    assert!(server.engine().dv_current_source().is_none());
+    assert_eq!(server.dv_native_epoch, None);
+    Ok(())
 }
 
 async fn write_original(

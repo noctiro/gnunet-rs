@@ -324,6 +324,9 @@ impl Book {
     pub(in crate::engine) fn virtual_room(&self, limit: usize) -> bool {
         self.tx.virtuals.len() < limit
     }
+    pub(in crate::engine) fn direct_transfer_room(&self) -> bool {
+        self.sends.room()
+    }
     pub(in crate::engine) fn job_finished(&mut self, job: &Job) {
         if job.traffic.is_transfer()
             && let Some(index) = self.tx.transfers.position_by_job(job.id)
@@ -700,7 +703,7 @@ impl Engine {
         limit: usize,
     ) -> Result<VirtualPrepared, Error> {
         let peer = self.dv_path_peer(&plan.path)?;
-        if peer.virtual_mtu(self.last_monotonic).is_none() {
+        if self.virtual_mtu(peer, self.last_monotonic).is_none() {
             return Err(Error::Stale);
         }
         let insertion = self.dv_bridge.tx.virtuals.reserve(&plan, limit)?;
@@ -738,16 +741,13 @@ impl Engine {
             .transfers
             .position_by_job(job)
             .ok_or(Error::Stale)?;
-        if self.dv_bridge.sends.len() == self.limits.messages {
-            return Err(Error::WouldBlock);
-        }
         let original = &self.dv_bridge.tx.transfers[transfer];
         let route = &self.routes[q];
         if original.queue.route != route.serial {
             return Err(Error::Stale);
         }
         let upgrade = original.prepare_chunk(span)?;
-        self.dv_bridge.sends.reserve(self.limits.messages)?;
+        self.dv_bridge.sends.reserve()?;
         Ok(Chunk {
             mid,
             receipt: Receipt::fragment(job, span, !route.unlimited),

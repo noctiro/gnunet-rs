@@ -18,27 +18,32 @@ REPLY = bytes.fromhex("005200d600000800 4500004a000000004011f663c0000235c000020a
 
 
 class DnsHelperReply(unittest.TestCase):
-    def test_bridge_closes_its_socket_and_exits_on_requested_shutdown(self):
-        with TemporaryDirectory(prefix="gn-dns-", dir="/tmp") as directory:
-            runtime = Path(directory)
-            helper = runtime / "helper"
-            shutil.copyfile(HELPER_SOURCE, helper)
-            with socket.socket(socket.AF_UNIX) as listener:
-                listener.bind(str(runtime / "helper.sock"))
-                listener.listen(1)
-                listener.settimeout(5)
-                with subprocess.Popen([sys.executable, helper, *["unused"] * 5, "1"],
-                                      stdin=subprocess.PIPE) as child:
-                    try:
-                        peer, _ = listener.accept()
-                        with peer:
-                            child.terminate()
-                            self.assertEqual(child.wait(timeout=5), 0)
-                            peer.settimeout(5)
-                            self.assertEqual(peer.recv(1), b"")
-                    finally:
-                        if child.poll() is None:
-                            child.kill()
+    def test_bridge_retires_on_signal_and_on_pipe_closure(self):
+        for stop in ("signal", "pipes", "pipes then signal"):
+            with self.subTest(stop=stop), TemporaryDirectory(prefix="gn-dns-", dir="/tmp") as directory:
+                runtime = Path(directory)
+                helper = runtime / "helper"
+                shutil.copyfile(HELPER_SOURCE, helper)
+                with socket.socket(socket.AF_UNIX) as listener:
+                    listener.bind(str(runtime / "helper.sock"))
+                    listener.listen(1)
+                    listener.settimeout(5)
+                    with subprocess.Popen([sys.executable, helper, *["unused"] * 5, "1"],
+                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+                        try:
+                            peer, _ = listener.accept()
+                            with peer:
+                                if stop != "signal":
+                                    child.stdin.close()
+                                    child.stdout.close()
+                                if stop != "pipes":
+                                    child.terminate()
+                                self.assertEqual(child.wait(timeout=5), 0)
+                                peer.settimeout(5)
+                                self.assertEqual(peer.recv(1), b"")
+                        finally:
+                            if child.poll() is None:
+                                child.kill()
 
     def test_requires_an_emitted_id_reversed_tuple_and_complete_positive_reply(self):
         self.assertEqual(reply_id(REPLY, 1), FIRST_ID)

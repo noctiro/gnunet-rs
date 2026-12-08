@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 
 from reference.daemon_compare.dht_contract import (
-    DHT_SQLITE_CASES, HELLO, TEST_KEY, get_arguments, put_arguments, test_get_line, test_result,
+    DHT_SQLITE_CASES, HELLO, TEST_KEY, TEST_MONITOR_ARGS, get_arguments, put_arguments, test_get_line, test_result,
 )
 
 from campaign_artifacts import retained_bytes
@@ -152,7 +152,7 @@ def require_dht_sqlite_result(directory, case, row, checks, participants):
     for index in writes:
         command(index, "put", f"{client}_put", put_arguments(key, data))
 
-    monitor, watched = single_command("monitor", f"{client}_monitor", ["-t", "8", "-T", "30 s"], daemon=True)
+    monitor, watched = single_command("monitor", f"{client}_monitor", TEST_MONITOR_ARGS, daemon=True)
     line = test_get_line(0, key)
     witnessed = observation("sqlite-restart-get-observed")
     if (witnessed.get("expected") != line or witnessed.get("actual_line") not in (line, line + "\r")

@@ -257,6 +257,22 @@ impl Routes {
         }
     }
 
+    pub(super) fn direct_paths_except(
+        &self,
+        peer: PeerId,
+        now: u64,
+        excluded_queue: Option<(&ClientId, u32)>,
+    ) -> PathState {
+        let Some((owner, queue)) = excluded_queue else {
+            return self.direct_paths(peer, now);
+        };
+        PathState::direct(
+            self.for_peer(peer)
+                .filter(|route| !(route.owner == *owner && route.description.id == queue)),
+            now,
+        )
+    }
+
     fn for_each_peer_mut(&mut self, peer: PeerId, mut visit: impl FnMut(&mut Route)) {
         if self.by_peer.is_empty() {
             self.rows

@@ -1,7 +1,8 @@
 //! Bounded local provenance for discovery hints and their provisional routes.
 use super::{Discovered, Interface, Row};
-use crate::address::{LinkLocal, PeerTarget, bound_zone, unscoped};
+use crate::socket::{DatagramSocket, PeerTarget};
 use gnunet_resources::{PackedSlot as Slot, try_reserve_bounded, validate_array_capacity};
+use gnunet_service_runtime::network::{LinkLocalEndpoint, link_local_zone, numeric_label};
 use gnunet_types::Error;
 use gnunet_udp_communicator_core::PeerId;
 use std::{net::SocketAddr, num::NonZeroU64, time::Duration};
@@ -21,13 +22,13 @@ impl Scoped {
         peer: PeerId,
         target: PeerTarget,
         socket: usize,
-        local: SocketAddr,
+        native: &DatagramSocket,
         rows: &[Row],
     ) -> Option<Self> {
-        if !local.ip().is_unspecified() || !local.is_ipv6() || !target.matches_bound(local) {
+        if !native.local_address().ip().is_unspecified() || !native.owns_target(target) {
             return None;
         }
-        let zone = bound_zone(target.address())?;
+        let zone = link_local_zone(target.address())?;
         let interface = rows.iter().map(|row| row.interface).find(|row| {
             row.index == zone.get()
                 && matches!(row.source, SocketAddr::V6(source)
@@ -56,7 +57,9 @@ impl Scoped {
 
     fn conflicts(self, peer: PeerId, address: SocketAddr) -> bool {
         let original = self.target.address();
-        self.peer == peer && original != address && unscoped(original) == unscoped(address)
+        self.peer == peer
+            && original != address
+            && numeric_label(original) == numeric_label(address)
     }
 }
 
@@ -217,7 +220,7 @@ impl Validations {
     pub(crate) fn resolve(
         &self,
         peer: PeerId,
-        target: LinkLocal,
+        target: LinkLocalEndpoint,
         now: u64,
     ) -> Result<Option<Scoped>, Error> {
         let mut matching = self.routes.iter().filter(|route| {

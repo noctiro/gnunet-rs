@@ -34,13 +34,9 @@ enum Offer<'a> {
 
 impl Backing {
     fn new(frame: SendBody) -> Self {
-        // On the ordered stream, Quinn can keep an entire allocation for a
-        // partially written or acknowledged slice. Limit hidden backing to
-        // at most one body length; copy on write for prefix-heavy frames.
-        if frame.retained_bytes() <= frame.len().saturating_mul(2) {
-            Self::Share(frame.into_bytes())
-        } else {
-            Self::Copy { frame, offset: 0 }
+        match frame.try_share_with_provider() {
+            Ok(bytes) => Self::Share(bytes),
+            Err(frame) => Self::Copy { frame, offset: 0 },
         }
     }
 

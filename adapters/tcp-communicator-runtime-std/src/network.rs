@@ -1,6 +1,8 @@
 use crate::PeerEndpoint;
 use gnunet_native::interfaces::{InterfaceAddress, select_link_local_zone};
-use gnunet_service_runtime::network::{IpFamilies, IpFamily, ip_network};
+use gnunet_service_runtime::network::{
+    IpFamilies, IpFamily, LinkLocalEndpoint, ip_network, link_local_zone,
+};
 use gnunet_tcp_communicator_core::registry::DirectAddress;
 use gnunet_types::Error;
 use std::{net::SocketAddr, num::NonZeroU32};
@@ -29,13 +31,7 @@ impl LinkLocalScope {
     pub(crate) fn from_listeners(addresses: &[SocketAddr]) -> Self {
         let mut selected = Self::Unavailable;
         for address in addresses {
-            let SocketAddr::V6(address) = address else {
-                continue;
-            };
-            if !address.ip().is_unicast_link_local() || address.flowinfo() != 0 {
-                continue;
-            }
-            let Some(scope) = NonZeroU32::new(address.scope_id()) else {
+            let Some(scope) = link_local_zone(*address) else {
                 continue;
             };
             selected = match selected {
@@ -53,14 +49,14 @@ impl LinkLocalScope {
         rows: Option<&[InterfaceAddress]>,
     ) -> Result<SocketAddr, Error> {
         match destination.socket() {
-            SocketAddr::V6(mut address) if address.ip().is_unicast_link_local() => {
+            SocketAddr::V6(address) if address.ip().is_unicast_link_local() => {
+                let address = LinkLocalEndpoint::new(address)?;
                 let scope = match self {
                     Self::Bound(scope) => scope,
                     Self::Unavailable => select_link_local_zone(rows.ok_or(Error::Unavailable)?)?,
                     Self::Ambiguous => return Err(Error::Conflict),
                 };
-                address.set_scope_id(scope.get());
-                Ok(address.into())
+                Ok(address.through(scope).into())
             }
             address => Ok(address),
         }

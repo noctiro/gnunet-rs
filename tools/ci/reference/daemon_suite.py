@@ -78,7 +78,7 @@ FS_METADATA_TARGETS = {Target("bin", program): actor for actor, (program, _) in 
 NAMESTORE_TARGETS = named_targets(NAMESTORE_RUST_TARGETS)
 CUSTOM_TARGETS = {
     FS_METADATA_PROFILE: FS_METADATA_TARGETS,
-    **dict.fromkeys(GNS_LOCAL_PROFILES, named_targets(GNS_LOCAL_TARGETS)),
+    **dict.fromkeys(("gns", *GNS_LOCAL_PROFILES), named_targets(GNS_LOCAL_TARGETS)),
     NAMECACHE_PROFILE: named_targets(NAMECACHE_RUST_TARGETS),
     NAMESTORE_PROFILE: NAMESTORE_TARGETS,
     "nat_test": named_targets(NAT_TEST_RUST_TARGETS),
@@ -128,7 +128,7 @@ def roles(profile):
         return {"--rust-service": Target("bin", CALLER_SERVICES[profile])}
     # Normal Rust programs have the same public names as the official actors.
     actors = {f"--rust-{role}": binary_for(profile, role) for role in OPTIONAL_ACTORS[profile].executables}
-    if profile in ("arm", "gns"):
+    if profile == "arm":
         actors["--rust-helper"] = Target("bin", "gnunet-arm-spawn-helper")
     return actors
 
@@ -315,16 +315,13 @@ def compare(args, targets):
                 if not args.rust_statistics_client:
                     raise ValueError("ARM activation requires the native STATISTICS client from its evidence build")
                 actors.extend(("--rust-statistics-client", args.rust_statistics_client))
-            if capture_linux and profile in GNS_LOCAL_PROFILES:
+            if capture_gns_peer or (capture_linux and profile in GNS_LOCAL_PROFILES):
                 if args.rust_statistics_watch_build is None:
-                    raise ValueError("local GNS qualification requires the original STATISTICS WATCH service build receipt")
+                    raise ValueError(f"{profile} capture requires the original STATISTICS WATCH service build receipt")
                 actors.extend(("--rust-statistics-watch-build", args.rust_statistics_watch_build))
             if capture_gns_peer:
-                if args.rust_statistics_watch_build is None:
-                    raise ValueError("peer GNS capture requires the original STATISTICS WATCH service build receipt")
                 actors.extend(("--capture-peer-linux-images",
-                               "--rust-native-build", REVIEWED_BUILDS[GNS_LOCAL].build_path(args.build_logs),
-                               "--rust-statistics-watch-build", args.rust_statistics_watch_build))
+                               "--rust-native-build", REVIEWED_BUILDS[GNS_LOCAL].build_path(args.build_logs)))
         except (OSError, ValueError) as error:
             record_failure(output, profile, args.origin, "inputs", str(error))
             failed = True

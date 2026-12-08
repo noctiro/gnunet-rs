@@ -503,7 +503,7 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
         };
         // H3 owns the admitted body while it writes into Quinn's send window.
         let total = bytes.len();
-        let owned = bytes.into_bytes();
+        let owned = bytes.into_provider_bytes()?;
         let marks = Rc::new(Acceptance::default());
         if let Some((mut sender, request)) = outbound {
             self.requests.reserve()?.insert(Row {

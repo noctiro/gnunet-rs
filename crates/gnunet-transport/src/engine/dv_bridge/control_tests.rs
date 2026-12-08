@@ -294,6 +294,70 @@ fn out_of_order_callbacks_keep_bounded_completion_order_and_original_owner() -> 
     check(settled.packet == Some(PacketOutcome::Written))
 }
 
+#[test]
+fn bound_transfer_resumes_when_a_completed_native_receipt_is_released() -> Result<(), Error> {
+    let limits = Limits {
+        messages: 8,
+        ..Limits::default()
+    };
+    let mut h = Harness::with_limits(limits, u64::MAX)?;
+    let time = times(10);
+    let queue = h.engine.dv_direct_queue(&h.comm, h.carrier, 1, time)?;
+    let body = message(dv::LEARN_TYPE, 4)?;
+    let mut first = None;
+    for _ in 0..limits.messages {
+        let prepared = h
+            .engine
+            .dv_prepare_send(&queue, &body, true, Duration(100), time)?;
+        let (id, owner, bytes) = h
+            .engine
+            .dv_commit_send(prepared, time)
+            .map_err(|r| r.reason)?;
+        h.engine.dv_ipc_progress(&id, bytes.len(), true)?;
+        h.engine.receive_maintenance_at(
+            &owner,
+            &wire(WireRequest::Sent {
+                queue: queue.queue(),
+                peer: queue.peer().0,
+                message_id: id.mid,
+                status: 1,
+            })?,
+            time,
+            &mut h.local,
+            &mut h.random,
+        )?;
+        if first.is_none() {
+            first = Some(id);
+        }
+    }
+    h.engine.dv_enqueue_transfer(
+        &h.source,
+        &queue,
+        body.as_slice().into(),
+        true,
+        Duration(100),
+        time,
+    )?;
+    assert_eq!(h.engine.pump(10, &mut h.random, false)?, WorkStatus::Ready);
+    assert!(h.engine.output().is_none());
+    assert_eq!(h.engine.snapshot().pending, 1);
+
+    h.engine
+        .dv_take_send(first.ok_or(Error::NotFound)?)
+        .map_err(|r| r.reason)?;
+    assert_eq!(h.engine.pump(10, &mut h.random, false)?, WorkStatus::Ready);
+    let Some(Output::Frame { client, bytes }) = h.engine.output() else {
+        return Err(Error::NotFound);
+    };
+    assert_eq!(client, h.comm);
+    assert!(
+        matches!(gnunet_wire::official::communicator::Response::decode(&bytes)?,
+        gnunet_wire::official::communicator::Response::Send(id, _, peer, payload)
+        if id == queue.queue() && peer == h.carrier.0 && payload == body)
+    );
+    Ok(())
+}
+
 fn add_queue(
     engine: &mut Engine,
     owner: &ClientId,

@@ -77,7 +77,12 @@ impl Bounds {
         let sample = clock.sample().map_err(BoundsError::Clock)?;
         Self::at_sample(expires, started, sample)
     }
-    pub(super) fn at_sample(
+    /// Convert a finite deadline using the caller's original clock sample.
+    /// Capture `started` immediately before sampling to avoid extending the deadline.
+    ///
+    /// # Errors
+    /// Returns expiry or overflow of the original target.
+    pub fn at_sample(
         expires: AbsoluteTime,
         started: Instant,
         sample: ClockSample,

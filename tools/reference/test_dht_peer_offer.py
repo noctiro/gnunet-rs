@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 import dht_daemons
 from daemon_compare.profiles import DHT_PEERS
 from daemon_compare.processes import CommandLogs, Harness
-from dht.node import Node, NodeSession, Programs
+from dht.node import Node, NodeSession, Programs, node_session
 from dht.operations import Block, monitored_miss, monitored_put, observe_after_gets
 
 
@@ -27,6 +27,21 @@ def stub_commands(harness, command):
 
 
 class PeerOffer(unittest.TestCase):
+    def test_live_session_records_runtime_ownership_and_removal(self):
+        with TemporaryDirectory() as tmp:
+            output = Path(tmp) / "peer"
+            row = {}
+            clients = Programs({}, {})
+            services = Programs({"service": Path("gnunet-service-dht")}, {})
+            with node_session(output, row, clients, services, port=0) as session:
+                runtime = session.dht.socket.parent
+                self.assertEqual(row["owned_runtime"], str(runtime))
+                self.assertEqual(row["owned_uid"], runtime.stat().st_uid)
+                self.assertNotIn("owned_runtime_removed", row)
+            self.assertFalse(runtime.exists())
+            self.assertTrue(row["owned_runtime_removed"])
+            self.assertIn({"name": "owned-runtime-removed", "passed": True}, row["checks"])
+
     def test_rust_offer_to_c_requires_observed_peer_traffic(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

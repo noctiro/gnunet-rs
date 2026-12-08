@@ -358,6 +358,32 @@ class HarnessBoundaries(unittest.TestCase):
             self.assertTrue(owned["stdout"].closed)
             self.assertIn("stdout_sha256", owned["row"])
 
+    def test_manager_timeout_retires_its_child_with_the_group(self):
+        script = """import os, signal, sys
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+writer = int(sys.argv[1])
+if os.fork() == 0:
+    os.write(writer, b'R')
+else:
+    os.close(writer)
+signal.pause()
+"""
+        with tempfile.TemporaryDirectory() as folder, Harness(Path(folder), {}) as harness:
+            reader, writer = os.pipe()
+            with os.fdopen(reader, "rb", buffering=0) as child:
+                try:
+                    owned = harness.start("manager", [sys.executable, "-c", script, str(writer)],
+                                          pass_fds=(writer,), manages_children=True)
+                finally:
+                    os.close(writer)
+                self.assertEqual(select.select([child], [], [], 5)[0], [child])
+                self.assertEqual(child.read(1), b"R")
+                with self.assertRaisesRegex(ValueError, "manager-graceful-exit"):
+                    harness.finish(owned, timeout=0)
+                self.assertTrue(owned["row"]["forced_kill"])
+                self.assertEqual(select.select([child], [], [], 5)[0], [child])
+                self.assertEqual(child.read(1), b"")
+
     @unittest.skipUnless(hasattr(os, "waitid") and hasattr(os, "WNOWAIT"), "waitid without reaping is unavailable")
     def test_arm_cleanup_retires_child_after_unexpected_manager_exit(self):
         with tempfile.TemporaryDirectory() as folder:

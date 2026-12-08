@@ -70,7 +70,12 @@ fallible original native retirement while that row still owns its completion. Th
 the same Runtime slot, including outputs that never had a staged native Send. Only success removes the Actor row and records `actor_finished`. Independent
 `reap_transfers` work runs separately; its failure cannot discard that result.
 
-On closure: `begin_close`, fairly enumerate Actor input/output states, settle/retire original physical transfers, release original FC, call clock-free `drain_unadmitted`/`discard_inbox`, await Actor `shutdown`/Provider join, then `close` when quiescent and source debt is zero. `dv_source_active` remains the retirement gate; `dv_source_accepting` separately rejects new work. No fresh clock sample is required to discharge old source ownership. Independent cleanup errors remain visible.
+On closure, call `begin_close`, then settle the original Actor input, physical
+transfers and flow control. Use `drain_unadmitted` and `discard_inbox` for inputs
+that did not reach the Actor. After `shutdown` and provider join, use `poll_close`
+with the original retirement deadline to drain any output blocking detachment.
+`dv_source_active` gates replacement until detachment; `dv_source_accepting`
+stops admitting work when retirement begins.
 
 `session::resources::Pools` allocates bounded metadata and lends it once to the
 actor. The pool budget includes allowance for route paths, which allocate as

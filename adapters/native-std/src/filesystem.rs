@@ -19,9 +19,9 @@ mod mount;
 mod open;
 mod parents;
 mod private_data;
-mod private_snapshot;
 pub mod publication;
 mod reader;
+mod snapshot;
 mod special;
 #[cfg(windows)]
 pub use crate::paths::relative::DirectoryClaim;
@@ -32,7 +32,9 @@ pub use lock::ExclusiveFile;
 pub use mount::MountPoint;
 pub use parents::private_parents;
 pub use private_data::private_data_file_info;
-pub use private_snapshot::{PrivateFileSnapshot, PrivateSnapshotError};
+pub use snapshot::{
+    FileSnapshot, PrivateFileSnapshot, PrivateSnapshotError, SnapshotContents, SnapshotStream,
+};
 mod readonly;
 mod times;
 pub use identity::{FileIdentity, FileIdentityParts, InvalidIdentity};

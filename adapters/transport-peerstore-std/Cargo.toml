@@ -37,4 +37,5 @@ workspace = true
 [dev-dependencies]
 gnunet-pils = { workspace = true, features = ["service"] }
 gnunet-pils-host = { workspace = true, features = ["service"] }
-tokio = { workspace = true, features = ["macros", "test-util"] }
+gnunet-test-fixtures.workspace = true
+tokio = { workspace = true, features = ["macros", "sync", "test-util"] }

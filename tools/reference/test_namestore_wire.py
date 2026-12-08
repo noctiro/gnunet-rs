@@ -21,12 +21,12 @@ def frame(kind, prefix, records=b"", *, key=KEY, label=LABEL):
 
 
 def result(records, count):
-    prefix = pack("!IQHHHH", RID, EXPIRATION, len(LABEL), count, len(records), len(KEY))
+    prefix = pack("!IQHHHH", RID, EXPIRATION, len(LABEL), len(records), count, len(KEY))
     return wire.record_result(frame(443, prefix, records))
 
 
 def lookup_response(status, *, records=b"", count=0, reserved=0, key=KEY):
-    prefix = pack("!IHHHhHH", RID, len(LABEL), count, len(records), status, reserved, len(key))
+    prefix = pack("!IHHHhHH", RID, len(LABEL), len(records), count, status, reserved, len(key))
     return wire.lookup_response(frame(438, prefix, records, key=key))
 
 

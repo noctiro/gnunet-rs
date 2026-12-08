@@ -775,6 +775,76 @@ fn peer_remote_record_quota_leaves_capacity_for_another_peer_without_releasing_a
 }
 
 #[test]
+fn reliable_queue_can_send_when_the_first_owners_ack_window_is_full() -> Result<(), Error> {
+    let mut h = Harness::policy(
+        256,
+        2,
+        Limits {
+            messages: 8,
+            ..Limits::default()
+        },
+        u64::MAX,
+    )?;
+    let peer = h.remote.identity();
+    let tcp = h.engine.accept()?;
+    let receive_tcp = |h: &mut Harness, bytes: &[u8]| -> Result<(), Error> {
+        h.now += 1;
+        h.engine
+            .receive(&tcp, bytes, h.now, &mut h.key, &mut h.random)?;
+        Ok(())
+    };
+    h.auto_local = false;
+    let mut registration = frame(1211, 16);
+    registration[4..8].copy_from_slice(&1u32.to_be_bytes());
+    registration[12..].copy_from_slice(b"tcp\0");
+    receive_tcp(&mut h, &registration)?;
+    let mut setup = queue_with_priority(1204, 42, peer, 256, u64::MAX, 0);
+    setup[64..].copy_from_slice(b"tcp-local\0");
+    receive_tcp(&mut h, &setup)?;
+    let challenge = h
+        .drain()?
+        .into_iter()
+        .find(|bytes| network_kind(bytes, 1303) && bytes[4..8] == 42u32.to_be_bytes())
+        .ok_or(Error::NotFound)?;
+    let mut sent = frame(1210, 52);
+    sent[4..8].copy_from_slice(&1u32.to_be_bytes());
+    sent[8..16].copy_from_slice(&challenge[8..16]);
+    sent[16..20].copy_from_slice(&challenge[4..8]);
+    sent[20..].copy_from_slice(&peer.0);
+    receive_tcp(&mut h, &sent)?;
+    let challenge = Challenge::decode(&challenge[48..])?;
+    let validity = 1_000_000_000;
+    let response = Validation {
+        nonce: challenge.nonce,
+        origin: challenge.origin,
+        validity,
+        signature: h
+            .remote
+            .sign_validation(&Validation::signed_region(&challenge.nonce, validity))?,
+    };
+    receive_tcp(&mut h, &incoming(peer, &response.encode(), 7))?;
+    h.drain()?;
+
+    h.auto_local = true;
+    let body = frame(0, 8);
+    for _ in 0..4 {
+        let outputs = h.send(&body, 0)?;
+        assert!(outputs.iter().any(|bytes| network_kind(bytes, 1216)));
+    }
+    assert_eq!(h.engine.snapshot().pending_remote_acks, 4);
+    assert_eq!(h.engine.snapshot().attempts, 0);
+
+    h.auto_local = false;
+    let outputs = h.send(&body, 0)?;
+    assert!(outputs.iter().any(|bytes| {
+        network_kind(bytes, 0) && bytes[4..8] == 42u32.to_be_bytes() && bytes[48..] == body
+    }));
+    assert_eq!(outputs.iter().filter(|bytes| kind(bytes) == 364).count(), 1);
+    assert_eq!(h.engine.snapshot().pending_remote_acks, 4);
+    Ok(())
+}
+
+#[test]
 fn clock_and_entropy_refusal_keep_original_bytes_offset_credit_and_remote_metadata_uncommitted()
 -> Result<(), Error> {
     struct FailAfter(usize);
@@ -1044,11 +1114,9 @@ fn higher_priority_same_owner_box_grants_are_spent_and_fall_back_without_credit_
 }
 
 #[test]
-fn queue_priority_stays_with_first_physical_owner_and_bound_validation_route() -> Result<(), Error>
-{
+fn queue_priority_crosses_owners_but_bound_validation_stays_on_its_route() -> Result<(), Error> {
     let mut h = Harness::new(1300, 2)?;
-    // This case retains local attempts rather than inventing a callback on the
-    // wrong owner. A second communicator's priority is not our queue domain.
+    // The fixture only returns automatic callbacks for its first communicator.
     h.auto_local = false;
     let other = h.engine.accept()?;
     let mut register = frame(1211, 16);
@@ -1058,7 +1126,8 @@ fn queue_priority_stays_with_first_physical_owner_and_bound_validation_route() -
     h.engine
         .receive(&other, &register, h.now, &mut h.key, &mut h.random)?;
     h.drain()?;
-    let foreign = queue_with_priority(1204, 77, h.remote.identity(), 1500, u64::MAX, u32::MAX);
+    let mut foreign = queue_with_priority(1204, 77, h.remote.identity(), 1500, u64::MAX, u32::MAX);
+    foreign[64..].copy_from_slice(b"tcp-local\0");
     h.now += 1;
     h.engine
         .receive(&other, &foreign, h.now, &mut h.key, &mut h.random)?;
@@ -1090,7 +1159,7 @@ fn queue_priority_stays_with_first_physical_owner_and_bound_validation_route() -
         .iter()
         .find(|b| network_kind(b, 0))
         .ok_or(Error::NotFound)?;
-    assert_eq!(&packet[4..8], &9u32.to_be_bytes());
+    assert_eq!(&packet[4..8], &77u32.to_be_bytes());
     Ok(())
 }
 

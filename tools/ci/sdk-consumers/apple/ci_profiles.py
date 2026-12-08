@@ -19,6 +19,7 @@ class Profile:
     family: str
     native_arch: str | None
     runner: str
+    xcode: str
     label: str
 
     @property
@@ -49,13 +50,15 @@ def link_profiles():
 def read_profiles():
     profiles = {}
     for line in (FIXTURE / "ci-profiles.tsv").read_text(encoding="utf-8").splitlines():
-        name, family, arch, runner, label = line.split("\t")
+        name, family, arch, runner, xcode, label = line.split("\t")
         native_arch = None if arch == "-" else arch
         if name in profiles or not all((name, family, arch, runner, label)):
             raise ValueError(f"Invalid Apple SDK CI profile: {name!r}")
+        if xcode not in {"pinned", "image"}:
+            raise ValueError(f"Apple SDK CI profile {name!r} must select pinned or image Xcode")
         if (family == "mac") != (native_arch is not None):
             raise ValueError(f"Apple SDK CI profile {name!r} must specify an architecture only for native Mac jobs")
-        profiles[name] = Profile(name, family, native_arch, runner, label)
+        profiles[name] = Profile(name, family, native_arch, runner, xcode, label)
     return profiles
 
 
@@ -72,7 +75,7 @@ def workflow_plan(profiles):
         if not keys or covered & keys:
             raise ValueError(f"Missing or repeated Apple SDK links for {profile.id}")
         covered.update(keys)
-        job = {"id": profile.id, "name": profile.label, "runner": profile.runner}
+        job = {"id": profile.id, "name": profile.label, "runner": profile.runner, "xcode": profile.xcode}
         if profile.family == "watchos":
             watch_job = {**job, "archive": profile.archive}
         else:

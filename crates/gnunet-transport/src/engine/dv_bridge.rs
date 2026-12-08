@@ -301,12 +301,12 @@ impl Engine {
         self.dv_bridge.retiring = true;
         self.monitor.retire_source(source);
         self.assemblies.discard_source(source.epoch());
-        self.dv_clear_paths();
         self.dv_bridge.retire_tx_source();
-        for p in 0..self.peers.len() {
-            self.refresh_peer(p, self.peer_paths(p, self.last_monotonic))?;
+        // Output pressure may defer publication until final retirement.
+        match self.dv_retire_paths() {
+            Err(Error::WouldBlock) => Ok(()),
+            result => result,
         }
-        Ok(())
     }
     /// Original retained local debts, without synthesizing a worker/native fact.
     pub fn dv_source_debts(&self, source: &Source) -> usize {
@@ -325,6 +325,10 @@ impl Engine {
     }
     /// Retire the SAME source after its actual actor/PILS/source owner stopped.
     /// Original physical ingress and SEND debts remain until their own outcome.
+    ///
+    /// # Errors
+    /// `NotReady` means original source debts remain. `WouldBlock` means the
+    /// output queue must drain before publishing the remaining path losses.
     pub fn dv_retire_source(&mut self, source: &Source) -> Result<(), Error> {
         if self.dv_bridge.source.as_ref() != Some(source)
             || !Arc::ptr_eq(&source.instance, &self.instance)
@@ -334,15 +338,13 @@ impl Engine {
         if self.dv_source_debts(source) != 0 {
             return Err(Error::NotReady);
         }
+        self.dv_bridge.retiring = true;
         self.assemblies.discard_source(source.epoch());
         self.monitor.retire_source(source);
+        self.dv_retire_paths()?;
         self.dv_bridge.source = None;
         self.dv_bridge.retiring = false;
-        self.dv_clear_paths();
         self.dv_bridge.release_idle_storage();
-        for p in 0..self.peers.len() {
-            self.refresh_peer(p, self.peer_paths(p, self.last_monotonic))?;
-        }
         Ok(())
     }
     pub(in crate::engine) fn dv_check_source(&self, source: &Source) -> Result<(), Error> {
@@ -537,7 +539,7 @@ impl Engine {
     }
     fn dv_delivery_result(step: NetworkStep) -> Result<(), Error> {
         match step {
-            NetworkStep::Processed(_) => Ok(()),
+            NetworkStep::Handled | NetworkStep::OwnsCredit => Ok(()),
             NetworkStep::LocalFailure(reason) => Err(reason),
             NetworkStep::Decapsulated { .. } | NetworkStep::Diverted => Err(Error::Malformed),
         }
@@ -570,9 +572,7 @@ impl Engine {
         if !self.routes[q].unlimited && self.routes[q].available == 0 {
             return Err(Error::WouldBlock);
         }
-        if self.dv_bridge.sends.len() == self.limits.messages
-            || self.callbacks.len() >= self.limits.messages + self.limits.control_messages
-        {
+        if !self.dv_bridge.sends.room() || !self.callbacks.room(self.limits.message_limit(true)) {
             return Err(Error::Capacity);
         }
         let p = self.peers.position(queue.peer).ok_or(Error::Stale)?;
@@ -628,8 +628,7 @@ impl Engine {
             {
                 return Err(Error::Stale);
             }
-            if self.dv_bridge.sends.len() == self.limits.messages
-                || self.callbacks.len() >= self.limits.messages + self.limits.control_messages
+            if !self.dv_bridge.sends.room() || !self.callbacks.room(self.limits.message_limit(true))
             {
                 return Err(Error::Capacity);
             }
@@ -651,7 +650,7 @@ impl Engine {
                 .inflight
                 .checked_add(1)
                 .ok_or(Error::Overflow)?;
-            self.dv_bridge.sends.reserve(self.limits.messages)?;
+            self.dv_bridge.sends.reserve()?;
             Ok((q, p, used, mid))
         })();
         let (q, p, used, mid) = match checked {
@@ -667,10 +666,7 @@ impl Engine {
             instance: self.instance.clone(),
             mid,
         };
-        let slot = match self
-            .callbacks
-            .reserve(self.limits.messages + self.limits.control_messages)
-        {
+        let slot = match self.callbacks.reserve(self.limits.message_limit(true)) {
             Ok(slot) => slot,
             Err(reason) => {
                 return Err(Rejected {

@@ -83,9 +83,11 @@ class Peer:
         record = self.records.get((zone, label), b"")
         if self.wrong_label:
             label = b"X" + label[1:]
-        found = int(bool(record))
-        self.pending = (pack("!HHIHHHhHH", 56 + len(label) + len(record), 438, rid,
-                             len(label), found, len(record), found, 0, len(zone)) + zone + label + record)
+        count = int(bool(record))
+        status = 1 if record else 0
+        body = pack("!IHHHhHH", rid, len(label), len(record), count, status, 0, len(zone))
+        body += zone + label + record
+        self.pending = pack("!HH", 4 + len(body), 438) + body
 
 
 class NamestoreIpcTest(unittest.TestCase):

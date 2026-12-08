@@ -38,11 +38,13 @@ Official defaults are `WORKBITS=15`, `INTERVAL=1h` and `WORKDELAY=5ms`.
 profile before private resources or native-client admission. Verification never
 falls back to another profile.
 
-Native work slices try one through four candidates, default one. Checkpoints
-coalesce for an explicit one-second default; discovery and clean shutdown flush
-immediately. These local scheduling policies do not change proof difficulty,
-round timing or the configured PoW delay. Loaded proofs are candidates, including
-missing-as-zero; the pure owner verifies them for the exact activated identity.
+One native worker evaluates one slice at a time, with one to four proof
+candidates per slice (default one). The foreground verifies the work still
+belongs to its current identity before accepting the result, then waits
+`WORKDELAY` before the next slice. Checkpoints coalesce for one second by
+default; discovery and clean shutdown flush immediately. With positive `WORKBITS`,
+a missing proof file starts the search at zero. Stored proofs are checked against
+the selected identity.
 
 ## Native proof storage
 

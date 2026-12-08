@@ -1,6 +1,4 @@
-//! Pure candidate-state cases, not positive-WORKBITS authentication evidence.
-//! The receive cases explicitly use zero-work framing with a mock pending-proof
-//! local identity; no default signature/PoW correctness or native peer is proved.
+//! Candidate ranking and proof-search ownership.
 use super::*;
 
 fn frame(timestamp: u64, bits: u32, origin: [u8; 32]) -> Fields {

@@ -107,6 +107,14 @@ impl FrameBuffer {
         &mut self.buffer[self.start..]
     }
 
+    /// Keep at most `len` bytes from the end of the visible frame in place.
+    /// Removed wire bytes are wiped and become hidden headroom.
+    pub fn retain_suffix(&mut self, len: usize) {
+        let start = self.buffer.len().saturating_sub(len).max(self.start);
+        self.buffer[self.start..start].zeroize();
+        self.start = start;
+    }
+
     /// Heap storage retained by this owner, including prefix and spare capacity.
     #[must_use]
     pub fn retained_bytes(&self) -> usize {

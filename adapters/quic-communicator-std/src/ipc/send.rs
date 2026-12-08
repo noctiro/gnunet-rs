@@ -41,13 +41,31 @@ impl SendBody {
         self.0.len()
     }
 
-    pub(crate) fn retained_bytes(&self) -> usize {
-        self.0.retained_bytes()
+    fn provider_capacity_limit(&self) -> usize {
+        // The provider limits visible stream bytes; a pending slice can pin the
+        // whole owner. Allow at most one original body length of extra backing.
+        self.len().saturating_mul(2)
     }
 
-    /// Share the admitted storage; the last backend slice drops its wiping owner.
-    pub(crate) fn into_bytes(self) -> Bytes {
-        Bytes::from_owner(self.0)
+    /// Share bounded backing; the last provider slice drops its wiping owner.
+    /// A prefix-heavy frame stays with the caller for borrowed writes or copying.
+    pub(crate) fn try_share_with_provider(self) -> Result<Bytes, Self> {
+        if self.0.retained_bytes() <= self.provider_capacity_limit() {
+            Ok(Bytes::from_owner(self.0))
+        } else {
+            Err(self)
+        }
+    }
+
+    /// Supply owned DATA to providers that cannot write a borrowed body.
+    #[cfg(feature = "h3-profile")]
+    pub(crate) fn into_provider_bytes(self) -> Result<Bytes, Protocol> {
+        match self.try_share_with_provider() {
+            Ok(bytes) => Ok(bytes),
+            Err(frame) => FrameInput::from(frame.as_ref())
+                .try_retain(frame.provider_capacity_limit())
+                .map(Bytes::from_owner),
+        }
     }
 
     #[cfg(test)]
@@ -151,4 +169,25 @@ impl SendCommand<'_> {
         self.ipc.input = None;
         Ok((body, hard))
     }
+}
+
+#[cfg(all(test, feature = "h3-profile"))]
+#[test]
+fn provider_keeps_large_send_backing_and_compacts_prefix_heavy_frames() -> Result<(), Protocol> {
+    use gnunet_transport_quic::h3::ADVERTISED_MTU;
+
+    let mut body = [0; ADVERTISED_MTU];
+    for (size, shares) in [(4, false), (ADVERTISED_MTU, true)] {
+        body[..2].copy_from_slice(&(size as u16).to_be_bytes());
+        let body = &body[..size];
+        let frame = SendBody::with_headroom(body, SEND_PREFIX)?;
+        let original = frame.as_ref().as_ptr();
+        let mut bytes = frame.into_provider_bytes()?;
+        assert_eq!(bytes, body);
+        assert_eq!(bytes.as_ptr() == original, shares);
+        let suffix = bytes.split_off(size - 1);
+        drop(bytes);
+        assert_eq!(suffix, body[size - 1..]);
+    }
+    Ok(())
 }

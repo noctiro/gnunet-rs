@@ -24,6 +24,16 @@ pub const SEND_WINDOW: u32 = 4;
 /// Initial per-peer receive credit of the current official TRANSPORT service.
 pub const RECEIVE_WINDOW: usize = 4;
 
+/// Official MQ preferences interpreted by TRANSPORT when scheduling SEND.
+pub mod send_preference {
+    /// Delivery can proceed without remote acknowledgements.
+    pub const UNRELIABLE: u32 = 1 << 4;
+    /// A low-latency send may advance ahead of an earlier queued send.
+    pub const LOW_LATENCY: u32 = 1 << 5;
+    /// Delivery may proceed out of order.
+    pub const OUT_OF_ORDER: u32 = 1 << 8;
+}
+
 /// Official peer identity bytes, without key ownership or authentication authority.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct PeerId(pub [u8; 32]);

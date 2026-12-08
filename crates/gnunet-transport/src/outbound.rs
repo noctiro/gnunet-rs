@@ -6,7 +6,7 @@ use gnunet_types::Error;
 mod acknowledgements;
 mod coverage;
 mod packet;
-pub(crate) use acknowledgements::{Book, PreparedRecord, RecordId};
+pub(crate) use acknowledgements::{Book, PreparedRecord, RecordId, Retry};
 pub(crate) use coverage::{Coverage, Span};
 pub use packet::CORE_SEND_HEADROOM;
 pub(crate) use packet::{Packet, Payload, SendPrefix};

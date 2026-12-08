@@ -20,6 +20,9 @@ use std::{
 use tokio::net::UdpSocket;
 #[cfg(feature = "transport")]
 mod discovery;
+mod route;
+#[cfg(feature = "transport")]
+pub(crate) use route::PeerTarget;
 #[cfg(all(test, feature = "transport"))]
 mod tests;
 const MAX_DATAGRAM: usize = u16::MAX as usize;
@@ -36,6 +39,7 @@ impl SocketId {
             .map_err(|_| Error::Overflow)
     }
 }
+
 pub(crate) const fn layout_for(family: IpFamily) -> DatagramLayout {
     match family {
         IpFamily::V4 => DatagramLayout::IPV4,
@@ -154,7 +158,6 @@ pub struct DatagramSocket {
     owner: SocketId,
     socket: Option<BoundSocket>,
     local: SocketAddr,
-    family: IpFamily,
     pending: Option<Pending>,
     #[cfg(feature = "transport")]
     discovery: Option<discovery::Pending>,
@@ -168,7 +171,7 @@ impl DatagramSocket {
     /// adopting an already-bound scan socket does not change its bind policy.
     /// The original socket policy also governs later native burst sockets.
     pub fn bind(address: SocketAddr, socket_policy: SocketPolicy) -> Result<Self, SocketError> {
-        use listener_socket::BindError::{Native, Open};
+        use listener_socket::BindError::{AddressInUse, Native, Open};
         let address = BindAddress::new(address)?;
         let (standard, endpoint) =
             listener_socket::udp(address, &socket_policy).map_err(|error| match error {
@@ -176,7 +179,9 @@ impl DatagramSocket {
                     SocketError::FamilyUnavailable(error)
                 }
                 Open(SocketOpenError::Protection(error)) => SocketError::Protection(error),
-                Open(SocketOpenError::Create(error)) | Native(error) => SocketError::Io(error),
+                Open(SocketOpenError::Create(error)) | AddressInUse(error) | Native(error) => {
+                    SocketError::Io(error)
+                }
             })?;
         Self::install(
             UdpSocket::from_std(standard)?,
@@ -215,7 +220,6 @@ impl DatagramSocket {
             gnunet_native::network::suppress_udp_connection_resets(socket.as_socket())?;
         }
 
-        let family = IpFamily::from(local);
         // BSD defaults can be smaller than one maximum UDP datagram. Reserve
         // room for its payload and kernel accounting before publishing RX.
         let native = SockRef::from(&socket);
@@ -233,7 +237,6 @@ impl DatagramSocket {
                 broadcast_enabled: false,
             }),
             local,
-            family,
             pending: None,
             #[cfg(feature = "transport")]
             discovery: None,
@@ -270,13 +273,22 @@ impl DatagramSocket {
     /// Native address family of the original socket.
     #[must_use]
     pub const fn family(&self) -> IpFamily {
-        self.family
+        match self.local {
+            SocketAddr::V4(_) => IpFamily::V4,
+            SocketAddr::V6(_) => IpFamily::V6,
+        }
+    }
+
+    #[cfg(all(test, feature = "transport"))]
+    pub(crate) fn with_fixture_bind(mut self, local: SocketAddr) -> Self {
+        self.local = local;
+        self
     }
 
     /// Official UDP packet layout for this socket's native family.
     #[must_use]
     pub const fn layout(&self) -> DatagramLayout {
-        layout_for(self.family)
+        layout_for(self.family())
     }
     /// Whether an encrypted or discovery datagram owns the native send slot.
     #[must_use]
@@ -288,52 +300,74 @@ impl DatagramSocket {
     }
     /// Admit exactly one original immutable prepared packet. Refusal returns that
     /// same owner. There is no implicit send, payload copy or nonce regeneration.
+    /// A link-local unicast target needs a zone from the target or original bind.
     pub fn queue(
         &mut self,
         target: SocketAddr,
         packet: Datagram,
     ) -> Result<(), Rejected<Datagram>> {
-        self.enqueue(Pending {
+        let target = if self.family().matches_native(target) {
+            self.resolve_link_local(target)
+        } else {
+            Err(Error::InvalidInput)
+        };
+        self.enqueue(
             target,
             packet,
             #[cfg(feature = "transport")]
-            completion: None,
-        })
+            None,
+        )
     }
 
     #[cfg(feature = "transport")]
-    pub(crate) fn queue_with_completion(
+    pub(crate) fn queue_peer(
         &mut self,
-        target: SocketAddr,
+        target: PeerTarget,
         packet: Datagram,
-        completion: gnunet_resources::PackedSlot,
+        completion: Option<gnunet_resources::PackedSlot>,
     ) -> Result<(), Rejected<Datagram>> {
-        self.enqueue(Pending {
-            target,
-            packet,
-            completion: Some(completion),
-        })
+        let target = if self.owns_target(target) {
+            Ok(target.address())
+        } else {
+            Err(Error::Stale)
+        };
+        self.enqueue(target, packet, completion)
     }
 
-    fn enqueue(&mut self, pending: Pending) -> Result<(), Rejected<Datagram>> {
-        let reason = if self.socket.is_none() {
-            Some(Error::Stale)
+    fn enqueue(
+        &mut self,
+        target: Result<SocketAddr, Error>,
+        packet: Datagram,
+        #[cfg(feature = "transport")] completion: Option<gnunet_resources::PackedSlot>,
+    ) -> Result<(), Rejected<Datagram>> {
+        let target = if self.socket.is_none() {
+            Err(Error::Stale)
         } else if self.has_pending_send() {
-            Some(Error::Capacity)
-        } else if !self.family.matches_native(pending.target) {
-            Some(Error::InvalidInput)
-        } else if pending.packet.bytes().len() > self.layout().maximum_transmitted() {
-            Some(Error::TooLarge)
+            Err(Error::Capacity)
         } else {
-            None
+            target.and_then(|target| {
+                if packet.bytes().len() > self.layout().maximum_transmitted() {
+                    Err(Error::TooLarge)
+                } else {
+                    Ok(target)
+                }
+            })
         };
-        if let Some(reason) = reason {
-            return Err(Rejected {
-                reason,
-                value: pending.packet,
-            });
-        }
-        self.pending = Some(pending);
+        let target = match target {
+            Ok(target) => target,
+            Err(reason) => {
+                return Err(Rejected {
+                    reason,
+                    value: packet,
+                });
+            }
+        };
+        self.pending = Some(Pending {
+            target,
+            packet,
+            #[cfg(feature = "transport")]
+            completion,
+        });
         Ok(())
     }
 

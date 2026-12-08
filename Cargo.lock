@@ -5075,6 +5075,7 @@ dependencies = [
  "gnunet-resolver-broker",
  "gnunet-resources",
  "gnunet-service-runtime",
+ "gnunet-test-fixtures",
  "gnunet-transport",
  "gnunet-transport-dv-bridge-host",
  "gnunet-transport-dv-crypto",

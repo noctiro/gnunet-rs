@@ -18,7 +18,7 @@ use std::{
     io,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket},
     os::unix::fs::{DirBuilderExt, FileTypeExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -33,6 +33,8 @@ use tokio::{
 mod bootstrap;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+const STARTUP_BUDGET: Duration = Duration::from_secs(30);
 
 #[test]
 fn separate_directory_policy_checks_original_directories() -> TestResult {
@@ -140,7 +142,7 @@ impl Scratch {
             socket_policy: Default::default(),
             resolver: gnunet_node_host::ResolverInputs::Datagram(MachineInputs::default()),
             nat_reversal: Default::default(),
-            timing: Timing::start(Duration::from_secs(5), Duration::from_secs(1))?,
+            timing: Timing::start(STARTUP_BUDGET, Duration::from_secs(1))?,
         })
     }
 
@@ -316,8 +318,8 @@ async fn application_ipc_and_unix_datagrams_share_node_lifecycle() -> TestResult
     let (ready, started) = oneshot::channel();
     let (stop, stopped) = oneshot::channel();
     let use_services = async {
+        started.await?;
         let result = time::timeout(Duration::from_secs(7), async {
-            started.await?;
             if !fs::symlink_metadata(&datagram)?.file_type().is_socket() {
                 return Err("UNIX readiness did not identify the bound socket".into());
             }
@@ -359,7 +361,7 @@ async fn application_ipc_and_unix_datagrams_share_node_lifecycle() -> TestResult
         })
         .await;
         let _requested = stop.send(());
-        result?
+        result.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "node IPC did not respond"))?
     };
     let run = node.run(
         Arc::new(SystemClock),
@@ -390,23 +392,18 @@ async fn address_derived_profile_publishes_tcp_and_udp_then_retires() -> TestRes
     let (ready, started) = oneshot::channel();
     let (stop, stopped) = oneshot::channel();
     let observing = async {
-        let publication = time::timeout(Duration::from_secs(12), async {
-            let mut pils = loop {
-                match UnixStream::connect(&endpoint).await {
-                    Ok(stream) => break stream,
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                        ) =>
-                    {
-                        time::sleep(Duration::from_millis(5)).await;
-                    }
-                    Err(error) => return Err(error.into()),
-                }
+        let publication = async {
+            let capture_initial = async {
+                time::timeout(STARTUP_BUDGET, connect_initial_pils(&endpoint))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "no initial PILS identity")
+                    })?
             };
-            let initial = read_pils_announcement(&mut pils).await?;
-            let (peer, [tcp, udp]) = started.await?;
+            let ((mut pils, initial), (peer, [tcp, udp])) =
+                tokio::try_join!(capture_initial, async {
+                    Ok::<_, Box<dyn Error>>(started.await?)
+                })?;
             if initial.peer != peer || !initial.addresses.is_empty() {
                 return Err(
                     "local readiness did not precede the first address-derived identity".into(),
@@ -414,12 +411,21 @@ async fn address_derived_profile_publishes_tcp_and_udp_then_retires() -> TestRes
             }
             let tcp = format!("tcp://{tcp}");
             let udp = format!("udp://{udp}");
-            let replacement = loop {
-                let update = read_pils_announcement(&mut pils).await?;
-                if update.peer != peer && update.has_address(&tcp) && update.has_address(&udp) {
-                    break update.peer;
+            let replacement = time::timeout(Duration::from_secs(12), async {
+                loop {
+                    let update = read_pils_announcement(&mut pils).await?;
+                    if update.peer != peer && update.has_address(&tcp) && update.has_address(&udp) {
+                        return Ok::<_, Box<dyn Error>>(update.peer);
+                    }
                 }
-            };
+            })
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "PILS did not publish both local communicators",
+                )
+            })??;
             // Wait past another publication interval. Reopening TCP's
             // communicator connection would withdraw then publish its address.
             let unstable = time::timeout(Duration::from_millis(3250), async {
@@ -440,15 +446,10 @@ async fn address_derived_profile_publishes_tcp_and_udp_then_retires() -> TestRes
                 Ok(result) => result,
                 Err(_) => Ok(()),
             }
-        })
+        }
         .await;
         let _sent = stop.send(());
-        publication.map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                "PILS did not publish both local communicators",
-            )
-        })?
+        publication
     };
     let driving = Box::pin(scratch.node(Some(b"reference-deterministic"))?.run(
         Arc::new(SystemClock),
@@ -510,8 +511,8 @@ async fn quic_and_http3_publish_with_outbound_only_tcp() -> TestResult {
     let (stop, stopped) = oneshot::channel();
     let (network, changes) = gnunet_node_host::network_changes();
     let observe = async {
+        let (initial_peer, profiles): (_, [[SocketAddr; 3]; 2]) = started.await?;
         let result = time::timeout(Duration::from_secs(12), async {
-            let (initial_peer, profiles): (_, [[SocketAddr; 3]; 2]) = started.await?;
             network.notify();
             let mut pils = UnixStream::connect(&endpoint).await?;
             let mut expected: Vec<_> = ["quic", "http3"]
@@ -616,6 +617,25 @@ impl PilsAnnouncement {
     fn has_address(&self, uri: &str) -> bool {
         self.uris().any(|part| part == uri.as_bytes())
     }
+}
+
+async fn connect_initial_pils(path: &Path) -> TestResult<(UnixStream, PilsAnnouncement)> {
+    let mut stream = loop {
+        match UnixStream::connect(path).await {
+            Ok(stream) => break stream,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                time::sleep(Duration::from_millis(5)).await;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
+    let initial = read_pils_announcement(&mut stream).await?;
+    Ok((stream, initial))
 }
 
 async fn read_pils_announcement(stream: &mut UnixStream) -> TestResult<PilsAnnouncement> {

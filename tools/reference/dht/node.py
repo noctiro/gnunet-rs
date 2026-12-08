@@ -9,7 +9,7 @@ import secrets
 import tempfile
 import time
 
-from daemon_compare.dht_contract import ALPHABET, HELLO, RUNTIME_PREFIX, CacheMode, configuration
+from daemon_compare.dht_contract import ALPHABET, HELLO, RUNTIME_PREFIX, TEST_MONITOR_ARGS, CacheMode, configuration
 from daemon_compare.processes import Harness, private_environment
 
 TO_GNUNET = bytes.maketrans(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", ALPHABET)
@@ -68,7 +68,7 @@ class Node:
 
     @contextmanager
     def monitor(self):
-        owned = self.harness.start("monitor", [*self.argv("monitor"), "-t", "8", "-T", "30 s"], watch=True)
+        owned = self.harness.start("monitor", [*self.argv("monitor"), *TEST_MONITOR_ARGS], watch=True)
         yield owned
         self.harness.finish(owned, require_stop=True)
 
@@ -103,8 +103,7 @@ def node_session(output, row, clients, services, *, port, cache=CacheMode.HEAP, 
     output.mkdir(mode=0o700)
     with tempfile.TemporaryDirectory(prefix=RUNTIME_PREFIX, dir="/tmp") as tmp:
         runtime = Path(tmp).resolve(strict=True)
-        if images is not None:
-            row.update(owned_runtime=str(runtime), owned_uid=os.geteuid())
+        row.update(owned_runtime=str(runtime), owned_uid=os.geteuid())
         config = output / "dht.conf"
         config.write_text(configuration(runtime, port, cache), encoding="utf-8")
         private = private_environment(runtime)
@@ -125,9 +124,8 @@ def node_session(output, row, clients, services, *, port, cache=CacheMode.HEAP, 
                         dependencies.enter_context(daemon(name, name).running(name))
                 yield NodeSession(Node(harness, clients, config), daemon("service", "dht"), cache_directory)
             harness.check("configuration-unchanged", harness.configurations_unchanged())
-    if images is not None:
-        row["owned_runtime_removed"] = not os.path.lexists(runtime)
-        harness.check("owned-runtime-removed", row["owned_runtime_removed"])
+    row["owned_runtime_removed"] = not os.path.lexists(runtime)
+    harness.check("owned-runtime-removed", row["owned_runtime_removed"])
 
 
 @contextmanager

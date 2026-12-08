@@ -1,6 +1,7 @@
 //! Pending originals, first-pass gates and local control deduplication.
 use super::{Job, Traffic, slots};
 use alloc::{collections::VecDeque, vec::Vec};
+use gnunet_client::transport::send_preference;
 use gnunet_types::Error;
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
@@ -230,7 +231,7 @@ impl Order {
         // Explicit reordering may pass an older original. That original
         // still gates its later ordered siblings until its first pass ends.
         if job.fresh_offset() == 0
-            && job.preferences & (32 | 256) == 0
+            && job.preferences & (send_preference::LOW_LATENCY | send_preference::OUT_OF_ORDER) == 0
             && let Some(origin) = job.origin.as_ref()
         {
             let stream = (job.peer_slot, origin.serial);

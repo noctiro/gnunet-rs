@@ -150,7 +150,7 @@ def lookup_request(frame):
 
 
 def lookup_response(frame):
-    (rid, label_size, count, length, found, reserved, key_size), start = _prefix(
+    (rid, label_size, length, count, found, reserved, key_size), start = _prefix(
         frame, LOOKUP_RESPONSE, _LOOKUP_RESPONSE)
     status = LookupStatus(found)
     if reserved or status != LookupStatus.FOUND and count != 0:
@@ -160,7 +160,7 @@ def lookup_response(frame):
 
 
 def record_result(frame):
-    (rid, expiry, label_size, count, length, key_size), start = _prefix(
+    (rid, expiry, label_size, length, count, key_size), start = _prefix(
         frame, RECORD_RESULT, _RECORD_RESULT)
     scope, end = _scope(frame, start, key_size, label_size)
     return RecordResult(rid, scope, expiry, _records(frame, end, count, length))

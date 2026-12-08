@@ -435,7 +435,7 @@ impl Engine {
         else {
             return Ok(false);
         };
-        if self.output.len() >= self.limits.messages + self.limits.control_messages {
+        if !self.output.room(1) {
             return Ok(false);
         }
         let command = StartBurst {

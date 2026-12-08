@@ -169,10 +169,11 @@ with their original owner. Test each family on its own.
 
 TCP, UDP and QUIC/HTTP3 are independently selected communicators. TRANSPORT
 consumes their queues and address reports; each backend owns its framing,
-flow control, connection or datagram state and limits. Portable addresses
-omit native scope, so a link-local dial must obtain an unambiguous interface
-from the original native route or an explicit bind. A portable label or
-listener order cannot supply it.
+flow control, connection or datagram state and limits. TRANSPORT applies
+advertised priority across the queues that can send the current frame.
+Portable addresses omit native scope. The service runtime checks numeric labels
+and constructs scoped socket addresses; each communicator selects the interface
+from its original route or bind authority. Listener order cannot choose an interface.
 
 Packet and device adapters retain the interface, native source and reply
 authority. Shared engines receive checked payloads and request-scoped permits.

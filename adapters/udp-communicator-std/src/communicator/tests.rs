@@ -103,14 +103,14 @@ impl Communicator<'_> {
     fn prepare_endpoint(
         &mut self,
         peer: PeerId,
-        target: PeerTarget,
+        target: SocketAddr,
         now: u64,
         classify: &mut impl FnMut(SocketAddr) -> io::Result<u32>,
     ) -> Result<EndpointAdmission, EndpointPlanError> {
         use crate::address::QueueDestination;
         use create_queue::Route;
 
-        let destination = QueueDestination::Portable(PortableEndpoint::new(target.address())?);
+        let destination = QueueDestination::Portable(PortableEndpoint::new(target)?);
         match self.queue_route(peer, destination, now)? {
             Route::Existing { live: true } => Ok(EndpointAdmission::Live),
             Route::Existing { live: false } => Ok(EndpointAdmission::Retiring),
@@ -351,7 +351,7 @@ async fn retiring_endpoint_input_is_consumed_without_replay_commit_then_can_be_r
         let mut journal = Journal::open(&scratch.0, local.peer(), 2)?;
         drain(&mut owner).await?;
         let EndpointAdmission::New(plan) =
-            owner.prepare_endpoint(remote.peer(), PeerTarget::new(target)?, 100, &mut |_| Ok(1))?
+            owner.prepare_endpoint(remote.peer(), target, 100, &mut |_| Ok(1))?
         else {
             return Err("expected new endpoint".into());
         };
@@ -370,17 +370,12 @@ async fn retiring_endpoint_input_is_consumed_without_replay_commit_then_can_be_r
         )?;
         drain(&mut owner).await?;
         check(matches!(
-            owner.prepare_endpoint(remote.peer(), PeerTarget::new(target)?, 100, &mut |_| Ok(1))?,
+            owner.prepare_endpoint(remote.peer(), target, 100, &mut |_| Ok(1))?,
             EndpointAdmission::Retiring
         ))?;
+        let route = owner.sockets.defaults()[0].peer_target(target)?;
         check(matches!(
-            owner.prepare_endpoint_on(
-                remote.peer(),
-                PeerTarget::new(target)?,
-                0,
-                100,
-                &mut |_| Ok(1)
-            )?,
+            owner.prepare_endpoint_on(remote.peer(), route, 0, 100, &mut |_| Ok(1))?,
             EndpointAdmission::Retiring
         ))?;
         let reject = Cell::new(false);
@@ -449,7 +444,7 @@ async fn identity_cut_cancels_original_packet_and_reuses_socket_backing_with_fre
         let mut journal = namespace.journal(a.peer(), 2)?;
         drain(&mut owner).await?;
         let _register = read_frame(&mut service).await?;
-        let EndpointAdmission::New(plan) = owner.prepare_endpoint(remote.peer(), PeerTarget::new(target)?, 100, &mut |_| Ok(1))? else { return Err("new endpoint required".into()); };
+        let EndpointAdmission::New(plan) = owner.prepare_endpoint(remote.peer(), target, 100, &mut |_| Ok(1))? else { return Err("new endpoint required".into()); };
         owner.commit_endpoint(plan)?;
         let mut old = owner.endpoints.contact(remote.peer(), target, None).ok_or(Error::NotFound)?.1.queues().kx;
         drain(&mut owner).await?;
@@ -498,7 +493,7 @@ async fn identity_cut_cancels_original_packet_and_reuses_socket_backing_with_fre
             while owner.restoring {
                 poll_fn(|cx| owner.poll_step(cx, next, &mut journal, 100, &mut Random(&reject), &mut |_| Ok(1))).await?;
             }
-            let EndpointAdmission::New(plan) = owner.prepare_endpoint(remote.peer(), PeerTarget::new(target)?, 100, &mut |_| Ok(1))? else { return Err("fresh endpoint required".into()); };
+            let EndpointAdmission::New(plan) = owner.prepare_endpoint(remote.peer(), target, 100, &mut |_| Ok(1))? else { return Err("fresh endpoint required".into()); };
             owner.commit_endpoint(plan)?;
             let fresh = owner.endpoints.contact(remote.peer(), target, None).ok_or(Error::NotFound)?.1.queues().kx;
             check(fresh > old)?;

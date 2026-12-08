@@ -300,17 +300,16 @@ select `--case C-to-Rust` or `--case Rust-to-C` for one direction.
 
 The same runner uses `--case peer-C-to-Rust` and `--case peer-Rust-to-C` for
 two direct IPv4 DHT nodes. The publisher imports private A and public AAAA
-records in one group. Local GNS returns both records. The comparison observes
-the public block submitted to DHT and stops ZONEMASTER before the C node
-offers the Rust node's intact signed HELLO to establish the link.
+records in one group. The C node offers the Rust node's signed HELLO and
+sends a TEST GET that Rust must observe. ZONEMASTER then publishes the public
+block over that route, while local GNS returns both records.
 
-The requester must observe the original peer PUT. It then restarts its heap
-DHT and runs GNS with NAMECACHE disabled. A lookup must miss before the
-HELLO is offered again. After reconnection, the source must see the remote
-GET, and the requester must receive the original block in the matching
-RESULT. The same monitor that observes the requester's RESULT must observe
-no new PUT for that block after restart. The requester's ordinary `ANY` lookup must
-return only the public AAAA.
+The requester must observe the original peer PUT before ZONEMASTER stops.
+It then restarts its heap DHT and runs GNS with NAMECACHE disabled. A lookup
+must miss before the HELLO offer and the route probe are repeated. The source
+must see the remote GET, and the requester must receive the original block in
+the matching RESULT. The requester must observe no new PUT for that block
+after restart. Its ordinary `ANY` lookup must return only the public AAAA.
 
 For each direction, `peer-wire.json` retains the DHT frames, relay connection
 IDs and lookup phases. The `gns-direct-ipv4-dht/` bundles in the

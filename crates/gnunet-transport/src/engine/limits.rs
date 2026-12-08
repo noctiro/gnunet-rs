@@ -66,6 +66,14 @@ impl Limits {
         Ok(())
     }
 
+    pub(super) const fn message_limit(self, control: bool) -> usize {
+        self.messages + if control { self.control_messages } else { 0 }
+    }
+
+    pub(super) const fn byte_limit(self, control: bool) -> usize {
+        self.bytes + if control { self.control_bytes } else { 0 }
+    }
+
     pub(super) fn checked_queue_limit(self) -> Result<usize, Error> {
         if self.clients == 0
             || self.queues == 0

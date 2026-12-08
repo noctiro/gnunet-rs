@@ -59,7 +59,8 @@ PLUGINS["cadet"] = {name: PLUGINS["dht"][name] for name in (
 CADET_ACTORS = {"service": "gnunet-service-cadet", "core": "gnunet-service-core", "dht": "gnunet-service-dht",
                 "pils": "gnunet-service-pils", "identity": "gnunet-pils", "peerstore": "gnunet-service-peerstore"}
 ACTORS["cadet"] = set(CADET_ACTORS.values())
-ACTORS["gns"] = {"gnunet-gns", "gnunet-identity", "gnunet-namestore", "gnunet-dht-hello", "gnunet-dht-monitor"} | {
+ACTORS["gns"] = {"gnunet-gns", "gnunet-identity", "gnunet-namestore", "gnunet-dht-get",
+                 "gnunet-dht-hello", "gnunet-dht-monitor"} | {
     f"gnunet-service-{service}" for service in (
         "arm", "dht", "gns", "identity", "namecache", "namestore", "pils", "revocation", "zonemaster",
     )

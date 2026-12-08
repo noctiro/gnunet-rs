@@ -145,7 +145,8 @@ a negative result for one of its queues. A later CREATE gets fresh queue IDs;
 old ACKs cannot return credit or resurrect that sender. Peer and endpoint rows
 allocate as they are admitted, within the configured limits. CREATE matches the
 peer and address; UDP and burst admission also match the original socket.
-Invalid native targets are refused before route reservation or classification.
+The original socket admits the native target before route reservation or
+classification. A replacement socket cannot use that target.
 UDP queue labels use the official numeric IP and port without a zone. For
 IPv6 link-local CREATE, the socket owner reuses an exact peer, IP and port
 route with native scope, or selects an explicitly scoped local bind. A wildcard
@@ -153,10 +154,12 @@ bind can use a short lease from a verified discovery datagram on an observed
 link. The lease binds the exact peer, address, port, receiving socket and
 interface. The application validation write enables the lease for CREATE; it
 does not confirm the peer or the route. An authenticated datagram on that
-exact path confirms the endpoint. Ambiguous routes and routes still draining
-return negative CREATED. The original scoped address stays with the native
-send path. Public address reports require a shared `PortableEndpoint` and exclude
-host-local routes.
+exact path confirms the endpoint. Ambiguous links or a contact with only
+retiring routes return negative CREATED. The original scoped address stays with the native
+send path. An explicit link-local bind can supply a missing zone on native
+send and receive; it rejects a conflicting zone. Receipts keep the raw source.
+Public address reports require a shared `PortableEndpoint` and exclude host-local
+routes.
 Endpoint admission distinguishes Live, Retiring and New. Native input encountering a
 retiring endpoint is consumed before replay commit, while other key-id candidates
 can still authenticate. A burst selection waits for retirement under its original

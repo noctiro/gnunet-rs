@@ -438,9 +438,17 @@ impl Endpoints {
         target: SocketAddr,
         socket: Option<usize>,
     ) -> Option<(Slot, &Endpoint)> {
-        self.for_peer_from(peer, 0).find(|(_, endpoint)| {
-            endpoint.target() == target && socket.is_none_or(|id| endpoint.socket == id)
-        })
+        self.contacts(peer, target)
+            .find(|(_, endpoint)| socket.is_none_or(|id| endpoint.socket == id))
+    }
+
+    pub(super) fn contacts(
+        &self,
+        peer: PeerId,
+        target: SocketAddr,
+    ) -> impl Iterator<Item = (Slot, &Endpoint)> {
+        self.for_peer_from(peer, 0)
+            .filter(move |(_, endpoint)| endpoint.target() == target)
     }
 
     pub(super) fn uses_socket(&self, socket: usize) -> bool {
@@ -461,16 +469,12 @@ impl Endpoints {
     pub(super) fn prepare(
         &mut self,
         path: Path,
-        family: IpFamily,
         context: EndpointContext,
         classify: &mut impl FnMut(SocketAddr) -> io::Result<u32>,
     ) -> Result<EndpointAdmission, EndpointPlanError> {
         let target = path.target.address();
         if let Some((_, endpoint)) = self.contact(path.peer, target, Some(path.socket)) {
             return Ok(EndpointAdmission::existing(endpoint));
-        }
-        if !family.matches_native(target) {
-            return Err(Error::InvalidInput.into());
         }
         let slot = self.rows.reserve_slot()?;
         self.deadlines.reserve(slot)?;
@@ -483,7 +487,7 @@ impl Endpoints {
         let sender = Sender::new(
             context.local,
             path.peer,
-            crate::socket::layout_for(family),
+            crate::socket::layout_for(IpFamily::from(target)),
             context.transmit,
             context.now,
         )?;

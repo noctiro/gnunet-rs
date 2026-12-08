@@ -214,7 +214,7 @@ def gns_actors():
     executables.update({
         "client": Executable("src/cli/gns/gnunet-gns", "bin"),
         "service": Executable("src/service/gns/gnunet-service-gns", LIBEXEC),
-        "pils": dht["pils"], "dht-hello": dht["hello"], "dht-monitor": dht["monitor"],
+        "pils": dht["pils"], "dht-hello": dht["hello"], "dht-monitor": dht["monitor"], "dht-get": dht["client"],
         "identity-cli": namestore["identity-cli"], "identity-service": namestore["identity-service"],
         "namestore-cli": namestore["client"],
         "revocation": Executable("src/service/revocation/gnunet-service-revocation", LIBEXEC),

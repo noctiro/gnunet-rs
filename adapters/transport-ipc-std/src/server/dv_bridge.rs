@@ -118,8 +118,15 @@ impl Server {
     pub fn dv_source_debts(&self, source: &Source) -> usize {
         self.engine.dv_source_debts(source)
     }
-    /// No clock required. Actor source was physically closed before this call.
+    /// Detach the original physically closed source without a clock sample.
+    ///
+    /// # Errors
+    /// A native cleanup failure leaves the source attached. `NotReady` means
+    /// source debts remain; `WouldBlock` means path notification output is full.
     pub fn dv_retire_source(&mut self, source: &Source) -> Result<(), Error> {
+        if self.engine.dv_current_source() != Some(source) {
+            return Err(Error::Stale);
+        }
         // Close known direct old-source DV. Unclassified or wrapped input keeps
         // its original tag/deadline and prevents replacement attachment.
         let mut first = None;
@@ -134,13 +141,12 @@ impl Server {
                 rank += 1;
             }
         }
-        if let Err(error) = self.engine.dv_retire_source(source) {
-            first.get_or_insert(error);
+        if let Some(error) = first {
+            return Err(error);
         }
-        if !self.engine.dv_source_active() {
-            self.dv_native_epoch = None;
-        }
-        first.map_or(Ok(()), Err)
+        self.engine.dv_retire_source(source)?;
+        self.dv_native_epoch = None;
+        Ok(())
     }
     /// Current eligible direct queue leases, without allocating a snapshot.
     pub fn dv_direct_queues(&self, times: Times) -> impl Iterator<Item = DirectQueue> + '_ {

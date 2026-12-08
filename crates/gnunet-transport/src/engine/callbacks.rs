@@ -224,6 +224,10 @@ impl Callbacks {
         Ok(Reservation(self))
     }
 
+    pub(super) fn room(&self, traffic_limit: usize) -> bool {
+        self.active.len() < traffic_limit.min(self.active_limit)
+    }
+
     pub(super) fn len(&self) -> usize {
         self.active.len()
     }

@@ -1,12 +1,10 @@
 //! Sealed snapshot replacement, retained read leases and independent naming barriers.
 use super::{Error, IMAGE, MAX_IMAGE, NEXT, io as failure};
-#[cfg(target_os = "freebsd")]
-use gnunet_crypto::Hash256State;
 use gnunet_native::{
     DirectorySync,
     filesystem::{
         self, Directory, EntryInfo, FileInfo, PrivateFileSnapshot, PrivateSnapshotError,
-        private_data_file_info, publication,
+        SnapshotStream, private_data_file_info, publication,
     },
 };
 use std::{
@@ -29,10 +27,8 @@ struct Original {
 }
 
 struct ReadExtent<'a> {
-    source: io::Take<&'a File>,
+    source: SnapshotStream<io::Take<&'a File>>,
     failure: Option<io::Error>,
-    #[cfg(target_os = "freebsd")]
-    digest: Hash256State,
 }
 
 impl Read for ReadExtent<'_> {
@@ -46,34 +42,11 @@ impl Read for ReadExtent<'_> {
                 self.failure = Some(error);
                 Err(kind.into())
             }
-            Ok(n) => {
-                #[cfg(target_os = "freebsd")]
-                self.digest.update(&bytes[..n]);
-                Ok(n)
-            }
-            Err(error) => Err(error),
+            result => result,
         }
     }
 }
 
-#[cfg(target_os = "freebsd")]
-struct DigestWriter<'a> {
-    file: &'a mut File,
-    digest: &'a mut Hash256State,
-}
-
-#[cfg(target_os = "freebsd")]
-impl Write for DigestWriter<'_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let written = self.file.write(bytes)?;
-        self.digest.update(&bytes[..written]);
-        Ok(written)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
-    }
-}
 #[derive(Debug)]
 struct FenceError {
     stage: &'static str,
@@ -178,10 +151,8 @@ impl Image {
         }
         let extent = info.bytes + 1;
         let mut input = ReadExtent {
-            source: (&file).take(extent),
+            source: SnapshotStream::new((&file).take(extent)),
             failure: None,
-            #[cfg(target_os = "freebsd")]
-            digest: Hash256State::new(),
         };
         let decoded = decode(&mut input, info.bytes as usize);
         let drained = io::copy(&mut input, &mut io::sink());
@@ -189,7 +160,8 @@ impl Image {
             return Err(error.into());
         }
         drained?;
-        let read_bytes = extent - input.source.limit();
+        let contents = input.source.finish();
+        let read_bytes = contents.bytes();
         if read_bytes != info.bytes {
             return Err(refusal(
                 "read",
@@ -199,17 +171,14 @@ impl Image {
                 },
             ));
         }
+        let snapshot = observe("read snapshot", contents.private_snapshot(info))?;
         #[cfg(target_os = "freebsd")]
         let snapshot = observe(
             "read snapshot",
-            PrivateFileSnapshot::with_sha256(info, input.digest.finish()).confirm_read(
-                &self.directory,
-                OsStr::new(IMAGE),
-                &file,
-            ),
+            snapshot.confirm_read(&self.directory, OsStr::new(IMAGE), &file),
         )?;
         #[cfg(not(target_os = "freebsd"))]
-        let snapshot = {
+        {
             let after = observe("read file policy", private_data_file_info(&file))?;
             if after != info {
                 return Err(refusal(
@@ -221,8 +190,7 @@ impl Image {
                 ));
             }
             self.selected_name("read name", &file, info)?;
-            PrivateFileSnapshot::new(info, &[])
-        };
+        }
         let decoded = decoded?;
         self.original = Some(Original { file, snapshot });
         Ok(Some(decoded))
@@ -304,34 +272,28 @@ impl Image {
         self.selected()?;
         let mut file = self.directory.create_private_file(OsStr::new(NEXT))?;
         self.naming_sync = None;
-        #[cfg(target_os = "freebsd")]
-        let mut digest = Hash256State::new();
-        let prepare = (|| -> io::Result<()> {
+        let prepare = (|| -> io::Result<_> {
             private_data_file_info(&file)?;
-            #[cfg(target_os = "freebsd")]
-            let mut writer = DigestWriter {
-                file: &mut file,
-                digest: &mut digest,
-            };
-            #[cfg(not(target_os = "freebsd"))]
-            let writer = &mut file;
-            #[cfg(target_os = "freebsd")]
-            let writer = &mut writer;
-            encode(writer)
+            let mut writer = SnapshotStream::new(&mut file);
+            encode(&mut writer)?;
+            Ok(writer.finish())
         })();
-        if let Err(cause) = prepare {
-            let cleanup = match self.directory.remove_file(OsStr::new(NEXT), &file) {
-                Ok(()) => publication::Cleanup::Retired,
-                Err(error) => publication::Cleanup::Failed(error),
-            };
-            return Err(publication_failure(publication::Failure {
-                stage: "temporary-write-sync",
-                cause,
-                may_have_published: false,
-                writer_close: filesystem::close(file).err(),
-                cleanup,
-            }));
-        }
+        let contents = match prepare {
+            Ok(contents) => contents,
+            Err(cause) => {
+                let cleanup = match self.directory.remove_file(OsStr::new(NEXT), &file) {
+                    Ok(()) => publication::Cleanup::Retired,
+                    Err(error) => publication::Cleanup::Failed(error),
+                };
+                return Err(publication_failure(publication::Failure {
+                    stage: "temporary-write-sync",
+                    cause,
+                    may_have_published: false,
+                    writer_close: filesystem::close(file).err(),
+                    cleanup,
+                }));
+            }
+        };
         let sealed = publication::seal(&self.directory, OsStr::new(NEXT), file, bytes as u64)
             .map_err(publication_failure)?;
         if let Err(original) = self.selected() {
@@ -348,20 +310,16 @@ impl Image {
         let (file, replaced) = sealed
             .replace(OsStr::new(IMAGE))
             .map_err(publication_failure)?;
-        let info = (|| -> io::Result<FileInfo> {
+        let snapshot = (|| -> io::Result<_> {
             replaced?;
             self.naming_sync = Some(self.directory.sync()?);
             if !self.directory.same_file(OsStr::new(IMAGE), &file)? {
                 return Err(io::Error::other("published catalog image changed"));
             }
             filesystem::validate_readonly(&file)?;
-            private_data_file_info(&file)
+            contents.private_snapshot(private_data_file_info(&file)?)
         })()
         .map_err(|error| failure("atomic catalog commit", true, error, None))?;
-        #[cfg(target_os = "freebsd")]
-        let snapshot = PrivateFileSnapshot::with_sha256(info, digest.finish());
-        #[cfg(not(target_os = "freebsd"))]
-        let snapshot = PrivateFileSnapshot::new(info, &[]);
         self.original = Some(Original { file, snapshot });
         Ok(())
     }

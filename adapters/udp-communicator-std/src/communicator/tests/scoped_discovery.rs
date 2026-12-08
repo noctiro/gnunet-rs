@@ -313,7 +313,7 @@ async fn revoked_lease_does_not_retire_the_replacement_in_its_slot() -> Test {
     owner.endpoints.mark_retiring(slot)?;
     withdrawn(&mut owner, &mut service, peer, qid).await?;
 
-    let target = PeerTarget::new(address(4, FIRST))?;
+    let target = owner.sockets.defaults()[0].peer_target(address(4, FIRST))?;
     let EndpointAdmission::New(replacement) =
         owner.prepare_endpoint_on(peer, target, 0, NOW, &mut |_| Ok(1))?
     else {

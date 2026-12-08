@@ -59,7 +59,7 @@ impl<'id> Communicator<'id> {
         };
         let peer = active.command.peer;
         let target = match super::super::PortableEndpoint::new(chosen.selection.remote) {
-            Ok(target) => PeerTarget::from(target),
+            Ok(target) => target,
             Err(error) => return self.burst_retired(Some(error)),
         };
         let default = matches!(&chosen.selection.socket, SelectedSocket::Default(_))
@@ -102,9 +102,15 @@ impl<'id> Communicator<'id> {
                 }
             }
         };
-        let family = match &staged_scan {
-            Some(socket) => socket.family(),
-            None => default_socket.family(),
+        let target = match staged_scan
+            .as_ref()
+            .unwrap_or(default_socket)
+            .portable_target(target)
+        {
+            Ok(target) => target,
+            Err(error) => {
+                return self.reject_burst_candidate(command, scan, Refusal::Protocol(error));
+            }
         };
         let context = self.endpoint_context(now);
         let (index, promotion) = if let Some(socket) = staged_scan {
@@ -124,7 +130,7 @@ impl<'id> Communicator<'id> {
             target,
             socket: index,
         };
-        let plan = match self.endpoints.prepare(path, family, context, classify) {
+        let plan = match self.endpoints.prepare(path, context, classify) {
             Ok(plan) => plan,
             Err(EndpointPlanError::Protocol(error)) => {
                 drop(promotion);
