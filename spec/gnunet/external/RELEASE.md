@@ -141,6 +141,9 @@ For SQLite DATASTORE and PEERSTORE, use the installed default and a custom
 removal and UID recovery, and PEERSTORE replacement, iteration and monitor
 results, plus writer contention on each deployment. Retain the
 [PEERSTORE recovery evidence](../../../tools/reference/README.md#compare-peerstore-clients-and-services).
+The `peerstore-c-monitor-disconnect` blocker cannot qualify PEERSTORE recovery
+or mixed TCP/UDP exchanges. Require a live post-monitor read, graceful service
+retirement and clean restart, and rerun both dialers on IPv4 and IPv6.
 
 For NAMECACHE, exercise lookup, replacement and deletion with the configured
 SQLite and flat-file paths on each deployment platform. Verify SQLite commits

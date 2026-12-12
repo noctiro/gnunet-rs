@@ -1,8 +1,12 @@
 """The exact PEERSTORE SQLite comparison retained for release review."""
 
 from pathlib import Path
+import signal
 
 PROFILE = "peerstore"
+MONITOR_BLOCKER = "peerstore-c-monitor-disconnect"
+MONITOR_REVISION = "346358e26d4dcc2dc4f51bef5d52dca29c7d8165"
+MONITOR_EXIT = -signal.SIGSEGV
 RUNTIME_PREFIX = "gn-peerstore-"
 CONFIG = "peerstore.conf"
 SOCKET = "peerstore.sock"
@@ -25,6 +29,22 @@ RUST_TARGETS = {
     "rust_client": ("example", "peerstore-client", "adapters/peerstore-client-std/Cargo.toml"),
     "rust_service": ("bin", "gnunet-service-peerstore", "apps/gnunet-service-peerstore/Cargo.toml"),
 }
+
+
+def affected_c_source(report):
+    upstream = report.get("upstream")
+    return (report.get("reference_build_kind") == "unmodified-official-c-reference-build"
+            and isinstance(upstream, dict) and upstream.get("tag") == "v0.29.1"
+            and upstream.get("revision") == MONITOR_REVISION and upstream.get("tracked_sources_clean") is True)
+
+
+def unavailable_checks(actor):
+    missing = {actor + "-graceful-exit", actor + "-socket-removed"}
+    if actor == SERVICES[0]:
+        missing.update({"peerstore-stopped-on-request", "monitor-replacement-original-service-alive",
+                        "read-replacement-exit", "read-replacement-exact-result",
+                        "read-replacement-original-service-alive"})
+    return missing
 
 
 def database_file(runtime: Path, direction: str):

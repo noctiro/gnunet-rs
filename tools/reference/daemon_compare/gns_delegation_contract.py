@@ -29,9 +29,7 @@ class Child(NamedTuple):
 
 
 CHILDREN = (Child("PKEY", "192.0.2.91"), Child("EDKEY", "192.0.2.92"))
-PARTICIPANTS = frozenset(local.RUST_TARGETS) | {
-    "c_" + role.removeprefix("rust_") for role in local.RUST_TARGETS if role != "rust_helper"
-}
+PARTICIPANTS = local.PARTICIPANTS
 
 
 def typed_zone_key(stdout, kind):

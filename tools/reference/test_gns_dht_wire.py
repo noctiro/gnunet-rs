@@ -101,14 +101,29 @@ class GnsDhtWireTests(TestCase):
         publication = put(payload, key, block.expiration)
         with self.assertRaisesRegex(ValueError, "has no original relay connection"):
             trace.source(1, request, wire.PUT, publication)
-        self.assertIsNone(trace.published)
+        self.assertFalse(trace.published_blocks)
         trace.open_connection("source", 1, [100, 1000, 1000], [101, 1000, 1000])
         trace.source(1, request, wire.PUT, publication)
         trace.open_connection("warm", 1, [102, 1000, 1000], [103, 1000, 1000])
         incoming = monitor_put(payload, key, block.expiration, 1, options=0x8001)
         trace.warm_reader(1, reply, wire.MONITOR_PUT, incoming)
+        renewed = payload[:-1] + bytes([payload[-1] ^ 1])
+        repeated = monitor_put(renewed, key, block.expiration, 1)
+        with self.assertRaisesRegex(ValueError, "did not receive the source"):
+            trace.warm_reader(1, reply, wire.MONITOR_PUT, repeated)
+        trace.source(1, request, wire.PUT, put(renewed, key, block.expiration))
+        trace.warm_reader(1, reply, wire.MONITOR_PUT, repeated)
+        other, other_key = fixture("pkey")
+        with self.assertRaisesRegex(ValueError, "different or late"):
+            trace.source(1, request, wire.PUT, put(other, other_key, wire.block(other).expiration))
         trace.begin(Round.ISOLATED)
+        with self.assertRaisesRegex(ValueError, "different or late"):
+            trace.source(1, request, wire.PUT, publication)
+        with self.assertRaisesRegex(ValueError, "late GNS PUT"):
+            trace.source(1, reply, wire.MONITOR_PUT, incoming)
         trace.open_connection("cold", 1, [104, 1000, 1000], [105, 1000, 1000])
+        with self.assertRaisesRegex(ValueError, "new copy by PUT"):
+            trace.cold_reader(1, request, wire.PUT, publication)
         trace.open_connection("cold", 2, [106, 1000, 1000], [105, 1000, 1000])
         trace.cold_reader(1, request, wire.GET, get(key))
         response = result(payload, key, block.expiration)
@@ -132,6 +147,7 @@ class GnsDhtWireTests(TestCase):
 
         frozen = trace.witness_bytes()
         checked = replay_witness(frozen, require_credentials=True)
+        self.assertEqual(checked.published_blocks, {block, wire.block(renewed)})
         self.assertEqual((checked.warm_hops, checked.source_hops, checked.result), (1, 1, block))
         self.assertTrue(checked.monitored_result)
         self.assertEqual(checked.witness_bytes(), frozen)
@@ -162,6 +178,9 @@ class GnsDhtWireTests(TestCase):
         def missing_result(events):
             events.pop()
 
+        def mismatched_monitor(events):
+            events[-1][3] = result(renewed, key, block.expiration).hex()
+
         def missing_connection(events):
             events.pop(0)
 
@@ -182,6 +201,7 @@ class GnsDhtWireTests(TestCase):
                                 (late_connection, "has no original relay connection"),
                                 (duplicate_connection, "invalid or duplicate GNS relay connection"),
                                 (invalid_credential, "invalid GNS relay peer credentials"),
+                                (mismatched_monitor, "incomplete GNS peer witness"),
                                 (missing_result, "incomplete GNS peer witness")):
             with self.subTest(change=change.__name__):
                 mutated = json.loads(frozen)

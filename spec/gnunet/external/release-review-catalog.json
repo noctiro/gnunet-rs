@@ -2066,6 +2066,7 @@
         "tools/ci/reference/daemon_suite.py",
         "tools/ci/reference/peer_tcp_result.py",
         "tools/ci/reference/peer_udp_result.py",
+        "tools/ci/reference/peerstore_result.py",
         "tools/ci/reference/release_evidence.py",
         "tools/ci/reference/results.py",
         "tools/ci/reference/retained_linux_images.py",
@@ -2100,6 +2101,7 @@
         "tools/reference/daemon_compare/peer_tcp_contract.py",
         "tools/reference/daemon_compare/peer_tcp_sockets.py",
         "tools/reference/daemon_compare/peer_topology.py",
+        "tools/reference/daemon_compare/peerstore_contract.py",
         "tools/reference/daemon_compare/processes.py",
         "tools/reference/daemon_compare/profiles.py",
         "tools/reference/daemon_compare/udp_sockets.py",
@@ -3264,7 +3266,9 @@
           "rust-toolchain.toml",
           "spec/gnunet/compatibility-policy.json",
           "tests/native-fixtures/Cargo.toml",
+          "tools/ci/reference/campaign_artifacts.py",
           "tools/ci/reference/daemon_suite.py",
+          "tools/ci/reference/peerstore_result.py",
           "tools/ci/reference/release_evidence.py",
           "tools/ci/reference/results.py",
           "tools/ci/reference/rust_evidence.py",
@@ -4420,7 +4424,7 @@
     {
       "id": "gns.direct-ipv4-public-record-lookup:case:1",
       "operation": "gns.direct-ipv4-public-record-lookup",
-      "contract": "On two private Linux peers using the native direct IPv4 DHT carrier, the requester sees the original public PUT. The requester restarts its heap DHT and misses while isolated. After reconnecting, its exact GET receives the original block without a second PUT. Its ANY answer contains only the public AAAA record, while the local answer on the publisher also includes the private A record. Both original actor builds and all daemon epochs are bound.",
+      "contract": "On two private Linux peers using the native direct IPv4 DHT carrier, the requester sees a public PUT matching one of the publisher's same-key submissions. The requester restarts its heap DHT and misses while isolated. After reconnecting, its exact GET and monitor agree on a block submitted before restart, with no new PUT in either lookup phase. Its ANY answer contains only the public AAAA record, while the local answer on the publisher also includes the private A record. Both original actor builds and all daemon epochs are bound.",
       "evidence_slots": [
         {
           "profile": "gns-private-ipv4-direct-dht",
@@ -5428,6 +5432,14 @@
           "path": "tools/ci/reference/campaign_artifacts.py"
         },
         {
+          "module": "reference.daemon_compare.peerstore_contract",
+          "path": "tools/reference/daemon_compare/peerstore_contract.py"
+        },
+        {
+          "module": "peerstore_result",
+          "path": "tools/ci/reference/peerstore_result.py"
+        },
+        {
           "module": "peer_tcp_result",
           "path": "tools/ci/reference/peer_tcp_result.py"
         },
@@ -5509,6 +5521,14 @@
         {
           "module": "campaign_artifacts",
           "path": "tools/ci/reference/campaign_artifacts.py"
+        },
+        {
+          "module": "reference.daemon_compare.peerstore_contract",
+          "path": "tools/reference/daemon_compare/peerstore_contract.py"
+        },
+        {
+          "module": "peerstore_result",
+          "path": "tools/ci/reference/peerstore_result.py"
         },
         {
           "module": "peer_udp_result",

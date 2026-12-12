@@ -2,8 +2,13 @@
 
 from typing import NamedTuple
 
+from reference.build_targets import OPTIONAL_ACTORS, STATISTICS_TARGETS
+
 PROFILE = "gns_local"
 REFERENCE_PROFILE = "gns"
+C_ACTORS = OPTIONAL_ACTORS[REFERENCE_PROFILE]
+C_TARGETS = {"c_" + name.replace("-", "_"): target for name, target in C_ACTORS.executables.items()}
+C_TARGETS["c_statistics"] = STATISTICS_TARGETS["service"]
 RUN_KIND = "official-c-gns-local"
 RUNTIME_PREFIX = "gn-gns-"
 ZONE = "comparison"
@@ -61,6 +66,7 @@ RUST_TARGETS = {
     "rust_helper": RustBinary("gnunet-arm-spawn-helper", "gnunet-arm-client-host", "adapters/arm-client-std",
                               "src/bin/gnunet-arm-spawn-helper.rs"),
 }
+PARTICIPANTS = frozenset((*C_TARGETS, *RUST_TARGETS))
 RUST_BUILD_TARGETS = {role: target for role, target in RUST_TARGETS.items() if role != "rust_statistics"}
 RUST_LOG_TARGETS = {role: target.cargo_log_target for role, target in RUST_BUILD_TARGETS.items()}
 

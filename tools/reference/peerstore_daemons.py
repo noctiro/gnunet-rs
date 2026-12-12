@@ -3,28 +3,30 @@
 
 import os
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 
 import build_peerstore_client
 from daemon_compare.build_logs import bind_build_logs
-from daemon_compare.cases import comparison_case, comparison_main
+from daemon_compare.cases import UpstreamBlocked, comparison_case, comparison_main
 from daemon_compare.inputs import ClientService, ReferenceBuild, verify_digests
 from daemon_compare.peerstore_contract import (
     CHECKPOINTS, CLIENTS, CONFIG, DIRECTIONS, PROFILE, RUNTIME_PREFIX, RUST_READY, RUST_TARGETS,
-    SERVICES, SOCKET, configuration, database_file, image_coverage,
+    MONITOR_BLOCKER, MONITOR_EXIT, SERVICES, SOCKET, affected_c_source, configuration, database_file, image_coverage,
 )
 from daemon_compare.processes import Harness, artifact, private_environment
 from daemon_compare.sqlite_witness import MAGIC, database_witness
 from linux_images import Images
 
 
-def require_images(images, row, participant, direction):
+def require_images(images, row, participant, direction, *, blocked=False):
     digests = {}
     for command in row["commands"]:
         if command["name"] not in SERVICES:
             continue
         ready, final = (command.get(phase, {}) for phase in CHECKPOINTS)
-        if (ready != final or ready.get("argv") != command["argv"] or not ready.get("binary")
+        crashed = blocked and command["name"] == SERVICES[0]
+        if ((not crashed and ready != final) or ready.get("argv") != command["argv"] or not ready.get("binary")
                 or ready["binary"]["sha256"] != participant["sha256"]):
             raise ValueError("missing or changed PEERSTORE service images: " + command["name"])
         for item in ready["mapped_files"]:
@@ -32,10 +34,18 @@ def require_images(images, row, participant, direction):
             if digests.setdefault(images.output / ref["path"], ref["sha256"]) != ref["sha256"]:
                 raise ValueError("conflicting PEERSTORE mapped file: " + ref["path"])
     verify_digests(digests)
-    row["linux_image_capture"] = image_coverage(direction)
+    if not blocked:
+        row["linux_image_capture"] = image_coverage(direction)
 
 
-def compare_direction(output, row, pair, *, direction, participant, images):
+def monitor_crashed(process):
+    try:
+        return process.wait(timeout=1) == MONITOR_EXIT
+    except subprocess.TimeoutExpired:
+        return False
+
+
+def compare_direction(output, row, pair, *, direction, participant, images, affected):
     output.mkdir(mode=0o700)
     with TemporaryDirectory(prefix=RUNTIME_PREFIX, dir="/tmp") as temp:
         runtime = Path(temp)
@@ -63,8 +73,13 @@ def compare_direction(output, row, pair, *, direction, participant, images):
                 logs = harness.command_logs(name, [pair.client, *client_options, *args], env=client_env)
                 with logs.stdout.open("rb") as stream:
                     harness.check(name + "-exact-result", stream.read(len(expected) + 1) == expected)
+                if (affected and not pair.c_client and name == "monitor-replacement"
+                        and monitor_crashed(daemon["process"])):
+                    harness.close_logs(daemon)
+                    return True
                 harness.check(name + "-original-service-alive", daemon["process"].poll() is None,
                               {"pid": daemon["row"]["pid"]})
+                return False
 
             def stop(daemon):
                 harness.finish(daemon, require_stop=True)
@@ -75,9 +90,14 @@ def compare_direction(output, row, pair, *, direction, participant, images):
             observe(daemon, "store-first")
             # Both implementations have reached the SQLite backend now.
             harness.capture_images(daemon, CHECKPOINTS[0])
-            for name in ("read-first", "monitor-replacement", "read-replacement"):
-                observe(daemon, name)
-            stop(daemon)
+            observe(daemon, "read-first")
+            blocked = observe(daemon, "monitor-replacement")
+            if blocked:
+                if socket.is_socket():
+                    socket.unlink()
+            else:
+                observe(daemon, "read-replacement")
+                stop(daemon)
             with database_witness(storage) as original:
                 harness.check("configured-storage-is-sqlite", original["header"] == MAGIC.hex(), original)
                 harness.check("configuration-before-restart-unchanged", harness.configurations_unchanged())
@@ -91,7 +111,9 @@ def compare_direction(output, row, pair, *, direction, participant, images):
     row["owned_runtime_removed"] = not os.path.lexists(runtime)
     harness.check("owned-runtime-removed", row["owned_runtime_removed"])
     if images is not None:
-        require_images(images, row, participant, direction)
+        require_images(images, row, participant, direction, blocked=blocked)
+    if blocked:
+        raise UpstreamBlocked(MONITOR_BLOCKER)
 
 
 def run(args, report):
@@ -113,7 +135,7 @@ def run(args, report):
         with comparison_case(report["directions"], direction) as row:
             pair = ClientService(actors[client], actors[service], client == "c_client", reference.environment)
             compare_direction(args.output / direction, row, pair, direction=direction,
-                              participant=report["participants"][service], images=images)
+                              participant=report["participants"][service], images=images, affected=affected_c_source(report))
     inputs.verify()
     verify_digests(build_digests)
     if artifact(receipt, args.output) != report["c_client_build"]:

@@ -11,6 +11,7 @@ from arm_lifecycle_build import (
 )
 from reference.build_targets import OPTIONAL_ACTORS, PLUGIN_DIR, STATISTICS_LIBRARIES, STATISTICS_TARGETS, build_commands
 from reference.daemon_compare import gns_local_contract as local
+from reference.daemon_compare.gns_local_contract import C_ACTORS, C_TARGETS
 from reference.daemon_compare.configuration import configuration_bytes
 from reference.daemon_compare.gns_query_output import lookup_answers
 from reference.layout import CONFIG_HEADER, UTIL_LIBRARY
@@ -22,9 +23,6 @@ CASE = "gns.local-private-address-lookup:case:1"
 PROFILE = "gns-private-unix-local-lookup"
 ADAPTER = "gns-local-lookup-linux"
 BUILD_KIND = "local-gns-lookup-rust-build"
-C_ACTORS = OPTIONAL_ACTORS[local.REFERENCE_PROFILE]
-C_TARGETS = {"c_" + name.replace("-", "_"): target for name, target in C_ACTORS.executables.items()}
-C_TARGETS["c_statistics"] = STATISTICS_TARGETS["service"]
 PUBLIC_KEY = re.compile(rb"[0123456789ABCDEFGHJKMNPQRSTVWXYZ]{58}\n")
 SETUP = ("create-zone", "get-zone", "publish-a", "publish-aaaa", "list-private")
 LOOKUPS = ("lookup-a", "lookup-aaaa")
@@ -41,7 +39,7 @@ def run_row(report, direction):
     require(type(report["schema"]) is int and report["schema"] == 1
             and report["kind"] == local.RUN_KIND and report["reference_profile"] == local.REFERENCE_PROFILE
             and directions.keys() <= local.DIRECTIONS.keys() and direction in directions
-            and participants.keys() == C_TARGETS.keys() | local.RUST_TARGETS.keys()
+            and participants.keys() == local.PARTICIPANTS
             and len({ref["path"] for ref in participants.values()}) == len(participants)
             and len({ref["sha256"] for ref in participants.values()}) == len(participants)
             and all(absolute(ref["path"]) and re.fullmatch(r"[0-9a-f]{64}", ref["sha256"])

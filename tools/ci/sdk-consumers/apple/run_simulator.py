@@ -30,6 +30,9 @@ PROBE_STATE = ("Library", "Caches", "gnunet-probe-state")
 PROBE_ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
 SIMCTL_SERVICE_TIMEOUT = 120
 SIMCTL_BOOT_TIMEOUT = 240
+VISIONOS_INSTALL_TIMEOUT = 300
+VISIONOS_SHUTDOWN_TIMEOUT = 240
+DIAGNOSTIC_TIMEOUT = 10
 RECEIPT_TIMEOUT = 45
 
 
@@ -97,8 +100,9 @@ def version(value):
     return tuple(map(int, parts)) + (0,) * (3 - len(parts))
 
 
-def select_simulators(runtimes, minimum, runtime_id=None, device_type=None, *, platform_name="iOS"):
+def select_simulators(runtimes, minimum, runtime_id=None, device_type=None, *, platform_name="iOS", sdk_version=None):
     floor = version(minimum)
+    preferred = version(sdk_version)[:2] if sdk_version is not None else None
     profile = SIMULATOR_PLATFORMS[platform_name]
     families = profile.selected_families(platform_name, device_type)
     runtime_prefix = f"{RUNTIME_PREFIX}{profile.runtime_platform}-"
@@ -117,14 +121,14 @@ def select_simulators(runtimes, minimum, runtime_id=None, device_type=None, *, p
                 model = device["identifier"]
                 if (model.startswith(DEVICE_PREFIX + prefix)
                         and (device_type is None or model == device_type)):
-                    candidates[family].append((release, identifier, model))
+                    candidates[family].append((release[:2] == preferred, release, identifier, model))
                     break  # Preserve CoreSimulator's ordering of supported models.
     selected = []
     for family, available in candidates.items():
         if not available:
             raise NoCompatibleSimulator(f"No compatible {family} simulator for {minimum}+ "
                                         f"(runtime={runtime_id or 'any'}, device={device_type or 'any'})")
-        _, runtime, model = max(available)
+        _, _, runtime, model = max(available)
         selected.append((family, runtime, model))
     return selected
 
@@ -146,12 +150,13 @@ def run(log, *args, timeout=30):
     return result.stdout.strip()
 
 
-def installed_simulators(log, simctl, platform_name, minimum):
+def installed_simulators(log, simctl, platform_name, minimum, *, sdk_version=None):
     profile = SIMULATOR_PLATFORMS[platform_name]
     inventory = json.loads(run(
         log, *simctl, "list", "runtimes", "--json", timeout=SIMCTL_SERVICE_TIMEOUT,
     ))
-    return select_simulators(inventory["runtimes"], minimum, *profile.selectors(), platform_name=platform_name)
+    return select_simulators(inventory["runtimes"], minimum, *profile.selectors(), platform_name=platform_name,
+                             sdk_version=sdk_version)
 
 
 def ensure_runtime(log, platform_name, minimum):
@@ -214,12 +219,15 @@ def prepare(app, log, scratch, platform_name):
     devices = scratch / "Devices"
     devices.mkdir(mode=0o700)
     simctl = ("xcrun", "simctl", "--set", devices)
-    selected = installed_simulators(log, simctl, platform_name, info["MinimumOSVersion"])
+    sdk_version = None
+    if platform_name == "visionOS" and profile.selectors()[0] is None:
+        sdk_version = run(log, "xcrun", "--sdk", profile.sdk, "--show-sdk-version")
+    selected = installed_simulators(log, simctl, platform_name, info["MinimumOSVersion"], sdk_version=sdk_version)
     return staged, info["CFBundleIdentifier"], simctl, selected
 
 
 @contextmanager
-def simulator_device(log, simctl, name, model, runtime, pending):
+def simulator_device(log, simctl, name, model, runtime, pending, *, shutdown_timeout=SIMCTL_SERVICE_TIMEOUT):
     # A timed-out create can still leave CoreSimulator writing to its set.
     pending.add(name)
     device = str(UUID(run(
@@ -230,7 +238,7 @@ def simulator_device(log, simctl, name, model, runtime, pending):
     finally:
         failed = sys.exc_info()[0] is not None
         try:
-            run(log, *simctl, "shutdown", device, timeout=SIMCTL_SERVICE_TIMEOUT)
+            run(log, *simctl, "shutdown", device, timeout=shutdown_timeout)
         except (OSError, subprocess.SubprocessError) as error:
             # The device may already be shut down. Deletion certifies retirement.
             print(f"Simulator shutdown: {error}", file=log, flush=True)
@@ -264,11 +272,34 @@ def simulator_workspace():
                 print(f"Simulator workspace cleanup: {error}", file=sys.stderr)
 
 
+def install_diagnostics(log, output, simctl, device):
+    system_log = Path.home() / "Library/Logs/CoreSimulator" / device / "system.log"
+    try:
+        with system_log.open("rb") as stream:
+            stream.seek(max(0, os.fstat(stream.fileno()).st_size - 65536))
+            (output / "system-tail.log").write_bytes(stream.read(65536))
+    except OSError as error:
+        print(f"CoreSimulator log: {error}", file=log, flush=True)
+    for args in (("list", "devices"), ("spawn", device, "launchctl", "list")):
+        try:
+            run(log, *simctl, *args, timeout=DIAGNOSTIC_TIMEOUT)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"Simulator diagnostics: {error}", file=log, flush=True)
+
+
 def probe(log, output, staged, bundle, simctl, family, runtime, model, scratch, mode, pending):
     scratch.mkdir(mode=0o700)
-    with simulator_device(log, simctl, f"GNUnet {family}", model, runtime, pending) as device:
+    vision = family == "visionOS"
+    with simulator_device(log, simctl, f"GNUnet {family}", model, runtime, pending,
+                          shutdown_timeout=VISIONOS_SHUTDOWN_TIMEOUT if vision else SIMCTL_SERVICE_TIMEOUT) as device:
         run(log, *simctl, "bootstatus", device, "-b", timeout=SIMCTL_BOOT_TIMEOUT)
-        run(log, *simctl, "install", device, staged, timeout=SIMCTL_SERVICE_TIMEOUT)
+        try:
+            run(log, *simctl, "install", device, staged,
+                timeout=VISIONOS_INSTALL_TIMEOUT if vision else SIMCTL_SERVICE_TIMEOUT)
+        except PROBE_ERRORS as error:
+            print(f"Simulator install: {error}", file=log, flush=True)
+            install_diagnostics(log, output, simctl, device)
+            raise
         container = Path(run(log, *simctl, "get_app_container", device, bundle, "data",
                              timeout=SIMCTL_SERVICE_TIMEOUT))
         if not container.is_absolute() or not container.is_dir():
@@ -311,10 +342,25 @@ def probe_simulators(app, output, scratch, platform_name, pending):
         device_output = output / family.lower()
         device_output.mkdir(mode=0o700)
         log_path = device_output / "simulator.log"
+
+        def attempt(workspace):
+            with log_path.open("x", encoding="utf-8") as log:
+                return probe(log, device_output, staged, bundle, simctl, family, runtime, model,
+                             workspace, mode, pending)
+
         try:
-            with log_path.open("w", encoding="utf-8") as log:
-                peer = probe(log, device_output, staged, bundle, simctl, family, runtime, model,
-                             scratch / family.lower(), mode, pending)
+            try:
+                peer = attempt(scratch / family.lower())
+            except subprocess.TimeoutExpired as error:
+                if (family != "visionOS" or pending
+                        or tuple(error.cmd[:len(simctl) + 1]) != (*simctl, "install")):
+                    raise
+                log_path.rename(device_output / "install-timeout.log")
+                system_log = device_output / "system-tail.log"
+                if system_log.exists():
+                    system_log.rename(device_output / "install-timeout-system.log")
+                print("visionOS installation timed out; retrying once on a fresh device", file=sys.stderr)
+                peer = attempt(scratch / "visionos-retry")
             # The original app launches may have left receipts even if native
             # simulator retirement failed. Publish the model result only once
             # the app identity check and device deletion both succeeded.

@@ -3,11 +3,13 @@ from hashlib import sha256, sha512
 import json
 from pathlib import Path
 from struct import pack
+import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from daemon_compare.frame_relay import Direction, RelayAction
 from daemon_compare.gns_local_contract import (
     CHECKS, IMAGE_PHASES, PROFILE, RUST_LOG_TARGETS, STATISTICS_WATCH_BUILD, daemon_roles,

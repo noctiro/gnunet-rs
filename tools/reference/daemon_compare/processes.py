@@ -248,9 +248,11 @@ class Harness:
             code = process.wait(timeout=5)
             owned["row"]["forced_kill"] = True
         self.close_logs(owned)
-        self.check(owned["row"]["name"] + "-graceful-exit", code == expected and not owned["row"].get("forced_kill"), {"actual": code, "expected": expected})
+        if expected is not None:
+            self.check(owned["row"]["name"] + "-graceful-exit", code == expected and not owned["row"].get("forced_kill"), {"actual": code, "expected": expected})
         if require_stop:
             self.check(owned["row"]["name"] + "-stopped-on-request", owned["row"].get("stop_signal") == "SIGTERM")
+        return code
 
     def cleanup_error(self, owned, phase, error):
         self.cleanup_errors.append({"name": owned["row"]["name"], "phase": phase,

@@ -15,6 +15,7 @@ from reference.daemon_compare.udp_sockets import UDP_TABLE_BYTES, SocketOwner, m
 from reference.linux_image_mappings import absolute_path
 
 from campaign_artifacts import retained_bytes
+from peerstore_result import require_peer_shutdown
 
 
 PROFILE = "mixed UDP peer"
@@ -120,14 +121,15 @@ class _UdpCase:
     checks: list
     owner_pids: dict[str, int]
     peers: dict
+    peerstore_exit: int
 
     @classmethod
-    def read(cls, name, row, report):
+    def read(cls, name, row, report, *, live):
         family, dialer = CASES[name]
         listener, = set(SIDES) - {dialer}
         byteorder, network = report["udp_byteorder"], report["network"]
         runtime, uid = Path(row["runtime_root"]), row["owned_uid"]
-        if (row["status"] != "passed" or row["cleanup_errors"] != [] or "failure" in row or "blocker" in row
+        if (row["cleanup_errors"] != [] or "failure" in row or (not live and "blocker" in row)
                 or row["family"] != family
                 or row["dialer"] != dialer or not absolute_path(row["runtime_root"])
                 or runtime.parent != Path("/tmp") or not runtime.name.startswith(TRANSPORT.runtime_prefix)
@@ -152,9 +154,7 @@ class _UdpCase:
         if any(type(pid) is not int or pid <= 0 for pid in pids) or len(set(pids)) != len(pids):
             raise ValueError(f"invalid {PROFILE} original process IDs")
         observations = row["checks"]
-        if (not all(check["passed"] is True for check in observations)
-                or not (PEER_CHECKS | {"one-canonical-pils-identity"}) <= {check["name"] for check in observations}):
-            raise ValueError(f"incomplete original {PROFILE} checks")
+        peerstore_exit = require_peer_shutdown(row, report, PEER_CHECKS, live=live)
 
         configs, peers = row["configurations"], row["peers"]
         if configs.keys() != set(SIDES) or peers.keys() != set(SIDES):
@@ -166,7 +166,7 @@ class _UdpCase:
         for service in ("rust-node", *("c-" + role for role in C_IPC_SERVICES)):
             _require_observation(observations, service + "-owns-listener", {"pid": owner_pids[service], "uid": uid})
         return cls(family, dialer, listener, LOOPBACK[family], byteorder, runtime,
-                   Path(rust_config).parent, configs, commands, names, observations, owner_pids, peers)
+                   Path(rust_config).parent, configs, commands, names, observations, owner_pids, peers, peerstore_exit)
 
     def configuration(self, artifacts, side):
         return _read_configuration(artifacts, self.configs[side], side)
@@ -227,6 +227,8 @@ def _require_peer_processes(artifacts, case, bound, participants, images):
             argv.append("--import-hello" if proc == "dialer-hello-import" else "--export-hello")
         participant = participants[role]
         exit_code = TRANSPORT.c_stop_status if proc == OWNERS["c"] else 0
+        if proc == "c-peerstore":
+            exit_code = case.peerstore_exit
         status_fields = (command.get("stop_signal") == "SIGTERM" and "timed_out" not in command if daemon else
                          "stop_signal" not in command and ("timed_out" not in command if probe else
                                                            command.get("timed_out") is False))
@@ -299,9 +301,9 @@ def _auxiliary_port(config):
     return port
 
 
-def _checked_case(directory, name, row, report, images):
+def _checked_case(directory, name, row, report, images, *, live=False):
     try:
-        case = _UdpCase.read(name, row, report)
+        case = _UdpCase.read(name, row, report, live=live)
         artifacts = _CaseArtifacts(directory)
         evidence = row["udp_evidence"]
         if evidence.keys() != {"ready", "after_exchange"}:
@@ -335,6 +337,6 @@ def require_peer_udp_case(directory, name, row, report, *, images):
     return replay_peer_udp_case(directory, name, row, report, images=images).peers
 
 
-def require_live_peer_udp_case(directory, name, row, report):
+def require_live_peer_udp_case(directory, name, row, report, *, images=None):
     """Verify original UDP bindings and CORE transcripts in a fresh run."""
-    return _checked_case(directory, name, row, report, None).peers
+    return _checked_case(directory, name, row, report, images, live=True).peers

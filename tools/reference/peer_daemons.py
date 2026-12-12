@@ -12,7 +12,7 @@ import time
 
 from core_daemons import wait_checkpoint
 from daemon_compare.build_logs import bind_build_logs
-from daemon_compare.cases import comparison_case, comparison_main
+from daemon_compare.cases import UpstreamBlocked, comparison_case, comparison_main
 from daemon_compare.identity import read_peer
 from daemon_compare.inputs import ReferenceBuild, source_revision, verify_digests
 from daemon_compare.network import require_private_network
@@ -20,6 +20,7 @@ from daemon_compare.peer_nodes import bounded_output, open_gate, read_hello, rel
 from daemon_compare.peer_tcp_contract import directed_circuit, owned_listener, tcp_rows
 from daemon_compare.peer_tcp_sockets import owned_sockets, read_table
 from daemon_compare.peer_topology import CASES, RUST_TARGETS, SIDES, START_SECONDS, Transport, endpoint
+from daemon_compare.peerstore_contract import MONITOR_BLOCKER, MONITOR_EXIT, affected_c_source
 from daemon_compare.processes import Harness, artifact, private_environment
 from daemon_compare.udp_sockets import capture as capture_udp
 from linux_images import Images
@@ -138,7 +139,26 @@ def exchange(harness, row, nodes, hello, dialer, client, official):
                           bounded_output(owner["out_path"], len(completed[side])) == completed[side], code)
 
 
-def compare(output, row, transport, family, dialer, reference, rust, programs, client, images):
+def stop_peers(harness, nodes, *, affected):
+    blocked = False
+    for node in nodes:
+        for actor, path in reversed(node.services):
+            name = actor["row"]["name"]
+            if affected and name == "c-peerstore":
+                code = harness.finish(actor, expected=None, require_stop=True)
+                if code == MONITOR_EXIT and not actor["row"].get("forced_kill"):
+                    blocked = True
+                    continue
+                harness.check("c-peerstore-graceful-exit", code == 0 and not actor["row"].get("forced_kill"),
+                              {"actual": code, "expected": 0})
+            else:
+                harness.finish(actor, expected=node.stop_status(actor), require_stop=True)
+            if path is not None:
+                harness.check(name + "-socket-removed", not os.path.lexists(path))
+    return blocked
+
+
+def compare(output, row, transport, family, dialer, reference, rust, programs, client, images, *, affected):
     output.mkdir(mode=0o700)
     with tempfile.TemporaryDirectory(prefix=transport.runtime_prefix, dir="/tmp") as short:
         runtime = Path(short)
@@ -183,15 +203,12 @@ def compare(output, row, transport, family, dialer, reference, rust, programs, c
                 after, row["udp_evidence"]["after_exchange"] = observe_udp(harness, "after-exchange", nodes, wait=False)
                 harness.check("original-udp-bindings-retained", after == row["udp_bindings"], after)
 
-            for node in (c_node, rust_node):
-                for actor, path in reversed(node.services):
-                    harness.finish(actor, expected=node.stop_status(actor), require_stop=True)
-                    if path is not None:
-                        harness.check(actor["row"]["name"] + "-socket-removed", not os.path.lexists(path))
+            blocked = stop_peers(harness, (c_node, rust_node), affected=affected)
             harness.check("rust-node-clean-stop", not any(map(os.path.lexists, rust_sockets.values())) and
                           bounded_output(rust_node.listener["out_path"], 256) == ready + b"STOPPED\n")
             harness.check("configuration-unchanged", harness.configurations_unchanged())
     harness.check("runtime-removed", not os.path.lexists(runtime))
+    return blocked
 
 
 def run(args, report):
@@ -216,14 +233,18 @@ def run(args, report):
     if inputs.revision != revision:
         raise ValueError("peer comparison source changed during preflight")
     peers = set()
+    affected = transport in (Transport.TCP, Transport.UDP) and affected_c_source(report)
     for name in report["cases"]:
         family, dialer = CASES[name]
         with comparison_case(report["cases"], name, family=family, dialer=dialer) as row:
-            compare(args.output / name, row, transport, family, dialer, reference, rust, c, probe, images)
+            blocked = compare(args.output / name, row, transport, family, dialer, reference, rust, c, probe, images,
+                              affected=affected)
             seen = {actor["peer"] for actor in row["peers"].values()}
             if peers & seen:
                 raise ValueError("cases reused a peer identity despite fresh state")
             peers.update(seen)
+            if blocked:
+                raise UpstreamBlocked(MONITOR_BLOCKER)
     inputs.verify()
     verify_digests(cargo | {receipt: report["c_client_build"]["sha256"]})
 

@@ -1,4 +1,4 @@
-"""Observe one published block across two normal DHT peers and a cold restart."""
+"""Observe publications for one key across two normal DHT peers and a cold restart."""
 
 from enum import Enum, auto
 import json
@@ -25,14 +25,15 @@ class PeerTrace:
     def __init__(self, *, with_credentials=False):
         self._changed = Condition()
         self.schema = 2 if with_credentials else 1
-        self.published = None
+        self.published_key = None
+        self.published_blocks = set()
         self.warm_hops = None
         self.source_hops = None
         self.round = None
         self.lookups = set()
         self.local_get = False
         self.result = None
-        self.monitored_result = False
+        self._monitored_blocks = set()
         self.connections = {}
         self.frames = []
         self._events = []
@@ -77,10 +78,14 @@ class PeerTrace:
         self.frames.append((relay, connection, direction, kind))
         self._changed.notify_all()
 
+    @property
+    def monitored_result(self):
+        return self.result in self._monitored_blocks
+
     def _require_complete(self):
-        if (self.round is not Round.CONNECTED or self.published is None
+        if (self.round is not Round.CONNECTED or self.result not in self.published_blocks
                 or not self.warm_hops or not self.source_hops or not self.local_get
-                or not self.monitored_result or self.result != self.published):
+                or not self.monitored_result):
             raise ValueError("incomplete GNS peer witness")
 
     def witness_bytes(self):
@@ -111,16 +116,20 @@ class PeerTrace:
             self._require_connection("source", connection)
             if direction is Direction.REQUEST and kind == wire.PUT:
                 block = wire.publication(frame)
-                if self.warm_hops is not None or (self.published is not None and self.published != block):
+                if self.round is not None or self.published_key not in (None, block.key):
                     raise ValueError("source submitted a different or late GNS block")
-                self.published = block
+                self.published_key = block.key
+                self.published_blocks.add(block)
+            elif direction is Direction.REPLY and kind == wire.MONITOR_PUT and self.round is not None:
+                raise ValueError("source observed a late GNS PUT")
             elif direction is Direction.REPLY and kind == wire.MONITOR_GET:
                 key, hops = wire.monitored_get(frame)
-                if self.published is None or key != self.published.key:
+                if key != self.published_key:
                     return
                 if self.round is not Round.CONNECTED or not hops:
                     raise ValueError("unexpected GNS GET at the publication source")
-                self.source_hops = hops
+                if self.source_hops is None:
+                    self.source_hops = hops
             else:
                 return
             self._record_frame("source", connection, direction, kind, frame)
@@ -130,43 +139,44 @@ class PeerTrace:
             block, hops = wire.monitored_put(frame)
             with self._changed:
                 self._require_connection("warm", connection)
-                if self.round is not None or block != self.published or not hops:
+                if self.round is not None or block not in self.published_blocks or not hops:
                     raise ValueError("requester did not receive the source GNS PUT over the network")
-                self.warm_hops = hops
+                if self.warm_hops is None:
+                    self.warm_hops = hops
                 self._record_frame("warm", connection, direction, kind, frame)
 
     def cold_reader(self, connection, direction, kind, frame):
         with self._changed:
             self._require_connection("cold", connection)
-            if self.published is None:
+            if self.published_key is None:
                 raise ValueError("restarted requester observed before the original GNS PUT")
             if direction is Direction.REQUEST and kind == wire.GET:
                 lookup = wire.lookup(frame)
-                if self.round is None or lookup.key != self.published.key or len(self.lookups) >= 8:
+                if self.round is None or lookup.key != self.published_key or len(self.lookups) >= 8:
                     raise ValueError("unexpected GNS lookup at the restarted requester")
                 self.lookups.add((connection, lookup))
             elif direction is Direction.REPLY and kind == wire.MONITOR_GET:
                 key, hops = wire.monitored_get(frame)
-                if key != self.published.key or hops != 0:
+                if key != self.published_key or hops != 0:
                     return
                 if self.round is None:
                     raise ValueError("restarted requester emitted a GET before its lookup phase")
                 self.local_get = True
-            elif direction is Direction.REPLY and kind == wire.MONITOR_PUT:
-                block, _hops = wire.monitored_put(frame)
-                if block.key == self.published.key:
-                    raise ValueError("the restarted requester received a new copy by PUT")
-                return
+            elif ((direction is Direction.REPLY and kind == wire.MONITOR_PUT)
+                  or (direction is Direction.REQUEST and kind == wire.PUT)):
+                raise ValueError("the restarted requester received a new copy by PUT")
             elif direction is Direction.REPLY and kind == wire.MONITOR_RESULT:
-                if self.round is not Round.CONNECTED or wire.monitored_result(frame) != self.published:
+                block = wire.monitored_result(frame)
+                if self.round is not Round.CONNECTED or block not in self.published_blocks:
                     raise ValueError("the restarted requester observed an unexpected GNS result")
-                self.monitored_result = True
+                self._monitored_blocks.add(block)
             elif direction is Direction.REPLY and kind == wire.RESULT:
                 result = wire.lookup_result(frame)
                 if (self.round is not Round.CONNECTED or (connection, result.lookup) not in self.lookups
-                        or result.block != self.published):
+                        or result.block not in self.published_blocks):
                     raise ValueError("GNS result is not the exact block from the connected lookup")
-                self.result = result.block
+                if not self.monitored_result:
+                    self.result = result.block
             else:
                 return
             self._record_frame("cold", connection, direction, kind, frame)

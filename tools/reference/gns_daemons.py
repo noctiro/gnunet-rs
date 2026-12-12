@@ -704,12 +704,14 @@ def compare_peer_publication(output, row, source, rust, official, rust_helper, *
                 original = connect_peers(c, rs, "peer-offer")
                 row["peer_hellos"] = {"warm": {node: hello.stdout for node, hello in original.items()}}
                 verify_peer_route(c, rs, "peer-offer")
-                with (publisher.daemon("zonemaster", "zonemaster", config=publisher.configs.publisher).running("source-publisher"),
-                      publisher.daemon("service", "gns").running("source-gns")):
-                    trace.wait("the original PUT arriving at the requester", lambda: trace.warm_hops is not None)
-                    harness.check("peer-put-observed", trace.warm_hops > 0, {"hops": trace.warm_hops})
-                    wait_for_cache(lambda name, _label, kind: publisher.query(name, ZONE, kind),
-                                   tuple((peer_contract.LABEL, record.kind, record.value) for record in PEER_RECORDS))
+                zonemaster = publisher.daemon("zonemaster", "zonemaster", config=publisher.configs.publisher)
+                with ExitStack() as local_services:
+                    with zonemaster.running("source-publisher"):
+                        local_services.enter_context(publisher.daemon("service", "gns").running("source-gns"))
+                        trace.wait("the original PUT arriving at the requester", lambda: trace.warm_hops is not None)
+                        harness.check("peer-put-observed", trace.warm_hops > 0, {"hops": trace.warm_hops})
+                        wait_for_cache(lambda name, _label, kind: publisher.query(name, ZONE, kind),
+                                       tuple((peer_contract.LABEL, record.kind, record.value) for record in PEER_RECORDS))
                     local = publisher.query("peer-source-local", ZONE).splitlines(keepends=True)
                     harness.check("peer-source-exact-local", sorted(local) == sorted(peer_answers(PEER_RECORDS)))
                 for monitor in (source_monitor, warm_monitor):
@@ -741,7 +743,7 @@ def compare_peer_publication(output, row, source, rust, official, rust_helper, *
                                     and trace.monitored_result and trace.result is not None))
                 harness.check("peer-source-remote-get", trace.source_hops > 0, {"hops": trace.source_hops})
                 harness.check("peer-restarted-result-observed", trace.monitored_result)
-                harness.check("peer-remote-exact-block", trace.result == trace.published,
+                harness.check("peer-remote-exact-block", trace.result in trace.published_blocks,
                               {"query": trace.result.key.hex(), "sha256": trace.result.digest.hex()})
                 harness.capture_images(cold_monitor, peer_contract.IMAGE_PHASES[0])
                 harness.finish(cold_monitor, require_stop=True)

@@ -53,8 +53,15 @@ iOS runtime for each device family that meets the app's minimum OS version.
 Set `GNUNET_IOS_SIM_RUNTIME` to pin the runtime for both families, or set
 `GNUNET_IOS_SIM_DEVICE_TYPE` to run only one iPhone or iPad model. Both take
 identifiers from `xcrun simctl list runtimes --json`. With `--visionos` the
-verifier also runs the app on an Apple Vision Pro simulator. Its overrides
-are `GNUNET_VISIONOS_SIM_RUNTIME` and `GNUNET_VISIONOS_SIM_DEVICE_TYPE`.
+verifier also runs the app on an Apple Vision Pro simulator. It prefers a
+runtime matching the selected `xrsimulator` SDK's major and minor version,
+then the newest compatible runtime. `GNUNET_VISIONOS_SIM_RUNTIME` and
+`GNUNET_VISIONOS_SIM_DEVICE_TYPE` override automatic selection. Installation
+and shutdown have 300 s and 240 s deadlines on visionOS. An installation
+timeout triggers one retry on a fresh simulator only after deletion succeeds.
+On failure, inspect `simulator/visionos/simulator.log` for device and service
+state and `system-tail.log` for the last 64 KiB of device logs when available.
+The first attempt's logs use the `install-timeout` prefix if retried.
 With `--tvos` the verifier runs on an Apple TV simulator, using
 `GNUNET_TVOS_SIM_RUNTIME` and `GNUNET_TVOS_SIM_DEVICE_TYPE` as overrides.
 An unavailable or incompatible choice fails the probe. Use the native Mac

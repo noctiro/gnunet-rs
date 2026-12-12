@@ -7,7 +7,7 @@ from pathlib import Path, PurePosixPath
 import re
 
 from arm_lifecycle_build import BuildRequirements, WATCH_PROFILES, validate_build, watch_build_refs
-from gns_local_evidence import C_TARGETS, c_build_libraries, c_build_requirements, check_libraries, rust_build_requirements
+from gns_local_evidence import c_build_libraries, c_build_requirements, check_libraries, rust_build_requirements
 from gns_peer_result import MAX_COMMANDS, require_gns_peer_result
 from reference.daemon_compare import gns_local_contract as local, gns_peer_contract as peer
 from reference.linux_image_mappings import snapshot_mappings
@@ -57,7 +57,7 @@ def read_capture(artifacts, observation, direction):
     require(runtime.parent == PurePosixPath("/tmp") and runtime.name.startswith("gn-gnsp-"),
             "wrong original GNS peer runtime")
     participants = report["participants"]
-    require(participants.keys() == C_TARGETS.keys() | local.RUST_TARGETS.keys()
+    require(participants.keys() == local.PARTICIPANTS
             and all(set(actor) == {"path", "sha256"} and absolute(actor["path"])
                     and re.fullmatch(r"[0-9a-f]{64}", actor["sha256"]) is not None
                     for actor in participants.values())

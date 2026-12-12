@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from run_simulator import (
-    NoCompatibleSimulator, Probe, RECEIPT_TIMEOUT, ensure_runtime, launch, probe_simulators, select_simulators,
+    NoCompatibleSimulator, Probe, RECEIPT_TIMEOUT, ensure_runtime, launch, probe, probe_simulators, select_simulators,
     simulator_device, simulator_workspace,
 )
 
@@ -97,6 +97,15 @@ class Selection(unittest.TestCase):
             with self.subTest(options=options), self.assertRaisesRegex(ValueError, "visionOS"):
                 select_simulators(inventory, platform_name="visionOS", **({"minimum": "2"} | options))
 
+    def test_visionos_prefers_sdk_minor_unless_pinned_or_incompatible(self):
+        inventory = [runtime("xrOS", release, ["Apple-Vision-Pro"]) for release in ("27.0", "27.0.1", "27.2")]
+        latest = inventory[-1]["identifier"]
+        for minimum, pin, expected in [("2", None, inventory[1]["identifier"]), ("2", latest, latest),
+                                       ("27.1", None, latest)]:
+            with self.subTest(minimum=minimum, pin=pin):
+                selected = select_simulators(inventory, minimum, pin, platform_name="visionOS", sdk_version="27.0")
+                self.assertEqual(selected, [("visionOS", expected, DEVICE + "Apple-Vision-Pro")])
+
     def test_tvos_rejects_an_iphone_or_an_old_tv_runtime(self):
         inventory = self.inventory + [
             runtime("tvOS", "16.4", ["Apple-TV"]),
@@ -158,6 +167,66 @@ class LaunchReceipt(unittest.TestCase):
 
 
 class DeviceReceipt(unittest.TestCase):
+    def test_visionos_retries_only_a_retired_install_timeout_with_a_fresh_transcript(self):
+        selected = ("visionOS", RUNTIME + "xrOS-27-0", DEVICE + "Apple-Vision-Pro")
+        simctl = ("xcrun", "simctl", "--set", "Devices")
+        for operation, retired, retry in [("install", True, True), ("install", False, False),
+                                          ("bootstatus", True, False)]:
+            with self.subTest(operation=operation, retired=retired), TemporaryDirectory() as directory:
+                root = Path(directory)
+                pending = set()
+                workspaces = []
+
+                def run_probe(log, output, staged, bundle, command, family, runtime_id, model, scratch, mode, owned):
+                    workspaces.append(scratch)
+                    if len(workspaces) == 1:
+                        log.write("first attempt")
+                        if not retired:
+                            owned.add("GNUnet visionOS")
+                        raise subprocess.TimeoutExpired((*command, operation, "device"), 300)
+                    log.write("second attempt")
+                    return "a" * 64
+
+                with (patch("run_simulator.prepare", return_value=(root, "app", simctl, [selected])),
+                      patch("run_simulator.probe", side_effect=run_probe),
+                      redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
+                    if retry:
+                        probe_simulators(root, root / "logs", root, "visionOS", pending)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, operation):
+                            probe_simulators(root, root / "logs", root, "visionOS", pending)
+                logs = root / "logs/visionos"
+                self.assertEqual((logs / "device.json").exists(), retry)
+                self.assertEqual(len(workspaces), 2 if retry else 1)
+                if retry:
+                    self.assertNotEqual(*workspaces)
+                    self.assertEqual((logs / "install-timeout.log").read_text(), "first attempt")
+                    self.assertEqual((logs / "simulator.log").read_text(), "second attempt")
+
+    def test_install_timeout_captures_diagnostics_before_retirement_without_masking_failure(self):
+        device = "11111111-1111-1111-1111-111111111111"
+        for family, install, shutdown in [("visionOS", 300, 240), ("iPhone", 120, 120)]:
+            with self.subTest(family=family), TemporaryDirectory() as directory:
+                root = Path(directory)
+                system = root / "Library/Logs/CoreSimulator" / device / "system.log"
+                system.parent.mkdir(parents=True)
+                system.write_bytes(b"a" * 65536 + b"end")
+                pending = set()
+                failure = subprocess.TimeoutExpired("install", install)
+                with (patch("run_simulator.Path.home", return_value=root),
+                      patch("run_simulator.run", side_effect=[device, "", failure, OSError(),
+                                                             subprocess.TimeoutExpired("spawn", 10), "", ""]) as run,
+                      self.assertRaises(subprocess.TimeoutExpired) as raised):
+                    probe(io.StringIO(), root, root / "Consumer.app", "app", (), family, "runtime", "model",
+                          root / "scratch", Probe.LIFECYCLE, pending)
+                self.assertIs(raised.exception, failure)
+                self.assertFalse(pending)
+                self.assertEqual((root / "system-tail.log").read_bytes(), b"a" * 65533 + b"end")
+                self.assertEqual([(call.args[1], call.kwargs["timeout"]) for call in run.call_args_list], [
+                    ("create", 120), ("bootstatus", 240), ("install", install), ("list", 10), ("spawn", 10),
+                    ("shutdown", shutdown), ("delete", 120),
+                ])
+
     def test_device_receipt_requires_successful_probe_in_each_platform(self):
         family, runtime_id, model = "iPad", RUNTIME + "iOS-27-0", DEVICE + "iPad-Air"
         vision_model = ("visionOS", RUNTIME + "xrOS-27-0", DEVICE + "Apple-Vision-Pro")

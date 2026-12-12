@@ -14,6 +14,7 @@ from reference.daemon_compare.peer_tcp_contract import (
 from reference.linux_image_mappings import absolute_path
 
 from campaign_artifacts import retained_bytes
+from peerstore_result import require_peer_shutdown
 
 
 PROFILE = "mixed TCP peer"
@@ -100,13 +101,13 @@ def _snapshot(images, command, participant):
     images.require_snapshot(before, participant)
 
 
-def _require_peer_tcp_case(directory, name, row, report, images):
+def _require_peer_tcp_case(directory, name, row, report, images, *, live):
     family, dialer = CASES[name]
     listener, = set(SIDES) - {dialer}
     host = LOOPBACK[family]
     byteorder, network = report["tcp_byteorder"], report["network"]
     runtime, uid = Path(row["runtime_root"]), row["owned_uid"]
-    if (row["status"] != "passed" or row["cleanup_errors"] != [] or row["family"] != family
+    if ("failure" in row or row["cleanup_errors"] != [] or row["family"] != family
             or row["dialer"] != dialer or not absolute_path(row["runtime_root"])
             or runtime.parent != Path("/tmp") or not runtime.name.startswith(RUNTIME_PREFIX)
             or type(uid) is not int or uid <= 0 or byteorder not in {"little", "big"}
@@ -130,9 +131,7 @@ def _require_peer_tcp_case(directory, name, row, report, images):
     if any(type(pid) is not int or pid <= 0 for pid in pids) or len(set(pids)) != len(pids):
         raise ValueError(f"invalid {PROFILE} original process IDs")
     checks = row["checks"]
-    if (not all(check["passed"] is True for check in checks)
-            or not (CHECKS | {"one-canonical-pils-identity"}) <= {check["name"] for check in checks}):
-        raise ValueError(f"incomplete original {PROFILE} checks")
+    peerstore_exit = require_peer_shutdown(row, report, CHECKS, live=live)
 
     configs, peers, tcp = (row[key] for key in ("configurations", "peers", "tcp_evidence"))
     if configs.keys() != set(SIDES) or peers.keys() != set(SIDES) or tcp.keys() != {
@@ -212,7 +211,7 @@ def _require_peer_tcp_case(directory, name, row, report, images):
                 or command["configuration"] != configs[side] or not status_fields
                 or command["diagnostic"] is not False
                 or command["one_shot"] is not (not daemon) or command["owned_process_group"] is not True
-                or type(command["exit_code"]) is not int or command["exit_code"] != 0
+                or type(command["exit_code"]) is not int or command["exit_code"] != (peerstore_exit if proc == "c-peerstore" else 0)
                 or any(field in command for field in ("launch_failure", "interrupted", "forced_kill", "forced_cleanup",
                                                        "deferred_signals", "inherited_fds"))
                 or not all(command[channel] == f"{index:02d}-{proc}.{channel}" for channel in ("stdout", "stderr"))
@@ -247,9 +246,9 @@ def _require_peer_tcp_case(directory, name, row, report, images):
     return frozenset(peer_names.values())
 
 
-def _checked_case(directory, name, row, report, images):
+def _checked_case(directory, name, row, report, images, *, live=False):
     try:
-        return _require_peer_tcp_case(directory, name, row, report, images)
+        return _require_peer_tcp_case(directory, name, row, report, images, live=live)
     except (AttributeError, IndexError, KeyError, TypeError) as error:
         raise ValueError(f"malformed original {PROFILE} evidence: {name}") from error
 
@@ -261,6 +260,6 @@ def require_peer_tcp_case(directory, name, row, report, *, images):
     return _checked_case(directory, name, row, report, images)
 
 
-def require_live_peer_tcp_case(directory, name, row, report):
+def require_live_peer_tcp_case(directory, name, row, report, *, images=None):
     """Verify listeners, the directed circuit and the original CORE transcripts."""
-    return _checked_case(directory, name, row, report, None)
+    return _checked_case(directory, name, row, report, images, live=True)

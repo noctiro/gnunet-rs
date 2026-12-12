@@ -153,6 +153,11 @@ class GnsDelegationReplay(unittest.TestCase):
     def test_replays_both_directions_with_one_initial_cache_miss(self):
         self.check()
 
+    def test_requires_the_c_only_dht_get_actor(self):
+        del self.report["participants"]["c_dht_get"]
+        with self.assertRaisesRegex(ValueError, "wrong owned private GNS delegation runtime"):
+            self.check()
+
     def test_rejects_a_leaf_from_the_other_family(self):
         self.change_stdout("delegate-edkey-answer", b"192.0.2.91\n")
         with self.assertRaisesRegex(ValueError, "exact private GNS delegation answer: delegate-edkey-answer"):

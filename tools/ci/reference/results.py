@@ -9,6 +9,7 @@ from reference.daemon_compare.nat_contract import FIXTURES as NAT_REGISTRATION_P
 from reference.daemon_compare.nat_test_contract import NAT_EXIT_BLOCKER
 from reference.daemon_compare.peer_tcp_contract import PROFILE as PEER_TCP
 from reference.daemon_compare.peer_topology import Transport
+from reference.daemon_compare.peerstore_contract import MONITOR_BLOCKER, PROFILE as PEERSTORE, unavailable_checks
 from reference.daemon_compare.profiles import DHT_PEERS, DHT_SQLITE_CASES, GNS_PEER_CASES, PROFILES
 from campaign_artifacts import require_reference_manifest
 from dht_peer_result import require_dht_peer_result
@@ -19,7 +20,8 @@ from gns_peer_result import require_gns_peer_result
 from nat_auto_result import require_nat_auto_result
 from nat_result import verify as verify_nat_result
 from nat_test_result import require_nat_test_result
-from peer_tcp_result import require_live_peer_tcp_case, require_peer_tcp_case
+from peer_tcp_result import require_live_peer_tcp_case
+from peerstore_result import require_monitor_disconnect
 from retained_linux_images import RetainedLinuxImages
 
 
@@ -106,14 +108,14 @@ def observation_rows(profile, case, row):
 
 def peer_reviewer(profile, images):
     if profile == PEER_TCP:
-        live, release = require_live_peer_tcp_case, require_peer_tcp_case
+        live = require_live_peer_tcp_case
     elif profile == Transport.UDP.profile:
-        from peer_udp_result import require_live_peer_udp_case, require_peer_udp_case
+        from peer_udp_result import require_live_peer_udp_case
 
-        live, release = require_live_peer_udp_case, require_peer_udp_case
+        live = require_live_peer_udp_case
     else:
         return None
-    return live if images is None else partial(release, images=images)
+    return partial(live, images=images)
 
 
 def require_comparison_result(output, profile, origin, returncode, *, retain_evidence=False):
@@ -134,10 +136,11 @@ def require_comparison_result(output, profile, origin, returncode, *, retain_evi
     images = (RetainedLinuxImages(output) if retain_evidence
               and profile in {"dht", "gns", PEER_TCP, Transport.UDP.profile} else None)
     peer_replay = peer_reviewer(profile, images)
-    blocked = False
+    blockers = set()
     for case, row in rows.items():
         if not isinstance(row, dict) or "failure" in row:
             raise ValueError(f"{case}: invalid comparison result")
+        monitor_blocked = row.get("status") == "blocked" and (profile == PEERSTORE or peer_replay is not None)
         for participant, part in observation_rows(profile, case, row):
             if not isinstance(part, dict) or "failure" in part or part.get("cleanup_errors") != []:
                 raise ValueError(f"{case}: missing or unsuccessful harness cleanup")
@@ -146,10 +149,18 @@ def require_comparison_result(output, profile, origin, returncode, *, retain_evi
                     isinstance(check, dict) and check.get("passed") is True for check in checks):
                 raise ValueError(f"{case}: missing or failed observations")
             if profile == "nat_test":
-                blocked |= require_nat_test_result(output / case, case, part, checks, report)
+                if require_nat_test_result(output / case, case, part, checks, report):
+                    blockers.add(NAT_EXIT_BLOCKER)
             elif contract.checks is not None:
                 observed = {check["name"] for check in checks if isinstance(check.get("name"), str)}
-                if missing := contract.checks[case, participant] - observed:
+                required = contract.checks[case, participant]
+                if monitor_blocked:
+                    if profile == PEERSTORE:
+                        require_reference_manifest(output, report)
+                        require_monitor_disconnect(output / case, case, part, report)
+                    required = required - unavailable_checks("peerstore" if profile == PEERSTORE else "c-peerstore")
+                    blockers.add(MONITOR_BLOCKER)
+                if missing := required - observed:
                     raise ValueError(f"{case}/{participant}: missing {profile.upper()} observations {sorted(missing)}")
                 if profile == "nat_auto":
                     require_nat_auto_result(output / case, case, part, observed)
@@ -165,7 +176,7 @@ def require_comparison_result(output, profile, origin, returncode, *, retain_evi
                         require_gns_delegation_result(output / case, case, part, report, images=None)
                     except (AttributeError, IndexError, KeyError, TypeError) as error:
                         raise ValueError(f"{case}: malformed GNS delegation observation") from error
-        if profile != "nat_test" and (row.get("status") != "passed" or "blocker" in row):
+        if profile != "nat_test" and not monitor_blocked and (row.get("status") != "passed" or "blocker" in row):
             raise ValueError(f"{case}: unexpected outcome {row.get('status')!r}")
         if profile == "dht" and case == DHT_PEERS:
             require_dht_peer_result(output / case, row, report, images)
@@ -176,9 +187,9 @@ def require_comparison_result(output, profile, origin, returncode, *, retain_evi
             if peers & observed:
                 raise ValueError(f"{case}: reused original private peer identity")
             peers.update(observed)
-    if blocked:
-        if returncode == 1 and report.get("status") == "blocked" and report.get("blockers") == [NAT_EXIT_BLOCKER]:
-            print(f"{profile}: mandatory checks passed; upstream lifecycle blocked ({NAT_EXIT_BLOCKER})", flush=True)
+    if blockers:
+        if returncode == 1 and report.get("status") == "blocked" and report.get("blockers") == sorted(blockers):
+            print(f"{profile}: upstream lifecycle blocked ({', '.join(sorted(blockers))})", flush=True)
             return
     elif returncode == 0 and report.get("status") == "passed" and "blockers" not in report:
         if profile in NAT_REGISTRATION_PROFILES:

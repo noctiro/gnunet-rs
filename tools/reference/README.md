@@ -304,12 +304,14 @@ records in one group. The C node offers the Rust node's signed HELLO and
 sends a TEST GET that Rust must observe. ZONEMASTER then publishes the public
 block over that route, while local GNS returns both records.
 
-The requester must observe the original peer PUT before ZONEMASTER stops.
-It then restarts its heap DHT and runs GNS with NAMECACHE disabled. A lookup
+Before ZONEMASTER stops, the requester must observe a network PUT matching
+an exact submitted block. Repeated publications may change the expiration
+and signature but must use the same derived key. The requester then restarts
+its heap DHT and runs GNS with NAMECACHE disabled. A lookup
 must miss before the HELLO offer and the route probe are repeated. The source
-must see the remote GET, and the requester must receive the original block in
-the matching RESULT. The requester must observe no new PUT for that block
-after restart. Its ordinary `ANY` lookup must return only the public AAAA.
+must see the remote GET. The requester's RESULT and monitor must agree on
+an exact block submitted before restart, with no new PUT during either lookup
+phase. Its ordinary `ANY` lookup must return only the public AAAA.
 
 For each direction, `peer-wire.json` retains the DHT frames, relay connection
 IDs and lookup phases. The `gns-direct-ipv4-dht/` bundles in the
@@ -504,6 +506,15 @@ the successful commit and the exact live notification, and closes the monitor.
 It reads the replacement by iteration before and after a graceful daemon
 restart. Both daemons use SQLite with separate private files. The runner checks
 the configured database inode across restart and socket removal after shutdown.
+
+On the pinned `v0.29.1` source, `peerstore-c-monitor-disconnect` identifies
+the C service's `SIGSEGV` immediately after a successful Rust monitor close,
+or on requested shutdown after a mixed TCP or UDP exchange. The standalone
+runner reopens the same database and checks the replacement even after the
+crash. It cannot credit the pre-restart read or a graceful first stop. The
+runner returns nonzero with `blocked` only if the remaining checks and cleanup
+succeed. Routine CI distinguishes this from failure; [release acceptance](../../spec/gnunet/external/RELEASE.md)
+still requires a clean run.
 
 ## Compare NAMECACHE clients and services
 

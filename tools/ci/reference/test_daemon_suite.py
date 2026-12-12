@@ -80,7 +80,7 @@ def retained_config(directory, role, contents):
     return {"path": filename, "sha256": hashlib.sha256(contents).hexdigest()}
 
 
-def gns_wire_fixture():
+def gns_wire_fixture(*, republish=False):
     fixture = daemon_suite.ROOT / "crates/gnunet-gnscrypto/tests/fixtures"
     payload = (fixture / "edkey_ascii-block.bin").read_bytes()
     block = gns_dht_wire.block(payload)
@@ -108,6 +108,13 @@ def gns_wire_fixture():
         event("cold", 3, "REPLY", gns_dht_wire.RESULT,
               struct.pack("!IIIII8sQ64s", 11, 0, 0, 0, 0, rid, expires, key), payload),
     ]
+    if republish:
+        earlier = payload[:104] + struct.pack("!Q", expires - 1) + payload[112:]
+        events[:0] = [
+            event("source", 1, "REQUEST", gns_dht_wire.PUT, struct.pack("!IIIQ64s", 11, 1, 5, expires - 1, key), earlier),
+            event("warm", 1, "REPLY", gns_dht_wire.MONITOR_PUT,
+                  struct.pack("!IIIIIQ64s", 1, 11, 1, 5, 0, expires - 1, key), earlier),
+        ]
     return events, block
 
 
@@ -125,7 +132,6 @@ def gns_peer_fixture(output, cases, *, attributed=False):
                     for side in sides for role in roles}
     participants["c_dht_get"] = {"path": str(output / "c-dht_get"),
                                  "sha256": hashlib.sha256(b"c-dht_get").hexdigest()}
-    events, block = gns_wire_fixture()
     if attributed:
         store = output / "runtime-images"
         store.mkdir()
@@ -138,6 +144,7 @@ def gns_peer_fixture(output, cases, *, attributed=False):
     public, private = (f"{address}\n".encode() for address in (PUBLIC_ADDRESS, PRIVATE_ADDRESS))
     authority = "E" * 58
     for case, publisher in GNS_PEER_CASES.items():
+        events, block = gns_wire_fixture(republish=publisher == "c")
         row = cases[case]
         directory = output / case
         directory.mkdir()
