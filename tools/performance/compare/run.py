@@ -17,12 +17,13 @@ import datastore_ipc
 from dhat import METRICS as HEAP_METRICS, Profiler
 from daemon_compare.processes import Harness, private_environment
 from daemon_compare.sqlite_witness import MAGIC as SQLITE_MAGIC, database_witness
-from execution import recording
+from execution import UpstreamBlocked, recording
 from group_resources import GroupSampler
 from ipc_workload import MAX_OPERATIONS, MAX_TIMEOUT, STARTUP_RETRY_SECONDS, ReadinessPending, connect, remaining
 from profiles import PROFILES, DeferredWorkload, Deployment, Preparation
 from reporting import (LOAD_METRICS, command_comparison, comparison, ipc_load_comparison, lifecycle_comparison,
                        order, retention_comparison)
+from retirement import MONITOR_BLOCKER, Retirement
 import sqlite_footprint
 
 
@@ -117,7 +118,7 @@ def backend(harness, actors, args, profile, preparation, runtime, trial, impleme
             role = dependency.reference_role
             helper = support[role] = harness.start(
                 f"{trial}-{implementation}-{role}-support{suffix}", [str(programs[f"c_{role}"]), *options],
-                env=harness.env | c_env)
+                env=harness.env | c_env, cwd=root)
             harness.ready(helper, dependency.endpoint, capture=False, interval=STARTUP_RETRY_SECONDS)
         support_ns = time.monotonic_ns() - started
         active = (preparation.bind(Deployment(fixture, env))
@@ -126,7 +127,7 @@ def backend(harness, actors, args, profile, preparation, runtime, trial, impleme
         started = time.monotonic_ns()
         deadline = time.monotonic() + args.timeout
         if profiler is None:
-            owned = harness.start(label, actor, env=env)
+            owned = harness.start(label, actor, env=env, cwd=root)
         else:
             owned = harness.start(label, profiler.arguments(label, actor, cwd=root), env=profiler.environment(env))
         verified = wait_for_operation(owned, fixture.endpoint, check, deadline)
@@ -134,10 +135,14 @@ def backend(harness, actors, args, profile, preparation, runtime, trial, impleme
         return owned, support, elapsed, active
 
     def stop(owned, support):
+        monitors = [support["peerstore"]] if args.profile == "cadet-local" else []
+        retirement = Retirement(harness, actors.reference, monitors)
         started = time.monotonic_ns()
         harness.finish(owned, require_stop=True, timeout=args.timeout)
         for dependency in reversed(support.values()):
-            harness.finish(dependency, require_stop=True, timeout=args.timeout)
+            retirement.finish(dependency, timeout=args.timeout)
+        if retirement.blocked:
+            row.update(blocker=MONITOR_BLOCKER, blocked_actors=retirement.blocked)
         return time.monotonic_ns() - started
 
     owned, support, elapsed, workload = launch()
@@ -187,10 +192,10 @@ def backend(harness, actors, args, profile, preparation, runtime, trial, impleme
         with connect(fixture.endpoint, deadline) as peer:
             verify(peer, deadline)
     elapsed = stop(owned, support)
-    if profiler is None:
-        row["graceful_stop_ns"] = elapsed
-    else:
+    if profiler is not None:
         row["heap"] = profiler.collect(name, actor, owned["process"])
+    elif "blocker" not in row:
+        row["graceful_stop_ns"] = elapsed
     if fixture.database is not None:
         with fixture.database.open("rb") as database:
             if database.read(len(SQLITE_MAGIC)) != SQLITE_MAGIC:
@@ -308,7 +313,12 @@ def run(args):
                             trial_row["backends"][implementation] = row
                             backend(harness, inputs, args, profile, workload, runtime, trial, implementation, row,
                                     profiler=profiler)
+                        blocked = any("blocker" in row for row in trial_row["backends"].values())
+                        if blocked:
+                            break
                 harness.check("configurations-unchanged", harness.configurations_unchanged())
+        if blocked:
+            raise UpstreamBlocked(MONITOR_BLOCKER)
         report["comparison"] = compare(report["trials"], args)
     return int(report["status"] != "passed")
 

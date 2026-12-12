@@ -23,6 +23,7 @@ from daemon_compare.gns_local_contract import (
     REFERENCE_PROFILE, RESOLUTION_SERVICES, RUST_TARGETS, SERVICE_ORDER, ZONE, local_configuration_sections,
     namecache_database,
 )
+from daemon_compare.gns_query_output import MAX_LOOKUP_OUTPUT, lookup_answers
 from daemon_compare.network import require_private_network
 from daemon_compare.processes import Harness, private_environment
 from daemon_compare.sqlite_witness import MAGIC, database_witness
@@ -116,6 +117,13 @@ def delegated_plan():
     )
 
 
+def answer_checks(expected):
+    def official_answer(path):
+        return lookup_answers(read_bounded(path, MAX_LOOKUP_OUTPUT), official_c=True) == expected
+
+    return {"c": official_answer, "rust": exact_stdout(expected)}
+
+
 def measure_clients(harness, inputs, args, service, authority, cases, client_order, results):
     programs = {side: inputs.programs[f"{side}_client"] for side in client_order}
     for case, address in cases.items():
@@ -124,7 +132,7 @@ def measure_clients(harness, inputs, args, service, authority, cases, client_ord
                                    "-u", name, "-t", address.kind],
                          inputs.reference.environment, client_order)
         results[case] = measure(
-            harness, inputs.programs["hyperfine"], pairs, exact_stdout(f"{address.value}\n".encode("ascii")),
+            harness, inputs.programs["hyperfine"], pairs, answer_checks(f"{address.value}\n".encode("ascii")),
             output=harness.output / f"hyperfine-{case.lower()}.json",
             runs=args.cli_runs, warmup=args.cli_warmup, timeout=args.timeout,
         )

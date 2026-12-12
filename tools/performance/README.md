@@ -25,6 +25,10 @@ ARM64) and in FreeBSD guests. Private-network and heap comparisons use Linux
 x86-64. Windows has no configured C comparison. Peer FS transfer is outside
 the local FS workloads.
 
+Local FS retrieval gives the C service private Unix endpoints for its unused
+peer clients, including PEERSTORE. It does not start a peer network or use
+system services. Both the retrieved bytes and normal service exit are required.
+
 ## Run a comparison
 
 Use Python 3.11 or later, a short resolved `TMPDIR` for Unix socket paths
@@ -66,6 +70,18 @@ Goodput counts acknowledged payload bytes. Check on-time completions,
 backpressure and offers missed by the driver before interpreting paced
 latency. A high driver miss rate means the offered load was not delivered.
 
+`peer.py --timeout` bounds each phase separately. Driver setup and connection
+share at most 30 seconds, warmup takes at most 90 seconds, and traffic uses
+the full budget including the receiver receipt and driver exit. CI allows
+150 seconds for TCP and paced traffic, and 300 seconds for unpaced UDP and
+DHAT. Paced runs offer traffic for eight seconds; the ten-second drain lets
+outstanding ACKs arrive without extending the 25 ms on-time deadline.
+
+On failure, inspect the trial's `pending_phase` in `result.json` and both
+`*-core-traffic.stderr` files. Compare the sender's first unacknowledged
+sequence (`floor`), next sequence and pending ring slots with the receiver's
+first missing sequence and receive mask. A deadline is not a completed sample.
+
 ## Read the results
 
 To render results outside CI:
@@ -88,9 +104,23 @@ python3 -B tools/performance/compare/summary.py --require-primary-metrics \
   can count shared pages twice; Linux endpoint PSS apportions them. macOS
   physical footprint uses a different accounting measure. CLI peak RSS
   covers one invocation, not simultaneous service residency.
+- On FreeBSD a zero command high-water mark means **unavailable**, not zero
+  memory. A single zero excludes the trial pair from command peak statistics,
+  not timing or CPU. `freebsd_zero_rss_trials` accounts for these exclusions;
+  check the matched fraction before comparing memory. No matched peaks means
+  no memory comparison. Missing fields and service RSS have no such exemption.
 - DHAT measures allocations and live heap under instrumentation. Use native
   trials for timing and compare heap peaks per process.
 
-Strict summaries require matched primary metrics, without setting a regression
+The [v0.29.1 PEERSTORE blocker](../../IMPLEMENTATION_STATUS.md) can affect
+local CADET support services and C peers in TCP/UDP trials. `blocked` requires
+verified inputs, a live reference service at retirement and a shutdown SIGSEGV
+without another native diagnostic. DHAT must identify `client_disconnect_cb`
+as the top frame. Other failures take precedence. A blocked deployment earns
+no shutdown time or paired comparison; independent cases still run.
+
+Both the runner and strict summary return nonzero for blocked or failed
+workloads. CI checks every planned report when any results are available.
+Strict summaries require matched primary metrics without setting a regression
 threshold. See [release acceptance](../../spec/gnunet/external/RELEASE.md#performance-acceptance)
 for publishing requirements.

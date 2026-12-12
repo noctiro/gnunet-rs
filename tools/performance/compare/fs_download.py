@@ -77,7 +77,7 @@ MAX_CADET_CLIENTS = 0
 """)
         # C FS constructs clients for the unused peer routes even in a local
         # deployment. All of those endpoints are private, with no TCP fallback.
-        for name in ("fs", "pils", "core", "dht", "cadet", "identity", "arm"):
+        for name in ("fs", "pils", "peerstore", "core", "dht", "cadet", "identity", "arm"):
             if name != "fs":
                 config.write(f"\n[{name}]\n")
             config.write(f"""UNIXPATH = {runtime / (name + '.sock')}
@@ -118,7 +118,8 @@ def backend(output, runtime, row, inputs, source, side, args):
         for name, role, endpoint in services(fixture, side):
             if len(os.fsencode(endpoint)) > 95:
                 raise ValueError("the private Unix socket path is too long; set TMPDIR to a short directory")
-            owner = harness.start(name, [programs[role], *options], env=official if role.startswith("c_") else private)
+            owner = harness.start(name, [programs[role], *options], cwd=runtime,
+                                  env=official if role.startswith("c_") else private)
             harness.ready(owner, endpoint, verify_owner=platform.system() == "Linux", capture=False,
                           interval=STARTUP_RETRY_SECONDS)
             owners[name] = owner, endpoint

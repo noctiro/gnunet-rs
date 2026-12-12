@@ -47,7 +47,9 @@ class PeerCases(unittest.TestCase):
                     self.assertEqual(options["--c-driver-build"], driver)
                     self.assertEqual(Path(options["--output"]).name, f"peer-{transport}-paced-{rate}")
                     self.assertEqual((int(options["--operations"]), int(options["--offer-rate"])), (8 * rate, rate))
-                    self.assertGreater(int(options["--ack-deadline-ms"]), 0)
+                    self.assertEqual(options["--ack-deadline-ms"], "25")
+                    self.assertEqual(options["--timeout"], "150")
+                    self.assertEqual(options["--drain-timeout-ms"], "10000")
                     cases.append({key: value for key, value in options.items()
                                   if key not in ("--transport", "--output", "--c-driver-build")})
                 parameters.append(cases)
@@ -69,6 +71,8 @@ class PeerCases(unittest.TestCase):
             self.assertEqual(options["--rust-node-build"], "node.json")
             self.assertEqual(options["--rust-hello-build"], "hello.json")
             self.assertEqual(options.get("--valgrind"), "vg" if case.heap else None)
+            if case.heap:
+                self.assertEqual(options["--timeout"], "300")
 
     def test_mixed_selects_one_native_case_per_transport(self):
         for transport in TRANSPORTS:
@@ -81,6 +85,7 @@ class PeerCases(unittest.TestCase):
                 self.assertEqual(options["--family"], "both")
                 self.assertEqual(options["--pairing"], "mixed")
                 self.assertEqual(options["--trials"], "2")
+                self.assertEqual(options["--timeout"], "300" if transport == "udp" else "150")
                 self.assertNotIn("--valgrind", options)
                 self.assertNotIn("--offer-rate", options)
 

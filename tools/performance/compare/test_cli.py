@@ -7,6 +7,7 @@ import shlex
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from cli import Command, commands, exact_stdout, measure
 
@@ -126,6 +127,21 @@ class CliTests(unittest.TestCase):
         self.assertEqual(pairs["c"], Command(("/ref/bin/tool", "-c", "/one.conf"), {"GNUNET_PREFIX": "/ref"}))
         self.assertEqual(pairs["rust"], Command(("/rust/bin/tool", "-c", "/one.conf"), {}))
 
+    def test_verifiers_follow_command_labels_before_and_after_timing(self):
+        harness = self.capture(b"hyperfine 2.0.0\n", self.data())
+        checks = {label: (lambda path, slot=index: path.stem.endswith(f"-{slot}"))
+                  for index, label in enumerate(self.pairs, 1)}
+        measure(harness, self.tool, self.pairs, checks, output=self.export, runs=2, warmup=1, timeout=5)
+
+    def test_freebsd_zero_invalidates_the_entire_peak_not_the_timing(self):
+        data = self.data()
+        data["results"][0]["measurements"][0]["memory_peak_resident"]["value"] = 0
+        with patch("cli.platform.system", return_value="FreeBSD"):
+            groups = self.measure(self.capture(b"hyperfine 2.0.0\n", data))["results"]
+        self.assertEqual(groups[LABELS[0]]["rss_unavailable"], "freebsd-zero-ru_maxrss")
+        self.assertIsNone(groups[LABELS[0]]["peak_resident_bytes_max"])
+        self.assertEqual(groups[LABELS[1]]["peak_resident_bytes_max"], 8192)
+
     def test_modern_export_keeps_timing_when_rss_is_missing(self):
         data = self.data()
         first, second = data["results"]
@@ -153,7 +169,8 @@ class CliTests(unittest.TestCase):
                                  if stage == "after" else [])
                 self.assertEqual((self.root / (harness.fail_at + ".stdout")).read_bytes(), b"unexpected\n")
 
-    def test_rejects_invalid_export_fields(self):
+    @patch("cli.platform.system", return_value="Linux")
+    def test_rejects_invalid_export_fields(self, _system):
         for field, invalid, message in (
             ("name", LABELS[1], "command group"),
             ("command", "/different-tool --flags", "unexpected Hyperfine command for"),

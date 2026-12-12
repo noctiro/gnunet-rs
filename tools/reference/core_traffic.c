@@ -24,7 +24,7 @@ enum
   MAX_PAYLOAD_BYTES = 8192,
   MAX_OPERATIONS = 200000,
   MAX_WINDOW = 32,
-  MAX_TIMEOUT = 300,
+  MAX_TIMEOUT = 420,
   MAX_OFFER_RATE = 10000,
   MAX_PACE_MILLISECONDS = 30000
 };
@@ -120,12 +120,25 @@ struct Probe
 };
 
 static void
+diagnose (const struct Probe *probe, const char *reason)
+{
+  uint32_t pending = 0;
+  for (uint32_t index = 0; index < MAX_WINDOW; ++index)
+    if (probe->flight[index].pending)
+      pending |= UINT32_C (1) << index;
+  fprintf (stderr, "core-traffic: %s; role=%s phase=%d floor=%" PRIu32 " next=%" PRIu32
+                   " pending_slots=%08" PRIx32 " receive_mask=%08" PRIx32 " window=%" PRIu32 "\n",
+           reason, probe->initiator ? "sender" : "receiver", (int) probe->phase,
+           probe->floor, probe->next, pending, probe->seen, probe->window);
+}
+
+static void
 reject (struct Probe *probe, const char *reason)
 {
   if (COMPLETE == probe->phase || FAILED == probe->phase || CLEANING == probe->phase)
     return;
+  diagnose (probe, reason);
   probe->phase = FAILED;
-  fprintf (stderr, "core-traffic: %s\n", reason);
   GNUNET_SCHEDULER_shutdown ();
 }
 
@@ -134,6 +147,8 @@ cleanup (void *cls)
 {
   struct Probe *probe = cls;
   const bool complete = COMPLETE == probe->phase;
+  if (! complete && FAILED != probe->phase)
+    diagnose (probe, "shutdown before supervisor completion");
   probe->phase = CLEANING;
   if (NULL != probe->deadline)
     GNUNET_SCHEDULER_cancel (probe->deadline);

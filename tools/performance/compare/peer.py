@@ -23,14 +23,15 @@ from daemon_compare.peer_nodes import bounded_output, read_hello, start_c, start
 from daemon_compare.peer_topology import C_START_ORDER, RUST_SOCKETS, RUST_TARGETS, SIDES, START_SECONDS, Transport
 from daemon_compare.processes import Harness, artifact, private_environment
 import dhat
+from execution import UpstreamBlocked, failure_message, recording
 from group_resources import GroupSampler
-from execution import failure_message, recording
 from ipc_workload import MAX_OPERATIONS, MAX_TIMEOUT, STARTUP_RETRY_SECONDS
 from loopback_counters import NETWORK_SCOPE, OVERHEAD, TCP_RETRANSMITS, network_metrics
 from native_probe import PACED_COUNTS, PACED_SHARES, PacedLoad
 from peer_pairings import MIXED_DEPLOYMENTS, RECEIVER_COMPARISON, SENDER_SECTIONS
-from peer_workload import ROLES, exercise, observe_ready
+from peer_workload import ProbeBudget, ROLES, exercise, observe_ready
 from reporting import TIMING_METRICS, comparison, group_comparison, lifecycle_comparison, order
+from retirement import MONITOR_BLOCKER, Retirement
 
 
 HOMOGENEOUS_DEPLOYMENTS = {side: (side, side) for side in SIDES}
@@ -75,8 +76,7 @@ def pair_trial(output, row, deployment, family, args, reference, rust, driver, v
         for label, side, root, env in nodes:
             started = time.monotonic_ns()
             startup = {"label": label, "transport": args.transport, "readiness_interval": STARTUP_RETRY_SECONDS}
-            if heap is not None:
-                startup["start_actor"] = partial(heap.start, cwd=root)
+            startup["start_actor"] = partial(harness.start if heap is None else heap.start, cwd=root)
             if side == "c":
                 node, conf = start_c(harness, root, output, family, reference, participants, env, **startup)
             else:
@@ -117,11 +117,17 @@ def pair_trial(output, row, deployment, family, args, reference, rust, driver, v
                 row["postload_idle_resources"] = sampler.quiet("postload-idle", args.idle_seconds)
 
         retirement = [(node, actor, path) for node in reversed(pair) for actor, path in reversed(node.services)]
+        monitors = [actor for node, actor, _ in retirement
+                    if node.side == "c" and args.transport in (Transport.TCP, Transport.UDP)
+                    and actor["row"]["name"] in ("sender-peerstore", "receiver-peerstore")]
+        shutdown = Retirement(harness, reference, monitors)
         started = time.monotonic_ns()
         for node, actor, _ in retirement:
             stop_options = {"timeout": args.timeout} if heap is not None else {}
-            harness.finish(actor, expected=node.stop_status(actor), require_stop=True, **stop_options)
-        if heap is None:
+            shutdown.finish(actor, expected=node.stop_status(actor), **stop_options)
+        if shutdown.blocked:
+            row.update(blocker=MONITOR_BLOCKER, blocked_actors=shutdown.blocked)
+        elif heap is None:
             row["graceful_stop_ns"] = time.monotonic_ns() - started
         else:
             profiles = row["dhat"]["actors"]
@@ -129,7 +135,7 @@ def pair_trial(output, row, deployment, family, args, reference, rust, driver, v
                 profiles[actor["row"]["name"]] = heap.collect(actor, expected=node.stop_status(actor))
             row["dhat"]["totals"] = dhat.group_totals(profiles)
         for _, actor, path in retirement:
-            if path is not None:
+            if path is not None and actor["row"]["name"] not in shutdown.blocked:
                 harness.check(actor["row"]["name"] + "-socket-removed", not os.path.lexists(path))
         for actor, ready, sockets in rust_lifecycle:
             harness.check(actor["row"]["name"] + "-clean-stop", not any(map(os.path.lexists, sockets.values())) and
@@ -200,6 +206,9 @@ def run_family(output, family, family_row, args, inputs, rust, seen):
                 print(f"{output.name}/{name}: {row['failure']}", file=sys.stderr)
         if "failure" in family_row:
             return
+        if any("blocker" in row for row in trial_row["backends"].values()):
+            family_row.update(status="blocked", blocker=MONITOR_BLOCKER)
+            return
     if args.valgrind is not None:
         compared = allocation_summary(trials)
     elif mixed:
@@ -243,6 +252,7 @@ def run(args):
         report["profile"] = f"{profile}-allocations"
         report["allocation_scope"] = {"deployment": "both peers' launched services from launch to exit"}
     report["settings"]["startup_retry_seconds"] = STARTUP_RETRY_SECONDS
+    report["settings"]["phase_timeouts_seconds"] = asdict(ProbeBudget.for_timeout(args.timeout))
     with recording(output, report, complete=lambda: all(row["status"] == "passed" for row in families.values())) as bind:
         report["network"] = require_private_network()
         inputs = bind(args.reference, args.transport.profile, targets=RUST_TARGETS,
@@ -256,6 +266,9 @@ def run(args):
             family_row = families[f"ipv{family}"]
             family_row["status"] = "failed"
             run_family(output, family, family_row, args, inputs, rust, seen)
+        statuses = {row["status"] for row in families.values()}
+        if "blocked" in statuses and statuses <= {"blocked", "passed"}:
+            raise UpstreamBlocked(MONITOR_BLOCKER)
     return int(report["status"] != "passed")
 
 
@@ -281,7 +294,8 @@ def arguments(argv=None):
     parser.add_argument("--ack-deadline-ms", type=int, help="paced ACK latency budget (default: 100 ms)")
     parser.add_argument("--drain-timeout-ms", type=int, help="paced ACK and completion-marker drain bound (default: 2000 ms)")
     parser.add_argument("--payload-bytes", type=int, help="DATA bytes, including sequence (1024; raw QUIC: 512)")
-    parser.add_argument("--timeout", type=int, default=90, help="seconds for one peer setup, warmup and exchange")
+    parser.add_argument("--timeout", type=int, default=90,
+                        help="seconds per phase (setup capped at 30 s, warmup at 90 s; traffic includes driver exit)")
     parser.add_argument("--idle-seconds", type=float, default=1)
     parser.add_argument("--sample-interval", type=float, default=.05)
     args = parser.parse_args(argv)

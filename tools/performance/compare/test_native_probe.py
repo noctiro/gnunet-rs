@@ -2,7 +2,10 @@
 from io import BytesIO
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
+import time
 import unittest
+from unittest.mock import Mock
 
 TOOLS = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(TOOLS / "reference"), str(TOOLS)]
@@ -65,6 +68,16 @@ class TrafficOutput(unittest.TestCase):
                          (b"late_operations=12", b"late_operations=81")):
             with self.subTest(field=old), self.assertRaises(ValueError):
                 self.paced(self.paced_line.replace(old, new))
+
+    def test_receiver_failure_interrupts_a_pending_sender_read(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "sender.stdout"
+            path.touch()
+            sender = {"row": {"name": "sender"}, "out_path": path, "process": Mock(poll=Mock(return_value=None))}
+            receiver = {"row": {"name": "receiver"}, "process": Mock(poll=Mock(return_value=1))}
+            reader = native_probe.Transcript(sender, companion=receiver)
+            with self.assertRaisesRegex(ValueError, "receiver exited while waiting for sender"):
+                reader.read(time.monotonic() + 1, size=64)
 
     def test_preserves_partial_record_until_newline_and_refuses_oversized_record(self):
         reader = native_probe.Transcript({"row": {"name": "probe"}})

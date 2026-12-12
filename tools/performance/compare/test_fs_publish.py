@@ -43,7 +43,8 @@ class FsPublishTopologyTests(unittest.TestCase):
                 events, report = [], {}
                 wal = root / "records.db-wal"
 
-                def start(label, argv, *, env):
+                def start(label, argv, *, env, cwd):
+                    self.assertEqual(cwd, root)
                     role = label.removesuffix("-restarted")
                     support = role == "statistics"
                     self.assertEqual(argv[0], "/c-statistics" if support else f"/{side}-datastore")

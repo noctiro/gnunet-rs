@@ -120,13 +120,10 @@ def run_and_summarize(args):
     record_host(args.output)
     passed = run_job(args)
     results = [args.output / report / "result.json" for report in args.job["reports"].split()]
-    options = ("--require-primary-metrics",) if passed else ()
-    if not passed:
-        results = [result for result in results if result.is_file()]
-        if not results:
-            return False
+    if not passed and not any(result.is_file() for result in results):
+        return False
     with summary_path.open("w", encoding="utf-8") as summary:
-        complete = run(COMPARE / "summary.py", *options, *results, stdout=summary)
+        complete = run(COMPARE / "summary.py", "--require-primary-metrics", *results, stdout=summary)
     return passed and complete
 
 

@@ -15,6 +15,7 @@ import time
 
 
 _EXIT_POLL_SECONDS = .001
+FREEBSD_ZERO_RSS = "freebsd-zero-ru_maxrss"
 _RSS_BYTES_PER_UNIT = {"Linux": 1024, "Darwin": 1, "FreeBSD": 1024}
 _UNAVAILABLE_NOTIFIER = {errno.EACCES, errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EPERM}
 
@@ -24,7 +25,7 @@ class CommandResources:
     finished_ns: int
     cpu_user_seconds: float
     cpu_system_seconds: float
-    peak_resident_bytes: int
+    peak_resident_bytes: int | None
     exit_observation: str
 
     def metrics(self):
@@ -33,6 +34,7 @@ class CommandResources:
             "cpu_system_seconds": self.cpu_system_seconds,
             "cpu_total_seconds": self.cpu_user_seconds + self.cpu_system_seconds,
             "peak_resident_bytes": self.peak_resident_bytes,
+            **({"rss_unavailable": FREEBSD_ZERO_RSS} if self.peak_resident_bytes is None else {}),
         }
 
 
@@ -93,15 +95,18 @@ def _exit_notification(pid, deadline, system):
     return None
 
 
-def _reap(process, scale, method):
+def _reap(process, system, method):
     pid, status, usage = os.wait4(process.pid, os.WNOHANG)
     if pid != process.pid:
         return None
     finished_ns = time.monotonic_ns()
     process.returncode = os.waitstatus_to_exitcode(status)
-    if usage.ru_maxrss <= 0:
+    peak = usage.ru_maxrss * _RSS_BYTES_PER_UNIT[system]
+    if peak == 0 and system == "FreeBSD":
+        peak = None
+    elif peak <= 0:
         raise ValueError("wait4 did not report a positive command peak RSS")
-    return CommandResources(finished_ns, usage.ru_utime, usage.ru_stime, usage.ru_maxrss * scale, method)
+    return CommandResources(finished_ns, usage.ru_utime, usage.ru_stime, peak, method)
 
 
 def wait_resources(process, deadline):
@@ -115,22 +120,21 @@ def wait_resources(process, deadline):
     if not hasattr(os, "wait4"):
         raise ValueError("per-command wait4 resources require Linux, macOS or FreeBSD")
     system = os.uname().sysname
-    scale = _RSS_BYTES_PER_UNIT.get(system)
-    if scale is None:
+    if system not in _RSS_BYTES_PER_UNIT:
         raise ValueError("per-command wait4 resources require Linux, macOS or FreeBSD")
     if process.returncode is not None:
         raise ValueError("cannot sample a command that has already been reaped")
-    observation = _reap(process, scale, "wait4")
+    observation = _reap(process, system, "wait4")
     if observation is not None:
         return observation
     if _remaining(deadline):
         method = _exit_notification(process.pid, deadline, system)
-        observation = _reap(process, scale, method or "wait4")
+        observation = _reap(process, system, method or "wait4")
         if observation is not None:
             return observation
     while remaining := _remaining(deadline):
         time.sleep(min(remaining, _EXIT_POLL_SECONDS))
-        observation = _reap(process, scale, "poll-wait4")
+        observation = _reap(process, system, "poll-wait4")
         if observation is not None:
             return observation
     raise subprocess.TimeoutExpired(process.args, 0)

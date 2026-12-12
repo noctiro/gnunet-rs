@@ -1,5 +1,6 @@
 """Drive verified CORE traffic between one private sender and receiver."""
 from contextlib import ExitStack
+from dataclasses import dataclass
 import re
 import time
 
@@ -15,6 +16,21 @@ from native_probe import Transcript, result
 
 ROLES = ("sender", "receiver")
 ECHOED = re.compile(rb"ECHOED ([0-9]{1,6}) receiver_cpu_ns=([0-9]{1,20})\n")
+
+
+@dataclass(frozen=True)
+class ProbeBudget:
+    setup: int
+    warmup: int
+    traffic: int
+
+    @classmethod
+    def for_timeout(cls, timeout):
+        return cls(min(30, timeout), min(90, timeout), timeout)
+
+    @property
+    def watchdog(self):
+        return self.setup + self.warmup + self.traffic
 
 
 def receiver_cpu(line, expected):
@@ -40,10 +56,12 @@ def observe_ready(role, node):
 
 def exercise(harness: Harness, pair, peers, driver, official, options, sampler, row):
     """Set up one authenticated path; time only the probe's verified ACK window."""
-    deadline = time.monotonic() + options.timeout
+    budget = ProbeBudget.for_timeout(options.timeout)
+    deadline = time.monotonic() + budget.setup
+    row["pending_phase"] = "startup"
     with ExitStack() as gates:
         release = []
-        inputs = []
+        owners = []
         pace = options.pace
         pace_arguments = pace.arguments() if pace is not None else ()
         for index, (label, role) in enumerate(zip(ROLES, ("a", "b"), strict=True)):
@@ -53,11 +71,12 @@ def exercise(harness: Harness, pair, peers, driver, official, options, sampler, 
             release.append(open_gate(gates, gate))
             owner = harness.start(label + "-core-traffic", [driver, "-c", node.config, "-L", "ERROR",
                                   local, remote, role, gate, str(options.warmup), str(options.operations),
-                                  str(options.window), str(options.timeout), str(options.payload_bytes),
+                                  str(options.window), str(budget.watchdog), str(options.payload_bytes),
                                   *pace_arguments],
                                   env=node.env | official, one_shot=True)
-            inputs.append(Transcript(owner))
-        sender, receiver = inputs
+            owners.append(owner)
+        sender, receiver = inputs = (Transcript(owners[0], companion=owners[1]),
+                                     Transcript(owners[1], companion=owners[0]))
         for probe, peer in zip(inputs, peers, strict=True):
             probe.exact(f"READY {peer[0]}\n".encode("ascii"), deadline)
 
@@ -71,6 +90,7 @@ def exercise(harness: Harness, pair, peers, driver, official, options, sampler, 
             return udp_bindings(src.family, zip(ROLES, pair, strict=True))
 
         path_key = "circuit" if tcp else "udp_bindings"
+        row["pending_phase"] = "connection"
         path_label = "owned direct TCP circuit" if tcp else "owned loopback UDP bindings"
         release_gate(release[1], b"S")
         logs = harness.command_logs("sender-import-hello", src.hello_argv("--import-hello"),
@@ -95,9 +115,13 @@ def exercise(harness: Harness, pair, peers, driver, official, options, sampler, 
         row[path_key] = wait_until(deadline, path_label, snapshot_path, (src.listener, dst.listener))
         if not tcp and row[path_key] != row["udp_bindings_at_ready"]:
             raise ValueError("original UDP bindings changed during connection setup")
+        row["pending_phase"] = "warmup"
+        deadline = time.monotonic() + budget.warmup
         release_gate(release[0], b"W")
         sender.exact(f"WARMED {options.warmup}\n".encode("ascii"), deadline)
 
+        row["pending_phase"] = "traffic"
+        deadline = time.monotonic() + budget.traffic
         if sampler is not None:
             sampler.begin("traffic")
             traffic_before = loopback_counters.snapshot(tcp=tcp)
@@ -108,6 +132,7 @@ def exercise(harness: Harness, pair, peers, driver, official, options, sampler, 
             row["traffic_resources"] = sampler.end(endpoint_pss=True)
         traffic = result(measured, operations=options.operations, window=options.window,
                          payload_bytes=options.payload_bytes, pace=pace)
+        row["pending_phase"] = "receiver-receipt"
         echo_cpu_ns = receiver_cpu(receiver.read(deadline, size=64), options.warmup + traffic["operations"])
         if sampler is not None:
             traffic["sender_cpu_ns"] = traffic.pop("driver_cpu_ns")
@@ -126,6 +151,8 @@ def exercise(harness: Harness, pair, peers, driver, official, options, sampler, 
             raise ValueError(f"{path_label} changed during verified traffic")
 
         # Retire the receiver while the sender still owns its transport demand.
+        row["pending_phase"] = "driver-exit"
         for index in (1, 0):
             release_gate(release[index], b"Q")
             inputs[index].finish(harness, deadline)
+        del row["pending_phase"]

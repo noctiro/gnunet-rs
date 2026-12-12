@@ -330,6 +330,23 @@ def primary_paths(report, comparison):
     return paths
 
 
+def primary_pair_complete(pair, path, system, planned):
+    matched, total = pair.get("matched_trials"), pair.get("total_trials")
+    if (not PAIR_FIELDS <= pair.keys() or type(matched) is not int or type(total) is not int
+            or total < 1 or not 0 <= matched <= total or (planned is not None and total != planned)):
+        return False
+    medians = pair["c_median"], pair["rust_median"]
+    command_peak = path[-1] in ("peak_resident_bytes_max", "peak_resident_bytes")
+    if matched != total:
+        unavailable = pair.get("freebsd_zero_rss_trials")
+        if not (system == "FreeBSD" and command_peak and type(unavailable) is int and matched + unavailable == total):
+            return False
+        if not matched:
+            return medians == (None, None) and pair["median_rust_over_c"] is None and pair.get("ratio_trials") == 0
+    return all(number(value, signed=IDLE_MEMORY_CHANGE in path) and (not command_peak or value > 0)
+               for value in medians)
+
+
 def primary_problem(report, comparison):
     # A missing host must not downgrade a POSIX measurement to time-only.
     # Hyperfine's Windows export has CPU, but no native command peak RSS.
@@ -345,15 +362,8 @@ def primary_problem(report, comparison):
     planned = at(report, ("settings", "trials"))
     if planned is not None and (type(planned) is not int or planned < 1):
         return "Invalid planned trial count"
-    missing = []
-    for path in expected:
-        pair = mapping(at(comparison, path))
-        matched, total = pair.get("matched_trials"), pair.get("total_trials")
-        if (not PAIR_FIELDS <= pair.keys() or type(matched) is not int or type(total) is not int
-                or matched != total or total < 1 or (planned is not None and total != planned)
-                or not all(number(pair.get(f"{side}_median"), signed=IDLE_MEMORY_CHANGE in path)
-                           for side in ("c", "rust"))):
-            missing.append(".".join(path))
+    missing = [".".join(path) for path in expected
+               if not primary_pair_complete(mapping(at(comparison, path)), path, system, planned)]
     if missing:
         shown = ", ".join(missing[:4])
         return f"Missing matched primary metrics: {shown}" + (f" (+{len(missing) - 4} more)" if len(missing) > 4 else "")
@@ -558,6 +568,9 @@ def scope_notes(name, report, paths):
         yield "Command RSS summarizes the per-invocation high-water marks within each trial."
     if any("peak_resident_bytes" in path for path in paths):
         yield "Command peak RSS is the native exit high-water mark, separate from the service group sweeps."
+    if at(report, ("host", "system")) == "FreeBSD" and any(
+            path[-1] in ("peak_resident_bytes", "peak_resident_bytes_max") for path in paths):
+        yield "FreeBSD command RSS excludes trials with a zero high-water mark; coverage counts only matched peaks."
     if at(report, ("host", "system")) == "Linux" and any(
             path[-1] in ("cpu_seconds_mean", "peak_resident_bytes", "peak_resident_bytes_max") for path in paths):
         yield ("Linux wait4 CPU can include descendants the command waited for. "
@@ -643,8 +656,11 @@ def result_sections(name, report, *, require_primary=False):
     if isinstance(report.get("profile"), str) and report["profile"].strip():
         name = report["profile"]
     verified = report.get("inputs_verified") is True and FAILURE_FIELDS.isdisjoint(report)
+    if verified and report.get("status") == "blocked" and "families" not in report:
+        yield Section(name, problem=f"Upstream blocker: {report.get('blocker', 'unknown')}")
+        return
     passed = report.get("status") == "passed"
-    partial = report.get("status") == "failed" and "families" in report
+    partial = report.get("status") in ("failed", "blocked") and "families" in report
     if not verified or not (passed or partial):
         yield Section(name, problem="Workload did not pass")
         return
@@ -672,6 +688,8 @@ def result_sections(name, report, *, require_primary=False):
             title = f"{case} / {family}"
             if not isinstance(section, dict):
                 result = Section(title, problem="No address family result")
+            elif section.get("status") == "blocked" and FAILURE_FIELDS.isdisjoint(section):
+                result = Section(title, problem=f"Upstream blocker: {section.get('blocker', 'unknown')}")
             elif (section.get("status", "passed" if passed else None) != "passed"
                   or not FAILURE_FIELDS.isdisjoint(section)):
                 result = Section(title, problem="Workload did not pass")

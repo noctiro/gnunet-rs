@@ -101,6 +101,22 @@ class SuiteExecution(unittest.TestCase):
         self.assertIn("ecc-1: No result file", report)
         self.assertIn("ecc-1024: No result file", report)
 
+    def test_failed_suite_still_checks_primary_metrics_and_lists_missing_cases(self):
+        args = arguments("ecc", "cli")
+        with TemporaryDirectory() as scratch:
+            args.output = Path(scratch)
+            first = args.output / "ecc-1"
+            first.mkdir()
+            (first / "result.json").write_text(
+                '{"schema":1,"status":"passed","inputs_verified":true,"comparison":'
+                '{"p95_ns":{"c_median":1000,"rust_median":2000,"median_rust_over_c":2}}}',
+                encoding="utf-8")
+            with patch("run_suite.run_job", return_value=False):
+                self.assertFalse(run_and_summarize(args))
+            report = (args.output / "summary.md").read_text(encoding="utf-8")
+        self.assertIn("Unknown measurement host", report)
+        self.assertIn("ecc-1024: No result file", report)
+
 
 if __name__ == "__main__":
     unittest.main()

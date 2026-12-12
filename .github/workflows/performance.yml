@@ -160,6 +160,7 @@ jobs:
         run: sudo apt-get install --no-install-recommends -y valgrind
       - name: Run the selected performance suite
         if: ${{ !cancelled() && steps.reference.outcome == 'success' }}
+        timeout-minutes: ${{ matrix.suite_minutes }}
         env:
           C_REFERENCE_RECEIPT: ${{ steps.reference.outputs.receipt }}
           PERFORMANCE_JOB: ${{ toJSON(matrix) }}

@@ -15,13 +15,15 @@ import peer_workload
 
 class PeerRunTest(unittest.TestCase):
     def record(self, *, bad_family=4, error=None, verification_error=None, cleanup_error=False, transport="tcp",
-               heap=False, pairing="homogeneous", bad_pair="rust", trials=1):
+               heap=False, pairing="homogeneous", bad_pair="rust", trials=1, blocked=False):
         attempts = []
 
         def trial(output, row, deployment, family, _args, _reference, _rust, _driver, valgrind):
             sender, receiver = deployment
             side = sender if pairing == "homogeneous" else f"{sender}_to_{receiver}"
             attempts.append((family, sender, receiver))
+            if blocked and side == "c":
+                row.update(blocker=peer.MONITOR_BLOCKER, blocked_actors=["sender-peerstore"])
             if family == bad_family and side == bad_pair and error is not None:
                 if cleanup_error:
                     row["cleanup_errors"] = ["actor could not be retired"]
@@ -62,6 +64,17 @@ class PeerRunTest(unittest.TestCase):
             result = json.loads((output / "result.json").read_text(encoding="utf-8"))
         inputs.verify.assert_called_once_with()
         return status, result, attempts
+
+    def test_blocker_stops_repetition_but_not_other_backends_or_failures(self):
+        status, report, attempts = self.record(blocked=True, trials=3)
+        self.assertEqual(status, 1)
+        self.assertEqual(report["status"], "blocked")
+        self.assertEqual(report["blocker"], peer.MONITOR_BLOCKER)
+        self.assertEqual(len(attempts), 4)
+        self.assertTrue(all("comparison" not in row for row in report["families"].values()))
+        _, report, _ = self.record(blocked=True, error=TimeoutError("no ACK"))
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(report["families"]["ipv4"]["failure"], "TimeoutError: no ACK")
 
     def test_family_failure_keeps_verified_sibling_and_fails_run(self):
         for family, sibling in ((4, 6), (6, 4)):
@@ -207,7 +220,12 @@ class PeerRunTest(unittest.TestCase):
 
 
 class PeerConnectionPhaseTest(unittest.TestCase):
-    def exercise(self, transport, *, changed=False, profile_heap=False, paced_completed=None,
+    def test_probe_watchdog_covers_all_bounded_phases(self):
+        self.assertEqual(peer.ProbeBudget.for_timeout(300), peer.ProbeBudget(30, 90, 300))
+        self.assertEqual(peer.ProbeBudget.for_timeout(300).watchdog, 420)
+        self.assertEqual(peer.ProbeBudget.for_timeout(5).watchdog, 15)
+
+    def exercise(self, transport, *, changed=False, profile_heap=False, paced_completed=None, observation=None,
                  echo=b"ECHOED 12 receiver_cpu_ns=19\n"):
         tcp = transport is peer.Transport.TCP
         clock = 0
@@ -280,7 +298,9 @@ class PeerConnectionPhaseTest(unittest.TestCase):
         harness = Mock()
         bindings = {role: {"pid": port, "inode": port + 1, "address": f"127.0.0.1:{port}"}
                     for role, port in zip(peer.ROLES, (1000, 2000), strict=True)}
-        row = {} if tcp else {"udp_bindings_at_ready": bindings}
+        row = {} if observation is None else observation
+        if not tcp:
+            row["udp_bindings_at_ready"] = bindings
         after = bindings if not changed else bindings | {"sender": {"inode": 1234}}
         with (patch.object(peer_workload, "open_gate", side_effect=(1, 2)),
               patch.object(peer_workload, "Transcript", side_effect=(sender, receiver)),
@@ -307,6 +327,7 @@ class PeerConnectionPhaseTest(unittest.TestCase):
 
     def test_tcp_connection_time_excludes_group_sweeps_and_warmup(self):
         row = self.exercise(peer.Transport.TCP)
+        self.assertNotIn("pending_phase", row)
         self.assertEqual(row["connect_to_core_ns"], 50)
         self.assertEqual(row["connection_resources"], {"phase": "connection", "endpoint_pss": False})
         self.assertEqual(row["traffic_resources"], {"phase": "traffic", "endpoint_pss": True})
@@ -339,8 +360,10 @@ class PeerConnectionPhaseTest(unittest.TestCase):
     def test_incomplete_receiver_receipt_cannot_qualify_trial(self):
         for echo in (b"ECHOED 11 receiver_cpu_ns=19\n", b"ECHOED 12\n",
                      b"ECHOED 12 receiver_cpu_ns=18446744073709551616\n"):
+            row = {}
             with self.subTest(echo=echo), self.assertRaisesRegex(ValueError, "CORE receiver did not report"):
-                self.exercise(peer.Transport.TCP, echo=echo)
+                self.exercise(peer.Transport.TCP, echo=echo, observation=row)
+            self.assertEqual(row["pending_phase"], "receiver-receipt")
 
     def test_paced_receiver_validates_completed_not_offered_and_zero_retains_resources(self):
         for transport in peer.Transport:

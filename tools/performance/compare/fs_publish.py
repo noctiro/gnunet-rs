@@ -116,7 +116,7 @@ def backend(output, runtime, row, actors, source, side, args):
         def start(suffix):
             owners = {}
             for name, role, endpoint, env in services:
-                owner = harness.start(name + suffix, [programs[role], *options], env=env)
+                owner = harness.start(name + suffix, [programs[role], *options], env=env, cwd=runtime)
                 harness.ready(owner, endpoint, verify_owner=platform.system() == "Linux", capture=False,
                               interval=STARTUP_RETRY_SECONDS)
                 owners[name] = owner

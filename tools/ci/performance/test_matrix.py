@@ -30,6 +30,15 @@ def selections(workload):
 
 
 class Workloads(unittest.TestCase):
+    def test_darwin_build_and_ipc_budgets_do_not_extend_other_jobs(self):
+        for job in matrix("all")["include"]:
+            self.assertEqual(job["timeout_minutes"] - job["suite_minutes"], 15)
+            if job["suite"] in ("fs", "ipc", "cli"):
+                budgets = {"ipc": 90, "fs": 120} if job["target"].endswith("darwin") else {}
+                self.assertEqual(job["suite_minutes"], budgets.get(job["suite"], 45))
+            elif job["suite"] == "peers":
+                self.assertEqual(job["suite_minutes"], 90 * len(TRANSPORTS))
+
     def test_all_covers_every_individually_selectable_case(self):
         all_cases = selections("all")
         self.assertEqual(all_cases, set.union(*(selections(name) for name in WORKLOADS if name != "all")))

@@ -2,6 +2,7 @@
 import math
 from statistics import median
 
+from command_resources import FREEBSD_ZERO_RSS
 from group_resources import GROUP_COMPLETE_SWEEP_METRICS, GROUP_METRICS, GROUP_PEAK_METRICS, MEMORY_METRICS, READINESS_METRICS
 from resources import CPU_METRICS
 
@@ -172,9 +173,21 @@ def ipc_load_comparison(trials, phase, *, metrics=LOAD_METRICS, primary_actor=No
     return result
 
 
+def command_peak(trials, metric):
+    result = paired(*([trial[side][metric] for trial in trials] for side in ("c", "rust")))
+    unavailable = 0
+    for trial in trials:
+        missing = [trial[side] for side in ("c", "rust") if trial[side][metric] is None]
+        if missing and all(row.get("rss_unavailable") == FREEBSD_ZERO_RSS for row in missing):
+            unavailable += 1
+    if unavailable:
+        result["freebsd_zero_rss_trials"] = unavailable
+    return result
+
+
 def command_comparison(trials):
     """Summarize Hyperfine command measurements across matched trials."""
-    return {
+    return {"peak_resident_bytes_max": command_peak(trials, "peak_resident_bytes_max")} | {
         metric: paired(*([value(trial[side]) for trial in trials] for side in ("c", "rust")))
         for metric, value in {
             "wall_seconds_median": lambda row: row["wall_seconds"]["median"],
@@ -182,7 +195,6 @@ def command_comparison(trials):
             "cpu_user_seconds": lambda row: row["cpu_seconds_mean"].get("user"),
             "cpu_system_seconds": lambda row: row["cpu_seconds_mean"].get("system"),
             "peak_resident_bytes_median": lambda row: row["peak_resident_bytes_median"],
-            "peak_resident_bytes_max": lambda row: row["peak_resident_bytes_max"],
         }.items()
     }
 
@@ -204,12 +216,14 @@ def transfer_comparison(trials, key):
     def transfer(row):
         return row[key]
 
+    commands = [{side: transfer(row)["command_resources"] for side, row in trial["backends"].items()}
+                for trial in trials]
+    usage = command_peak(commands, "peak_resident_bytes")
+    cpu = {metric: comparison(trials, lambda row: transfer(row)["command_resources"][metric])
+           for metric in ("cpu_user_seconds", "cpu_system_seconds", "cpu_total_seconds")}
     return {
         **{metric: comparison(trials, lambda row: transfer(row)[metric])
            for metric in ("elapsed_ns", "verified_payload_bytes_per_second")},
-        "command_resources": {
-            metric: comparison(trials, lambda row: transfer(row)["command_resources"][metric])
-            for metric in ("cpu_user_seconds", "cpu_system_seconds", "cpu_total_seconds", "peak_resident_bytes")
-        },
+        "command_resources": {**cpu, "peak_resident_bytes": usage},
         "resources": group_comparison(trials, lambda row: transfer(row)["resources"]),
     }

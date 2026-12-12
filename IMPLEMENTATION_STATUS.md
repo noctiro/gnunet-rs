@@ -204,8 +204,11 @@ Open behavior gaps and blockers against the
 - **PEERSTORE monitor disconnect (upstream C).** The `v0.29.1` service can
   crash while releasing the last monitor. Rust-to-C reads after monitor
   closure, clean restart and mixed TCP/UDP shutdown in both dialing directions
-  require a fixed official C release. Requalify all three comparisons after
-  updating the pin to a version with corrected monitor-list traversal.
+  require a fixed official C release. This also affects performance runs
+  with the shared C dependency for either local CADET backend and with C
+  senders or receivers in homogeneous and mixed TCP/UDP deployments. Rerun
+  the affected comparisons after pinning an official release with corrected
+  monitor-list traversal; require normal shutdown on both sides.
   [C disconnect handling](https://git.gnunet.org/gnunet/gnunet/file/src/service/peerstore/gnunet-service-peerstore.c.html#l1208)
 - **NAMESTORE apex nicknames (upstream C).** C drops ordinary apex NICK records
   before persistence and from apex reads. Supplemental copies at other labels

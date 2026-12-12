@@ -61,9 +61,12 @@ class GnsLocalTests(unittest.TestCase):
                 self.assertEqual(call.kwargs["output"], output / f"hyperfine-{kind.lower()}.json")
                 stdout = output / "answer"
                 stdout.write_bytes(value)
-                self.assertTrue(accepts(stdout))
+                self.assertTrue(all(check(stdout) for check in accepts.values()))
+                stdout.write_bytes(b"|\rResolving... /\rResolving... " + value)
+                self.assertTrue(accepts["c"](stdout))
+                self.assertFalse(accepts["rust"](stdout))
                 stdout.write_bytes(value + value)
-                self.assertFalse(accepts(stdout))
+                self.assertFalse(any(check(stdout) for check in accepts.values()))
 
     def test_delegated_profile_has_fixed_fixture_and_both_child_key_types(self):
         required = ["--reference", "reference.json", "--rust-build-dir", "build", "--output", "results"]

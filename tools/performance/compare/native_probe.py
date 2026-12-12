@@ -85,8 +85,9 @@ def result(line, *, operations, window, payload_bytes, pace=None):
 class Transcript:
     """Read complete records, including a final record flushed before exit."""
 
-    def __init__(self, owner):
+    def __init__(self, owner, *, companion=None):
         self.owner = owner
+        self.companion = companion
         self.offset = 0
 
     def _read(self, stream, size):
@@ -109,6 +110,9 @@ class Transcript:
                     if (line := self._read(stream, size)) is not None:
                         return line
                     raise ValueError(f"{name} exited before its next record (status {code})")
+                if self.companion is not None and (code := self.companion["process"].poll()) is not None:
+                    other = self.companion["row"]["name"]
+                    raise ValueError(f"{other} exited while waiting for {name} (status {code})")
                 time.sleep(min(.001, remaining))
         raise TimeoutError(f"{name} transcript deadline elapsed")
 

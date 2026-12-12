@@ -1,4 +1,7 @@
 """Check that heap profiling retains normal service lifecycle and verification."""
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -211,13 +214,35 @@ class CoreLocal(unittest.TestCase):
 
 
 class CadetLocal(unittest.TestCase):
+    def test_blocked_trial_finishes_both_backends_and_checks_inputs_without_comparing(self):
+        def blocked_backend(_harness, _inputs, _args, _profile, _workload, _runtime, trial, side, row, **_):
+            self.assertEqual(trial, 0)
+            row.update(blocker=run.MONITOR_BLOCKER, blocked_actors=[f"0-{side}-peerstore-support"])
+
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "results"
+            args = run.arguments(["--profile", "cadet-local", "--reference", "ref.json", "--rust-service-build",
+                                  "actor.json", "--output", str(output), "--trials", "3"])
+            with (patch("execution.Inputs.load") as load, patch.object(run, "backend", side_effect=blocked_backend),
+                  redirect_stderr(StringIO()), redirect_stdout(StringIO())):
+                self.assertEqual(run.run(args), 1)
+            load.return_value.verify.assert_called_once_with()
+            report = json.loads((output / "result.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["status"], "blocked")
+        self.assertEqual(report["blocker"], run.MONITOR_BLOCKER)
+        self.assertNotIn("comparison", report)
+        [trial] = report["trials"]
+        self.assertEqual(set(trial["backends"]), {"c", "rust"})
+        self.assertIn({"name": "configurations-unchanged", "passed": True}, report["checks"])
+
     def test_uses_the_same_offline_c_support_stack_for_each_backend(self):
         args = run.arguments(["--profile", "cadet-local", "--reference", "ref.json", "--rust-service-build",
                               "actor.json", "--output", "results", "--payload-bytes", "32768"])
         profile = run.PROFILES[args.profile]
         roles = ("statistics", "pils", "peerstore", "core", "dht")
         actors = SimpleNamespace(programs={f"c_{role}": f"/c/{role}" for role in (*roles, "service", "identity")} |
-                                 {"rust_service": "/rust/cadet"}, reference=SimpleNamespace(environment={}))
+                                 {"rust_service": "/rust/cadet"},
+                                 reference=SimpleNamespace(environment={}, receipt={"kind": "test"}, upstream={}))
         with TemporaryDirectory(dir="/tmp") as directory:
             root = Path(directory)
             for side, primary in (("c", "/c/service"), ("rust", "/rust/cadet")):
@@ -235,6 +260,7 @@ class CadetLocal(unittest.TestCase):
 
                     driver.assert_called_once_with(bytes([0x1a]) * 32, 32768)
                     fixture = root / f"0-{side}"
+                    self.assertTrue(all(call.kwargs["cwd"] == fixture for call in harness.start.call_args_list))
                     driver.return_value.ready.assert_called_once()
                     self.assertEqual([call.args[1][0] for call in harness.start.call_args_list],
                                      [*(f"/c/{role}" for role in roles), primary])

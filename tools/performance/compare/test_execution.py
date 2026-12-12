@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 TOOLS = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(TOOLS / "reference"), str(TOOLS)]
 
-from execution import recording
+from execution import UpstreamBlocked, recording
 
 
 class RecordingTests(unittest.TestCase):
@@ -57,6 +57,13 @@ class RecordingTests(unittest.TestCase):
     def test_verified_complete_workload_passes(self):
         report = self.record()
         self.assertEqual(report, {"status": "passed", "inputs_verified": True})
+
+    def test_blocked_workload_never_passes_and_cannot_hide_changed_inputs(self):
+        error = UpstreamBlocked("known-exit")
+        report = self.record(workload_error=error)
+        self.assertEqual(report, {"status": "blocked", "inputs_verified": True, "blocker": "known-exit"})
+        report = self.record(workload_error=error, input_error=ValueError("changed"))
+        self.assertEqual(report, {"status": "failed", "input_failure": "ValueError: changed"})
 
     def test_reports_workload_and_input_errors_independently(self):
         errors = StringIO()

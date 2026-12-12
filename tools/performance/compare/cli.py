@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 import json
 import math
 import os
+import platform
 from pathlib import Path
 import re
 import shlex
 from statistics import mean, median
 from typing import NamedTuple, TYPE_CHECKING
+
+from command_resources import FREEBSD_ZERO_RSS
 
 if TYPE_CHECKING:
     from daemon_compare.processes import Harness
@@ -58,14 +61,16 @@ def _quantity(measurement, metric, unit):
 
 
 def _resident_peaks(samples, runs):
-    if any(value == 0 for value in samples):
-        raise ValueError("Hyperfine did not report a positive command peak RSS")
     if any(value != int(value) for value in samples):
         raise ValueError("Hyperfine reported a fractional peak RSS in bytes")
+    if 0 in samples:
+        if platform.system() == "FreeBSD" and len(samples) == runs:
+            return None, None, FREEBSD_ZERO_RSS
+        raise ValueError("Hyperfine did not report a positive command peak RSS")
     if len(samples) != runs:
-        return None, None
+        return None, None, None
     peaks = list(map(int, samples))
-    return median(peaks), max(peaks)
+    return median(peaks), max(peaks), None
 
 
 def _measurements(row, runs):
@@ -100,7 +105,7 @@ def _report(raw, pairs, runs):
             raise ValueError(f"unexpected Hyperfine command for {label}")
         if row.get("environment", {}) != command.environment:
             raise ValueError(f"unexpected Hyperfine environment for {label}")
-        wall, cpu, (median_peak, max_peak) = _measurements(row, runs)
+        wall, cpu, (median_peak, max_peak, unavailable) = _measurements(row, runs)
         result[label] = {
             "wall_seconds": {"mean": mean(wall), "median": _number(median(wall), WALL),
                              "min": min(wall), "max": max(wall)},
@@ -108,6 +113,8 @@ def _report(raw, pairs, runs):
             "peak_resident_bytes_median": median_peak,
             "peak_resident_bytes_max": max_peak,
         }
+        if unavailable:
+            result[label]["rss_unavailable"] = unavailable
     return result
 
 
@@ -167,10 +174,11 @@ def measure(harness: Harness, executable: Path, pairs: dict[str, Command], verif
         raise ValueError("Hyperfine 2.x is required for direct per-command environments")
 
     def verify(phase):
-        for index, (argv, environment) in enumerate(pairs.values(), 1):
+        for index, (label, (argv, environment)) in enumerate(pairs.items(), 1):
             name = f"hyperfine-{phase}-{index}"
             logs = harness.command_logs(name, argv, timeout=timeout, env=harness.env | environment, stdin=stdin)
-            harness.check(name + "-stdout", verify_stdout(logs.stdout))
+            verify_output = verify_stdout[label] if isinstance(verify_stdout, Mapping) else verify_stdout
+            harness.check(name + "-stdout", verify_output(logs.stdout))
             if on_verified_stdout is not None:
                 on_verified_stdout(logs.stdout)
 

@@ -6,7 +6,7 @@ from unittest.mock import call, patch
 
 from group_resources import GroupSampler
 from native_resources import PAGE_FAULT_FIELDS, Reason
-from reporting import GROUP_METRICS, command_comparison, group_comparison, lifecycle_comparison, paired
+from reporting import GROUP_METRICS, command_comparison, command_peak, group_comparison, lifecycle_comparison, paired
 from test_resources import observation
 
 
@@ -232,6 +232,17 @@ class ComparisonTests(unittest.TestCase):
                 self.assertEqual(result["cpu_user_seconds"]["matched_trials"], 3)
                 self.assertEqual(result["cpu_system_seconds"]["matched_trials"], 3)
                 self.assertEqual(result["cpu_total_seconds"]["ratio_trials"], 3)
+
+    def test_only_fully_explained_missing_peaks_are_counted_once_per_trial(self):
+        observed = {"peak": 1024}
+        missing = {"peak": None}
+        zero = {"peak": None, "rss_unavailable": "freebsd-zero-ru_maxrss"}
+        trials = [{"c": first, "rust": second} for first, second in
+                  ((observed, observed), (zero, zero), (zero, observed), (zero, missing))]
+        result = command_peak(trials, "peak")
+        self.assertEqual(result["freebsd_zero_rss_trials"], 2)
+        self.assertEqual(result["matched_trials"], 1)
+        self.assertEqual(result["paired_rust_over_c"], [1, None, None, None])
 
     def test_command_comparison_keeps_user_and_system_cpu(self):
         def command(user, system):

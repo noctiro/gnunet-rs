@@ -17,7 +17,9 @@ ARM_WORKLOADS = ("arm-lifecycle", "arm-on-demand")
 RESOLVER_REPORTS = ("resolver", "resolver-dns")
 WORKLOADS = ("all", "ipc", "ipc-allocations", "nat", *ARM_WORKLOADS, *CLI_WORKLOADS, *FS_WORKLOADS, *GNS_WORKLOADS, *DHT_WORKLOADS,
              *PEER_WORKLOADS)
-HOST_JOB_MINUTES = 45
+HOST_SUITE_MINUTES = 45
+DARWIN_SUITE_MINUTES = {"ipc": 90, "fs": 120}
+SETUP_AND_UPLOAD_MINUTES = 15
 
 
 @dataclass(frozen=True)
@@ -88,12 +90,13 @@ def matrix(workload, desktop_matrix):
     linux = require_host("Linux", "x86_64")
     jobs = []
 
-    def add_job(host, job, timeout_minutes=HOST_JOB_MINUTES):
+    def add_job(host, job, timeout_minutes=HOST_SUITE_MINUTES):
         profile = {key: host[key] for key in ("name", "runner", "target")}
-        jobs.append({**profile, **job, "timeout_minutes": timeout_minutes})
+        jobs.append({**profile, **job, "suite_minutes": timeout_minutes,
+                     "timeout_minutes": timeout_minutes + SETUP_AND_UPLOAD_MINUTES})
 
     def add(suite, scope, reports, reference_options, *, host=linux, native=True, heap=False,
-            timeout_minutes=HOST_JOB_MINUTES, **features):
+            timeout_minutes=HOST_SUITE_MINUTES, **features):
         add_job(host, {"suite": suite, "scope": scope, "reports": " ".join(reports),
                        "reference_options": " ".join(reference_options), "native": native, "heap": heap, **features},
                 timeout_minutes)
@@ -109,9 +112,10 @@ def matrix(workload, desktop_matrix):
     if workload == "nat":
         add("ipc", "nat", NAT_REPORTS, NAT_REFERENCE_OPTIONS, native=False, hyperfine=False, nat=True)
     for host in hosts:
+        budgets = DARWIN_SUITE_MINUTES if host["system"] == "Darwin" else {}
         for plan in portable_suites(workload, heap=host == linux):
             if plan.suite != "ipc" or host != linux:
-                add_job(host, plan.job())
+                add_job(host, plan.job(), budgets.get(plan.suite, HOST_SUITE_MINUTES))
     if workload in ("all", *ARM_WORKLOADS):
         selected = ARM_WORKLOADS if workload == "all" else (workload,)
         add("arm", "arm", selected, ("--with-arm",), hyperfine="arm-lifecycle" in selected)
@@ -126,7 +130,7 @@ def matrix(workload, desktop_matrix):
         add("peers", "peers", (case.report(transport) for transport, case in selected),
             (f"--with-peer-{transport}" for transport in transports),
             native=any(not case.heap for _, case in selected), heap=any(case.heap for _, case in selected),
-            timeout_minutes=HOST_JOB_MINUTES * len(transports))
+            timeout_minutes=90 * len(transports))
     if not jobs:
         raise ValueError(f"unknown performance workload: {workload}")
     return {"include": jobs}

@@ -15,6 +15,21 @@ from fs_publish import Harness
 
 
 class CommandResourcesTests(unittest.TestCase):
+    def test_only_freebsd_can_report_an_unobserved_zero_peak(self):
+        usage = SimpleNamespace(ru_utime=.1, ru_stime=.2, ru_maxrss=0)
+        for system in ("FreeBSD", "Darwin", "Linux"):
+            process = SimpleNamespace(pid=42, returncode=None)
+            with (self.subTest(system=system),
+                  patch.object(command_resources.os, "uname", return_value=SimpleNamespace(sysname=system)),
+                  patch.object(command_resources.os, "wait4", return_value=(42, 0, usage))):
+                if system == "FreeBSD":
+                    observed = command_resources.wait_resources(process, 0).metrics()
+                    self.assertIsNone(observed["peak_resident_bytes"])
+                    self.assertEqual(observed["rss_unavailable"], command_resources.FREEBSD_ZERO_RSS)
+                else:
+                    with self.assertRaisesRegex(ValueError, "positive command peak"):
+                        command_resources.wait_resources(process, 0)
+
     def test_wait4_normalizes_native_units(self):
         for system, expected in (("Darwin", 123), ("Linux", 123 * 1024), ("FreeBSD", 123 * 1024)):
             process = SimpleNamespace(pid=42, returncode=None)
@@ -75,7 +90,10 @@ class CommandResourcesTests(unittest.TestCase):
                                             command_resources.wait_resources(*args)))
             self.assertEqual(logs.stdout.read_bytes(), b"done\n")
             self.assertEqual(harness.commands[0]["exit_code"], 7)
-            self.assertGreater(observations[0].peak_resident_bytes, 0)
+            if observations[0].peak_resident_bytes is None:
+                self.assertEqual(os.uname().sysname, "FreeBSD")
+            else:
+                self.assertGreater(observations[0].peak_resident_bytes, 0)
 
     @unittest.skipUnless(hasattr(os, "wait4"), "requires wait4")
     def test_harness_reaps_live_child_at_resource_observation_timeout(self):

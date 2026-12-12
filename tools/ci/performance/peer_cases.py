@@ -22,21 +22,24 @@ class Case:
     operations: int
     extra: tuple[str, ...] = ()
     heap: bool = False
+    offer_rate: int | None = None
 
     def report(self, transport):
         return f"peer-{transport}-{self.name}"
 
-    def options(self):
+    def options(self, transport):
+        timeout = 300 if self.heap or (transport == "udp" and self.offer_rate is None) else 150
+        pace = () if self.offer_rate is None else (
+            "--offer-rate", str(self.offer_rate), "--ack-deadline-ms", "25", "--drain-timeout-ms", "10000")
         return ("--payload-bytes", str(self.payload_bytes), "--window", str(self.window),
-                "--operations", str(self.operations), *self.extra)
+                "--operations", str(self.operations), "--timeout", str(timeout), *pace, *self.extra)
 
 
 LATENCY = Case("latency", 64, 1, 2_000)
 THROUGHPUT = {"tcp": Case("throughput", 8192, 16, 12_000), "udp": Case("throughput", 512, 8, 6_000)}
 # Hold the payload, outstanding work and offer window constant across rates and transports.
 PACED_SECONDS = 8
-PACED = tuple(Case(f"paced-{rate}", 512, 16, PACED_SECONDS * rate,
-                   ("--offer-rate", str(rate), "--ack-deadline-ms", "25"))
+PACED = tuple(Case(f"paced-{rate}", 512, 16, PACED_SECONDS * rate, offer_rate=rate)
               for rate in (500, 2_000, 8_000))
 MIXED = Case("mixed", 512, 8, 6_000, ("--pairing", "mixed", "--trials", "2"))
 
@@ -52,7 +55,7 @@ def cases(workload, transport):
         groups.append(MIXED)
     if workload in ("all", "peer-allocations"):
         groups.append(Case("allocations", throughput.payload_bytes, throughput.window, 512,
-                           ("--trials", "2", "--warmup", "64", "--timeout", "150"), heap=True))
+                           ("--trials", "2", "--warmup", "64"), heap=True))
     return tuple(groups)
 
 
@@ -81,7 +84,7 @@ def compare(args):
             return 1
         passed = len(runnable) == len(selected)
         for transport, case in runnable:
-            options = case.options() + (("--valgrind", args.valgrind) if case.heap else ())
+            options = case.options(transport) + (("--valgrind", args.valgrind) if case.heap else ())
             passed &= run(COMPARE / "peer.py", "--reference", args.reference, "--c-driver-build", driver,
                           "--transport", transport, "--family", "both", "--rust-node-build", args.rust_node_build,
                           "--rust-hello-build", args.rust_hello_build, "--output", args.output / case.report(transport),

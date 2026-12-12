@@ -4,6 +4,7 @@ import json
 import signal
 import sys
 
+from daemon_compare.cases import UpstreamBlocked
 from inputs import Inputs
 
 
@@ -21,10 +22,11 @@ def recording(output, report, *, complete=None, on_success=None):
     """
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     report["status"] = "failed"
-    for field in ("failure", "input_failure", "inputs_verified"):
+    for field in ("failure", "input_failure", "inputs_verified", "blocker"):
         report.pop(field, None)
     inputs = None
     completed = False
+    blocker = None
 
     def bind(reference, profile, **selection):
         nonlocal inputs
@@ -38,6 +40,9 @@ def recording(output, report, *, complete=None, on_success=None):
     try:
         yield bind
         completed = complete is None or bool(complete())
+    except UpstreamBlocked as error:
+        blocker = str(error)
+        print(f"{output.name}: upstream blocker: {blocker}", file=sys.stderr)
     except (Exception, KeyboardInterrupt) as error:
         report["failure"] = failure_message(error)
         print(f"{output.name}: {report['failure']}", file=sys.stderr)
@@ -53,7 +58,9 @@ def recording(output, report, *, complete=None, on_success=None):
                 print(f"{output.name}: input verification: {report['input_failure']}", file=sys.stderr)
             else:
                 report["inputs_verified"] = True
-                if completed:
+                if blocker:
+                    report.update(status="blocked", blocker=blocker)
+                elif completed:
                     try:
                         if on_success is not None:
                             on_success()

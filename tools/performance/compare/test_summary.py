@@ -390,6 +390,17 @@ class SummaryTests(unittest.TestCase):
                 self.assertIn("Missing matched primary metrics: peak_resident_bytes_max", text)
                 self.assertIn("Maximum command peak RSS", text)
 
+    def test_only_explicit_freebsd_zero_peaks_can_account_for_unmatched_trials(self):
+        comparison = {key: matched() for key in ("wall_seconds_median", "cpu_seconds_mean")}
+        comparison["peak_resident_bytes_max"] = matched(None, None, None) | {
+            "matched_trials": 0, "freebsd_zero_rss_trials": 3}
+        with tempfile.TemporaryDirectory() as tmp:
+            for system, expected in (("FreeBSD", 0), ("Linux", 1), ("Darwin", 1)):
+                output = result(Path(tmp), system, host={"system": system}, comparison=comparison)
+                code, text = summarize("--require-primary-metrics", output)
+                self.assertEqual(code, expected)
+                self.assertIn("Maximum command peak RSS (MiB) | — | — | — | 0/3", text)
+
     def test_strict_hyperfine_requires_rss_only_on_supported_hosts(self):
         comparison = {"wall_seconds_median": matched(), "cpu_seconds_mean": matched()}
         with tempfile.TemporaryDirectory() as tmp:
@@ -684,6 +695,20 @@ class SummaryTests(unittest.TestCase):
         self.assertIn("(8,192 B, window 16) / ipv6 | Traffic · Verified payload rate (MiB/s) | 1 | 2 | 2×", text)
         self.assertIn("C: statistics, tcp; Rust: gnunet-node (IPC services: statistics, core)", text)
         self.assertEqual(text.count("Group lifecycle, CPU and memory reflect these deployed node configurations."), 1)
+
+    def test_blocked_services_and_families_never_yield_comparisons_or_pass_strict_checks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            blocked = {"status": "blocked", "blocker": "peerstore-c-monitor-disconnect",
+                       "comparison": {"p95_ns": matched(1000, 2000)}}
+            service = result(root, "cadet", **blocked)
+            peer = result(root, "tcp", status="failed", families={"ipv4": blocked, "ipv6": {"status": "failed"}})
+            for output in (service, peer):
+                code, text = summarize("--require-primary-metrics", output)
+                self.assertEqual(code, 1)
+                self.assertIn("Upstream blocker: peerstore-c-monitor-disconnect", text)
+                self.assertNotIn("p95 latency", text)
+            self.assertIn("tcp / ipv6: Workload did not pass", text)
 
     def test_partial_peer_report_requires_verified_inputs_and_explicit_family_success(self):
         with tempfile.TemporaryDirectory() as tmp:
