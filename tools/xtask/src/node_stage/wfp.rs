@@ -201,17 +201,6 @@ fn inf_file(file: &mut File, architecture: &Architecture, bytes: u64) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        path::PathBuf,
-        time::{SystemTime, UNIX_EPOCH},
-    };
-
-    struct Scratch(PathBuf);
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _removed = fs::remove_dir_all(&self.0);
-        }
-    }
 
     fn field(tag: u8, body: &[u8]) -> Vec<u8> {
         let mut bytes = vec![tag, body.len() as u8];
@@ -269,12 +258,8 @@ mod tests {
 
     #[test]
     fn wfp_staging_matches_target_and_preserves_package_bytes() -> Result<()> {
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let scratch = Scratch(
-            std::env::temp_dir().join(format!("gn-wfp-stage-{}-{stamp}", std::process::id())),
-        );
-        fs::create_dir(&scratch.0)?;
-        let source = scratch.0.join("source");
+        let scratch = gnunet_test_fixtures::private_directory()?;
+        let source = scratch.path().join("source");
         fs::create_dir(&source)?;
         let files = [
             (DRIVER, image_fixture()),
@@ -289,7 +274,7 @@ mod tests {
         if Package::open(&source, &wrong).is_ok() {
             return Err("staging accepted a driver for another architecture".into());
         }
-        let output = scratch.0.join("prefix");
+        let output = scratch.path().join("prefix");
         Package::open(&source, &target)?.stage(&output)?;
         for (name, bytes) in files {
             if fs::read(output.join(STAGED).join(name))? != bytes {

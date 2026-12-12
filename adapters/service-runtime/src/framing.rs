@@ -409,6 +409,14 @@ impl<Origin: Copy, Ahead> Framed<Origin, Ahead> {
             rx.reader.recycle_body_frame(frame);
         }
     }
+    /// Offer a detached payload without interpreting it as a wire frame.
+    /// At an empty read boundary the transfer slot can keep its erased backing,
+    /// including hidden prefix and spare capacity, within the receive limit.
+    pub fn recycle_payload(&mut self, payload: OwnedFrame) {
+        if let Some(rx) = &mut self.rx {
+            rx.reader.recycle_payload(payload);
+        }
+    }
     /// Move a complete, separately allocated large frame to a new owner. This
     /// resets the read cursor without copying or acknowledging the frame. A
     /// partial, small or cached frame stays on this connection and returns `None`.
@@ -500,7 +508,7 @@ impl<Origin: Copy, Ahead> Framed<Origin, Ahead> {
     /// Poll one original frame write; return exact native progress before the
     /// domain processes further service input. No credit or delivery is inferred.
     pub fn poll_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<WriteProgress<Origin>>> {
-        self.poll_tagged(cx, None)
+        self.poll_write_with_spares(cx, [])
     }
 
     /// Poll one original frame write, recovering compatible storage into `spare`
@@ -511,18 +519,20 @@ impl<Origin: Copy, Ahead> Framed<Origin, Ahead> {
         cx: &mut Context<'_>,
         spare: &mut FixedFrameSpare,
     ) -> Poll<io::Result<WriteProgress<Origin>>> {
-        self.poll_tagged(cx, Some(spare))
+        self.poll_write_with_spares(cx, [spare])
     }
 
-    fn poll_tagged(
+    /// Write one frame and offer its completed storage to the first empty
+    /// matching spare. Partial writes keep the backing and operation identity.
+    pub fn poll_write_with_spares<'a>(
         &mut self,
         cx: &mut Context<'_>,
-        spare: Option<&mut FixedFrameSpare>,
+        spares: impl IntoIterator<Item = &'a mut FixedFrameSpare>,
     ) -> Poll<io::Result<WriteProgress<Origin>>> {
         let Some(connection) = self.rx.as_ref().map(|rx| rx.reader.connection()) else {
             return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
         };
-        self.tx.poll_tagged(connection, cx, spare)
+        self.tx.poll_tagged(connection, cx, spares)
     }
     /// Finish this original stream's write half after every admitted frame has
     /// drained. A nonempty queue returns WouldBlock without starting shutdown.

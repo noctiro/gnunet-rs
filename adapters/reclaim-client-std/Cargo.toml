@@ -15,6 +15,7 @@ zeroize = { workspace = true, features = ["alloc"] }
 tokio = { workspace = true, features = ["rt", "net", "time"] }
 
 [dev-dependencies]
+gnunet-test-fixtures.workspace = true
 gnunet-gnsrecord.workspace = true
 tokio = { workspace = true, features = ["io-util", "sync"] }
 

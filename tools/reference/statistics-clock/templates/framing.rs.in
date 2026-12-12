@@ -1,0 +1,70 @@
+pub use runtime_real::framing::{FrameReadError, ReadStep};
+use runtime_real::{connection::Connection, framing::FrameReader as NativeReader};
+use std::{
+    io,
+    task::{Context, Poll},
+};
+
+pub(crate) enum FrameReader {
+    Native(NativeReader),
+    Scripted(crate::stream::Stream),
+}
+
+impl FrameReader {
+    pub(crate) fn new(
+        stream: Connection,
+        limit: usize,
+        slice: usize,
+    ) -> Result<Self, gnunet_types::Error> {
+        NativeReader::new(stream, limit, slice).map(Self::Native)
+    }
+
+    pub(crate) fn connection(&self) -> &Self {
+        self
+    }
+
+    pub(crate) fn poll_write_ready(&self, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self {
+            Self::Native(reader) => reader.connection().poll_write_ready(context),
+            Self::Scripted(stream) => stream.poll_write_ready(context),
+        }
+    }
+
+    pub(crate) fn try_write(&self, bytes: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Native(reader) => reader.connection().try_write(bytes),
+            Self::Scripted(stream) => stream.try_write(bytes),
+        }
+    }
+
+    pub(crate) fn poll_read(
+        &mut self,
+        context: &mut Context<'_>,
+    ) -> Poll<Result<ReadStep, FrameReadError>> {
+        match self {
+            Self::Native(reader) => reader.poll_read(context),
+            Self::Scripted(_) => Poll::Pending,
+        }
+    }
+
+    pub(crate) fn frame(&self) -> Option<&[u8]> {
+        match self {
+            Self::Native(reader) => reader.frame(),
+            Self::Scripted(_) => None,
+        }
+    }
+
+    pub(crate) fn consume_frame<T>(&mut self, consume: impl FnOnce(&[u8]) -> T) -> Option<T> {
+        match self {
+            Self::Native(reader) => reader.consume_frame(consume),
+            Self::Scripted(_) => None,
+        }
+    }
+
+    pub(crate) fn trim_idle(&mut self) {
+        match self {
+            Self::Native(reader) => reader.trim_idle(),
+            Self::Scripted(_) => {}
+        }
+    }
+}

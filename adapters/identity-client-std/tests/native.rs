@@ -12,7 +12,6 @@ use gnunet_types::Error as Fault;
 use gnunet_wire::official::MessageHeader;
 use std::{
     error::Error,
-    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -49,22 +48,6 @@ const MOCK_B: [u8; 36] = [
     0, 1, 0, 20, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
     2, 2, 2, 2, 2,
 ];
-struct Scratch(PathBuf);
-impl Scratch {
-    fn new() -> Result<Self, Failure> {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("gic-{}-{stamp}", std::process::id()));
-        std::fs::create_dir(&path)?;
-        Ok(Self(path))
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _cleanup = std::fs::remove_dir_all(&self.0);
-    }
-}
 async fn frame(stream: &mut UnixStream) -> Result<Zeroizing<Vec<u8>>, Failure> {
     let mut header = [0; 4];
     stream.read_exact(&mut header).await?;
@@ -195,8 +178,8 @@ async fn actor(listener: UnixListener) -> Result<(), Failure> {
     Ok(())
 }
 async fn model() -> Result<(), Failure> {
-    let scratch = Scratch::new()?;
-    let path = scratch.0.join("s");
+    let scratch = gnunet_test_fixtures::private_directory()?;
+    let path = scratch.path().join("s");
     let listener = UnixListener::bind(&path)?;
     let server = tokio::spawn(actor(listener));
     let clock_control = Arc::new(FailingClock(AtomicBool::new(false)));

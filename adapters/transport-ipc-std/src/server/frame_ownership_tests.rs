@@ -289,9 +289,15 @@ fn validate_peer(
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn large_core_send_keeps_native_storage_until_admitted_then_hands_it_off()
+async fn core_send_keeps_native_storage_until_admitted_then_hands_it_off()
 -> Result<(), Box<dyn std::error::Error>> {
-    const PAYLOAD: usize = 60 * 1024;
+    for size in [1024, 60 * 1024] {
+        check_core_handoff(size).await?;
+    }
+    Ok(())
+}
+
+async fn check_core_handoff(size: usize) -> Result<(), Box<dyn std::error::Error>> {
     let mut local = Key(EddsaPrivateKey::from_seed([3; 32]));
     let mut entropy = EntropyFixture;
     let limits = Limits {
@@ -308,8 +314,8 @@ async fn large_core_send_keeps_native_storage_until_admitted_then_hands_it_off()
     let peer = validate_peer(&mut server.engine, &comm, &mut local, &mut entropy)?;
 
     // Hold a receive debt until CORE grants more credit. The ordinary TX
-    // budget now has exactly enough room for the large original.
-    let held = send(peer, MAX_MESSAGE_SIZE - PAYLOAD)?;
+    // budget now has exactly enough room for the original.
+    let held = send(peer, MAX_MESSAGE_SIZE - size)?;
     receive_request(
         &mut server.engine,
         &comm,
@@ -319,7 +325,7 @@ async fn large_core_send_keeps_native_storage_until_admitted_then_hands_it_off()
     )?;
     while server.engine.output().is_some() {}
 
-    let too_large = send(peer, PAYLOAD + 1)?;
+    let too_large = send(peer, size + 1)?;
     let io = server.clients.io_mut(index);
     read_original(io, &mut core_peer, &too_large).await?;
     let original = io.frame().ok_or(Error::NotReady)?.as_ptr();
@@ -333,7 +339,7 @@ async fn large_core_send_keeps_native_storage_until_admitted_then_hands_it_off()
     assert_eq!(io.frame().ok_or(Error::NotReady)?.as_ptr(), original);
     io.release();
 
-    let request = send(peer, PAYLOAD)?;
+    let request = send(peer, size)?;
     read_original(io, &mut core_peer, &request).await?;
     let original = io.frame().ok_or(Error::NotReady)?[CORE_PREFIX..].as_ptr();
     let mut observer = dv_bridge::NoObserver;
@@ -362,7 +368,7 @@ async fn large_core_send_keeps_native_storage_until_admitted_then_hands_it_off()
         original,
         "payload must retain the native allocation"
     );
-    assert_eq!(bytes.retained_bytes(), SEND_PREFIX + PAYLOAD);
+    assert_eq!(bytes.retained_bytes(), SEND_PREFIX + size);
 
     let Some(Output::Frame { client, bytes }) = server.engine.output() else {
         return Err(Error::NotReady.into());
@@ -377,9 +383,15 @@ async fn large_core_send_keeps_native_storage_until_admitted_then_hands_it_off()
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn large_communicator_input_moves_to_both_core_queues_and_preserves_flow_credit()
+async fn communicator_input_moves_to_both_core_queues_and_preserves_flow_credit()
 -> Result<(), Box<dyn std::error::Error>> {
-    const PAYLOAD_SIZE: usize = 60 * 1024;
+    for size in [1024, 60 * 1024] {
+        check_communicator_handoff(size).await?;
+    }
+    Ok(())
+}
+
+async fn check_communicator_handoff(size: usize) -> Result<(), Box<dyn std::error::Error>> {
     let mut local = Key(EddsaPrivateKey::from_seed([3; 32]));
     let mut entropy = EntropyFixture;
     let mut server = Server::new(
@@ -399,7 +411,7 @@ async fn large_communicator_input_moves_to_both_core_queues_and_preserves_flow_c
     }
     let peer = validate_peer(&mut server.engine, &comm, &mut local, &mut entropy)?;
 
-    // Leave two of the four aggregate receive credits for the large fanout.
+    // Leave two of the four aggregate receive credits for the fanout.
     let primer = send(peer, 4)?;
     receive_request(
         &mut server.engine,
@@ -410,7 +422,7 @@ async fn large_communicator_input_moves_to_both_core_queues_and_preserves_flow_c
     )?;
     while server.engine.output().is_some() {}
 
-    let request = send(peer, PAYLOAD_SIZE)?;
+    let request = send(peer, size)?;
     let payload = &request[CORE_PREFIX..];
     let token = [0x53; 8];
     let original = encode(incoming(peer, payload, Some(token)))?;

@@ -4,6 +4,7 @@
 mod egress;
 mod histogram;
 mod search;
+mod wakeup;
 /// Actual raw8 proof persistence, OS fencing and explicit unknown recovery.
 pub use gnunet_nse_proof_host as proof;
 /// Foreground official configuration and shared process resources.
@@ -27,7 +28,7 @@ use gnunet_pils::{
 use gnunet_pils_host::client::{self as pils, Client as PilsClient};
 use gnunet_service_runtime::{
     accepted::{AcceptState, AcceptedConnection, SocketEvent},
-    clock::{ClockSubscription, Deadline, RuntimeClock},
+    clock::{ClockSubscription, RuntimeClock},
     credentials::UnixAccess,
     framing::Budget,
     service::{Listener, PeerAddress, ServiceOptions},
@@ -41,12 +42,12 @@ use gnunet_wire::official::{
 use std::{
     future::{Future, poll_fn},
     io,
-    pin::Pin,
     sync::Arc,
     task::{Context, Poll},
 };
 use subscribers::{Event as SubscriberEvent, Subscribers};
-use tokio::time::{Instant, Sleep};
+use tokio::time::Instant;
+use wakeup::Wakeup;
 const NSE_TYPES: [u16; 1] = [official::message_type::NSE_P2P_FLOOD.value()];
 /// Explicit finite resource and CPU slices; protocol defaults remain15/1h/5ms.
 #[derive(Clone, Copy, Debug)]
@@ -294,8 +295,7 @@ pub struct Host<'a, const P: usize = 64, const S: usize = 32> {
     barrier: Option<Retirement<'a>>,
     waiting_sign: Option<SignRequest<'a>>,
     alarm: Option<Alarm<'a>>,
-    sleep: Option<Pin<Box<Deadline>>>,
-    wait: Option<Pin<Box<Sleep>>>,
+    wakeup: Wakeup,
     cursor: usize,
     yield_due: bool,
     listener_cursor: usize,
@@ -442,8 +442,7 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
             barrier,
             waiting_sign: None,
             alarm: None,
-            sleep: None,
-            wait: None,
+            wakeup: Wakeup::default(),
             cursor: 0,
             yield_due: true,
             listener_cursor: 0,
@@ -529,7 +528,7 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
         self.subscription = None;
         self.subscription = Some(self.clock.subscribe().map_err(Error::Clock)?);
         self.clock_error = None;
-        self.sleep = None;
+        self.wakeup.clear();
         Ok(())
     }
     fn close_subscribers(&mut self) {
@@ -574,7 +573,7 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
         self.core_local = None;
         self.waiting_sign = None;
         self.alarm = None;
-        self.sleep = None;
+        self.wakeup.clear();
         Ok(())
     }
     fn fail_backend(&mut self, error: proof::Error) -> Error {
@@ -724,7 +723,7 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
                 self.peers.clear();
                 self.core_local = None;
                 self.alarm = None;
-                self.sleep = None;
+                self.wakeup.clear();
             }
             core::Progress::Capacity(_) => {
                 let _retired = self.core.reconnect()?;
@@ -959,47 +958,16 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
         {
             return Poll::Ready(Ok(Progress::Activity));
         }
-        let selected = self.service.next_alarm(now, &mut NoRandom)?;
-        if self.alarm != selected {
-            self.alarm = selected;
-            self.sleep = None;
-        }
-        if let Some(alarm) = self.alarm {
-            if now >= alarm.deadline() {
-                let progress = self.service.alarm_fired(&alarm, now)?;
-                if progress == pure::AlarmProgress::Round {
-                    self.report.rounds = self.report.rounds.saturating_add(1);
-                }
-                self.alarm = None;
-                self.sleep = None;
-                return Poll::Ready(Ok(Progress::Alarm(progress)));
+        self.alarm = self.service.next_alarm(now, &mut NoRandom)?;
+        if let Some(alarm) = self.alarm
+            && now >= alarm.deadline()
+        {
+            let progress = self.service.alarm_fired(&alarm, now)?;
+            if progress == pure::AlarmProgress::Round {
+                self.report.rounds = self.report.rounds.saturating_add(1);
             }
-            if self.sleep.is_none() {
-                self.sleep = Some(Box::pin(
-                    Deadline::at(
-                        self.clock.clone(),
-                        gnunet_types::AbsoluteTime::from_micros(alarm.deadline()),
-                    )
-                    .map_err(Error::Clock)?,
-                ));
-            }
-            match self
-                .sleep
-                .as_mut()
-                .ok_or(ProtocolError::NotReady)?
-                .as_mut()
-                .poll(cx)
-            {
-                Poll::Ready(Ok(())) => {
-                    self.sleep = None;
-                    cx.waker().wake_by_ref();
-                }
-                Poll::Ready(Err(error)) => {
-                    self.clock_error = Some(error);
-                    return Poll::Ready(Err(Error::Clock(error)));
-                }
-                Poll::Pending => {}
-            }
+            self.alarm = None;
+            return Poll::Ready(Ok(Progress::Alarm(progress)));
         }
         self.poll_search(cx)
     }
@@ -1068,8 +1036,7 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
         let _pils = self.pils.close();
         self.close_subscribers();
         self.subscription = None;
-        self.sleep = None;
-        self.wait = None;
+        self.wakeup.clear();
         // Permanent closure is set before a fallible flush, so Drop cannot replay
         // a failed original native commit after this close attempt returns.
         self.closed = true;
@@ -1111,6 +1078,7 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
             return Poll::Ready(Ok(Progress::Closed));
         }
         let retirement = self.search.poll_retirement(cx)?;
+        let sampled_at = Instant::now();
         let now = match self.now(cx) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(now) => now?,
@@ -1137,15 +1105,13 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
                 }
             }
         }
-        if let Some(deadline) = deadline {
-            let timer = self
-                .wait
-                .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline)));
-            timer.as_mut().reset(deadline);
-            if timer.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(Ok(Progress::WaitDeadline));
-            }
-        }
+        let alarm = self
+            .alarm
+            .filter(|_| !self.backend_fault)
+            .map(|alarm| alarm.deadline());
+        self.wakeup
+            .arm(cx, sampled_at, now, alarm, deadline)
+            .map_err(Error::Clock)?;
         Poll::Pending
     }
     /// Drive one bounded native action. Dropping the future preserves all original

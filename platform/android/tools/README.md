@@ -23,7 +23,7 @@ building. The builder verifies the Gradle distribution against the profile's
 SHA-256 and runs it with the [staged Gradle project](../build.gradle.kts). The
 verified ZIP is kept by digest in the output directory for subsequent builds.
 [Gradle checksums](https://gradle.org/release-checksums/) ·
-[AGP compatibility](https://developer.android.com/build/releases/agp-8-13-0-release-notes#compatibility)
+[AGP compatibility](https://developer.android.com/build/releases/agp-9-5-0-release-notes#compatibility)
 
 Set `GNUNET_ANDROID_OUTPUT` to choose another output directory and
 `GNUNET_ANDROID_BUILD_JOBS` to choose positive Cargo/Gradle concurrency; its
@@ -45,8 +45,9 @@ follows the Rust SDK crate version.
 - `gnunet-node-android.aar` contains the verified release variant.
 - `artifact.json` records the profile, Maven coordinate and SHA-256 of each artifact.
 
-Use `build-sdk.sh --verify-consumer` to build a Java app from the Maven ZIP and
-check that the APK carries the exact JNI libraries, uncompressed with
+Use `build-sdk.sh --verify-consumer` to build a Java app from the Maven ZIP.
+The app disables built-in Kotlin so the SDK publication must supply its Kotlin
+runtime. The check also requires the exact JNI libraries, uncompressed with
 [16 KiB alignment](https://developer.android.com/guide/practices/page-sizes).
 `--verify-consumer-runtime` also checks listening, port release and same-identity
 outbound restart on a managed emulator, using a supported 64-bit ABI. It requires

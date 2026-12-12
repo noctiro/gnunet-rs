@@ -230,7 +230,9 @@ impl Communicator<'_> {
                     .selector_changes()
                     .map(|changes| index.prepare(changes))
                     .transpose()?;
-                let mut frames = transport::ReceiveFrames::reserve(sender, prepared.layout())?;
+                let mut frames = self
+                    .effect_buffers
+                    .reserve_receive(sender, prepared.layout())?;
                 let effects = prepared.commit_into(frames.message_output())?;
                 if let Some(edits) = edits {
                     edits.apply(slot);
@@ -372,7 +374,9 @@ impl Communicator<'_> {
                 };
                 let prepared = peer.receiver.prepare_initial_opened(identity, opened)?;
                 let edits = index.prepare(prepared.selector_changes())?;
-                let mut frames = transport::ReceiveFrames::reserve(sender, prepared.layout())?;
+                let mut frames = self
+                    .effect_buffers
+                    .reserve_receive(sender, prepared.layout())?;
                 let effects = Self::received_or_history(
                     prepared.commit_into(journal, frames.message_output()),
                     journal,

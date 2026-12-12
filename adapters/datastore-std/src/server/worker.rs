@@ -1,12 +1,16 @@
 //! One serialized backend owner. Borrowed pure identities never cross this port.
-use super::{Error, Limits, request::ReceivedRequest};
+use super::{
+    Error, Limits,
+    reply::{Reply, ReplyFrame},
+    request::ReceivedRequest,
+};
 use gnunet_datastore::{
-    Config, Entropy, Fault, Instance, ReplyAction, ReplyBuffer, ReplyKind, Service, WorkError,
+    Config, Entropy, Fault, Instance, ReplyAction, Service, WorkError,
     backend::{Backend, BackendError},
 };
-use gnunet_service_runtime::{clock::RuntimeClock, framing::OwnedFrame};
+use gnunet_service_runtime::clock::RuntimeClock;
 use gnunet_types::Error as ProtocolError;
-use gnunet_wire::official::{AbsoluteTime, FrameBuffer, HEADER_LEN, datastore::STATUS_LEN};
+use gnunet_wire::official::{AbsoluteTime, FrameBuffer};
 use std::{
     collections::HashMap,
     future::Future,
@@ -29,6 +33,7 @@ pub(super) enum Command {
     Request {
         client: u64,
         request: ReceivedRequest,
+        query_buffer: Option<FrameBuffer>,
     },
     Detach(u64),
     Maintain,
@@ -41,11 +46,6 @@ pub(super) enum Action {
     Detached,
     Maintained,
     Stopped { dropped: bool },
-}
-pub(super) enum Reply {
-    Status([u8; STATUS_LEN]),
-    End([u8; HEADER_LEN]),
-    Owned(OwnedFrame),
 }
 pub(super) struct Answer {
     pub action: Result<Action, Arc<Error>>,
@@ -308,84 +308,6 @@ fn protocol_error(error: ProtocolError) -> Arc<Error> {
     Arc::new(Error::Protocol(error))
 }
 
-enum ReplyFrame<'a> {
-    None,
-    Status(&'a mut Option<FrameBuffer>),
-    Query {
-        header: [u8; HEADER_LEN],
-        frame: Option<FrameBuffer>,
-    },
-}
-
-impl ReplyBuffer for ReplyFrame<'_> {
-    fn prepare(&mut self, length: usize) -> Result<&mut [u8], ProtocolError> {
-        let frame: &mut Option<FrameBuffer> = match self {
-            Self::None => {
-                return if length == 0 {
-                    Ok(&mut [])
-                } else {
-                    Err(ProtocolError::Conflict)
-                };
-            }
-            Self::Status(frame) => frame,
-            Self::Query { header, frame } if length <= HEADER_LEN => {
-                *frame = None;
-                return Ok(&mut header[..length]);
-            }
-            Self::Query { frame, .. } => frame,
-        };
-        if frame
-            .as_ref()
-            .is_none_or(|frame| frame.bytes().len() != length)
-        {
-            *frame = Some(FrameBuffer::zeroed(length, 0)?);
-        }
-        frame
-            .as_mut()
-            .map(FrameBuffer::bytes_mut)
-            .ok_or(ProtocolError::Conflict)
-    }
-}
-
-impl<'a> ReplyFrame<'a> {
-    fn new(kind: ReplyKind, status: &'a mut Option<FrameBuffer>) -> Self {
-        match kind {
-            ReplyKind::None => Self::None,
-            ReplyKind::Status => Self::Status(status),
-            ReplyKind::Query => Self::Query {
-                header: [0; HEADER_LEN],
-                frame: None,
-            },
-        }
-    }
-
-    fn finish(self, length: usize) -> Result<Reply, ProtocolError> {
-        let frame = match self {
-            Self::None => return Err(ProtocolError::Conflict),
-            Self::Status(frame) if length == STATUS_LEN => {
-                let bytes = frame.as_ref().ok_or(ProtocolError::Conflict)?.bytes();
-                return Ok(Reply::Status(reply_prefix(bytes)?));
-            }
-            Self::Status(frame) => frame.take(),
-            Self::Query { header, frame } if length == HEADER_LEN => {
-                // A failed DATA read may encode DATA_END in the owned frame's head.
-                let bytes = frame.as_ref().map_or(header.as_slice(), FrameBuffer::bytes);
-                return Ok(Reply::End(reply_prefix(bytes)?));
-            }
-            Self::Query { frame, .. } => frame,
-        };
-        let mut frame = frame.ok_or(ProtocolError::Conflict)?.freeze();
-        if length != frame.len() {
-            frame.retain_range(0..length, frame.retained_bytes())?;
-        }
-        Ok(Reply::Owned(frame))
-    }
-}
-
-fn reply_prefix<const N: usize>(bytes: &[u8]) -> Result<[u8; N], ProtocolError> {
-    bytes.first_chunk().copied().ok_or(ProtocolError::Conflict)
-}
-
 fn run<B>(
     config: Config,
     limits: Limits,
@@ -469,7 +391,11 @@ where
                 }
                 Ok(Action::Detached)
             }
-            Command::Request { client, request } => {
+            Command::Request {
+                client,
+                request,
+                query_buffer,
+            } => {
                 let client = clients
                     .get(&client)
                     .copied()
@@ -482,7 +408,7 @@ where
                         .now
                         .as_micros(),
                 );
-                let mut output = ReplyFrame::new(request.reply(), &mut status);
+                let mut output = ReplyFrame::new(request.reply(), &mut status, query_buffer);
                 let disposition = service
                     .handle_buffer(
                         client,
@@ -499,7 +425,10 @@ where
                         fault: notice,
                     } => {
                         diagnostic = notice.map(|error| fault(error, &mut random));
-                        Ok(Action::Reply(output.finish(bytes).map_err(protocol_error)?))
+                        let reply = output
+                            .finish(bytes, request.into_value())
+                            .map_err(protocol_error)?;
+                        Ok(Action::Reply(reply))
                     }
                     ReplyAction::NoReply => Ok(Action::NoReply),
                     ReplyAction::Close { fault: error } => Err(fault(error, &mut random)),
@@ -551,13 +480,11 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        AbsoluteTime, Action, Answer, Command, FrameBuffer, Job, Pending, Reply, STATUS_LEN, mpsc,
-    };
+    use super::{AbsoluteTime, Action, Answer, Command, FrameBuffer, Job, Pending, Reply, mpsc};
     use crate::server::request;
     use gnunet_wire::official::{
         MessageHeader,
-        datastore::{DATA_LEN, DataHeader, Request},
+        datastore::{DATA_LEN, DataHeader, Request, STATUS_LEN},
         message_type::DATASTORE_PUT,
     };
     use std::task::{Context, Poll, Waker};
@@ -616,7 +543,14 @@ mod tests {
         let request = request::prepare(frame.input(), |_| Ok(()))?;
         assert!(frame.is_empty(), "the original buffer moved into the job");
         let mut first = Pending::new(sender.clone(), Command::Attach(1));
-        let mut second = Pending::new(sender.clone(), Command::Request { client: 1, request });
+        let mut second = Pending::new(
+            sender.clone(),
+            Command::Request {
+                client: 1,
+                request,
+                query_buffer: None,
+            },
+        );
         let mut third = Pending::new(sender, Command::Attach(3));
         let mut cx = Context::from_waker(Waker::noop());
 
@@ -646,7 +580,12 @@ mod tests {
             "second response not sent"
         );
         let original = receiver.try_recv()?;
-        let Command::Request { client: 1, request } = original.command else {
+        let Command::Request {
+            client: 1,
+            request,
+            query_buffer: None,
+        } = original.command
+        else {
             return Err("the original PUT did not retain its queue position".into());
         };
         let original_put = request?;
@@ -658,16 +597,19 @@ mod tests {
         original
             .response
             .send(Answer {
-                action: Ok(Action::Reply(Reply::Status([0; STATUS_LEN]))),
+                action: Ok(Action::Reply(Reply::Status(
+                    [0; STATUS_LEN],
+                    original_put.into_value(),
+                ))),
                 diagnostic: None,
             })
             .map_err(|_| "the PUT lost its original response receiver")?;
         assert!(matches!(
             second.poll(&mut cx),
             Poll::Ready(Ok(Answer {
-                action: Ok(Action::Reply(Reply::Status(_))),
+                action: Ok(Action::Reply(Reply::Status(_, Some(frame)))),
                 ..
-            }))
+            })) if frame.as_ptr() == value_address
         ));
         assert!(third.poll(&mut cx).is_pending(), "third response not sent");
         complete(&mut receiver, &mut third, 3, &mut cx)?;

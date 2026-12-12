@@ -12,5 +12,8 @@ gnunet-wire = { path = @WIRE@ }
 gnunet-config = { path = @CONFIG@ }
 gnunet-statistics-host = { path = @STATISTICS@ }
 runtime_real = { package = "gnunet-service-runtime", path = @RUNTIME@ }
-client_host_real = { package = "gnunet-client-host", path = @CLIENTHOST@ }
+gnunet-client-host = { path = @CLIENTHOST@ }
 tokio = { version = "1.54.1", default-features = false, features = ["net", "time", "io-util", "rt"] }
+
+[dev-dependencies]
+gnunet-test-fixtures = { path = @FIXTURES@ }

@@ -52,15 +52,18 @@ It starts one bounded, serialized storage worker. The connection and
 reservation tables allocate as clients connect and reserve quota. Each socket
 retains its original job and at most one reply. Socket and worker readiness
 schedule the original client; shutdown also schedules idle clients. The socket
-owner decodes each request once. Control and query jobs carry only their fields;
-PUT and REMOVE carry their value bytes. A large value can move its original
-receive allocation to the worker; a small value copies only its payload from
-the reusable receive buffer.
+owner decodes each request once. Control and query jobs release their input frames;
+PUT and REMOVE move the exact receive frame to the worker for nonempty values.
+The worker borrows the payload and returns the allocation with a fixed-size
+status reply. The original connection can erase and reuse it at an empty read
+boundary; a pipelined read keeps its own cursor. Empty values retain no frame.
 A closed socket still counts against the connection limit until the worker
 has settled its job and released its reservations. Dropped waits preserve
 original jobs and streams. GET, zero-anonymity, and replication reads prepare
 only the selected reply's encoded size and read the value directly into that
-frame. Replication decrements the score after the value has been verified. An
+frame. After complete writes the server can keep one erased DATA allocation
+across all connections. The next query can reuse it if the selected size matches.
+Replication decrements the score after the value has been verified. An
 uncertain commit closes the physical MQ and fences all service
 clients. `shutdown` settles original work, applies a requested DROP and joins
 the worker. Dropping the owner requests termination without claiming
@@ -93,6 +96,8 @@ immutable UID value files, and checksummed WAL and checkpoints.
 Checkpoints and WAL records stream in bounded blocks. Recovery reuses its WAL
 buffers and builds the live UID directory directly in bounded metadata pages.
 Deletes compact the affected pages and update only the affected key buckets.
+After the last deletion, the UID, expiry and retention indexes each keep at
+most one empty metadata page for the next insertion. No value is retained.
 `Store::open_and_fold` builds dependent state from the same checked value
 handles and returns it after the final namespace and WAL checks. The key index
 keeps a process-local hash and inline single UIDs. Reads and duplicate checks

@@ -5,6 +5,7 @@ use gnunet_native::{
 };
 use std::{
     ffi::{OsStr, OsString},
+    fmt::Write,
     fs::File,
     io,
     path::Path,
@@ -53,13 +54,15 @@ impl Namespace {
     pub(super) fn open_proof(&self) -> io::Result<File> {
         self.writer.directory().open_file(&self.name)
     }
-    pub(super) fn staging(&self) -> io::Result<(OsString, File)> {
+    pub(super) fn staging(&self, name: &mut OsString) -> io::Result<File> {
         let mut nonce = [0; 16];
         entropy::fill(&mut nonce)?;
-        let mut name = self.name.clone();
-        name.push(format!(".new-{:032x}", u128::from_be_bytes(nonce)));
-        let file = self.writer.directory().create_private_file(&name)?;
-        Ok((name, file))
+        name.clear();
+        name.try_reserve_exact(self.name.len() + ".new-".len() + 2 * nonce.len())
+            .map_err(io::Error::other)?;
+        name.push(&self.name);
+        write!(name, ".new-{:032x}", u128::from_be_bytes(nonce)).map_err(io::Error::other)?;
+        self.writer.directory().create_private_file(name)
     }
     pub(super) fn publish(&self, name: &OsStr, original: &File) -> io::Result<()> {
         self.writer

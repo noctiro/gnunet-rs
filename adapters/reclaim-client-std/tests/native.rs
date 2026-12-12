@@ -33,22 +33,6 @@ static LARGE_VALUE: [u8; LARGE_VALUE_BYTES] = {
     bytes[LARGE_VALUE_BYTES - 1] = 0;
     bytes
 };
-struct Scratch(PathBuf);
-impl Scratch {
-    fn new() -> Result<Self, Failure> {
-        let n = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let p = std::env::temp_dir().join(format!("grcl-{}-{n}", std::process::id()));
-        std::fs::create_dir(&p)?;
-        Ok(Self(p))
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _cleanup = std::fs::remove_dir_all(&self.0);
-    }
-}
 fn attribute() -> Result<Attribute<'static>, Fault> {
     Ok(Attribute::new(
         Identifier::new([1; 32]),
@@ -515,8 +499,8 @@ async fn client_flow(path: PathBuf) -> Result<(), Failure> {
     Ok(())
 }
 async fn model() -> Result<(), Failure> {
-    let scratch = Scratch::new()?;
-    let path = scratch.0.join("s");
+    let scratch = gnunet_test_fixtures::private_directory()?;
+    let path = scratch.path().join("s");
     let listener = UnixListener::bind(&path)?;
     let mut actor = tokio::spawn(actor(listener));
     if let Err(error) = client_flow(path).await {

@@ -8,17 +8,10 @@ use gnunet_vpn_host::coordinator::{
 };
 use gnunet_wire::ip as packet;
 use gnunet_wire::official::cadet::{Request as CadetRequest, Response as CadetResponse};
-use std::{num::NonZeroU16, os::unix::fs::DirBuilderExt, path::PathBuf};
+use std::num::NonZeroU16;
 use tokio::net::{UnixListener as CadetListener, UnixStream as CadetStream};
 
 type Failure = Box<dyn StdError>;
-
-struct SocketDir(PathBuf);
-impl Drop for SocketDir {
-    fn drop(&mut self) {
-        let _removed = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 async fn command(controller: &Controller) -> Command {
     loop {
@@ -198,13 +191,9 @@ fn stalled_channels_and_packet_receipts_keep_their_original_flows() -> Result<()
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("gvpn-sched-{}-{nonce:x}", std::process::id()));
-        std::fs::DirBuilder::new().mode(0o700).create(&path)?;
-        let path = SocketDir(path);
-        let vpn_path = path.0.join("v");
-        let cadet_path = path.0.join("c");
+        let directory = gnunet_test_fixtures::private_directory()?;
+        let vpn_path = directory.path().join("v");
+        let cadet_path = directory.path().join("c");
         let vpn_listener = UnixListener::bind(&vpn_path)?;
         let listeners = [Listener::Unix(&vpn_listener)];
         let cadet_listener = CadetListener::bind(&cadet_path)?;

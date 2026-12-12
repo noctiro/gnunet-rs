@@ -3,6 +3,7 @@
   package ? pkgs.callPackage ./package.nix { },
 }:
 let
+  arm64 = pkgs.stdenv.hostPlatform.isAarch64;
   bootstrapSubdir = "approved%peers";
   bootstrapData = pkgs.runCommand "gnunet-bootstrap-test" { } ''
     install -Dm644 ${../../../crates/gnunet-hello/tests/fixtures/normal.url} \
@@ -13,11 +14,19 @@ pkgs.testers.runNixOSTest {
   name = "gnunet-rs";
   # Allow software emulation when the native Linux runner has no KVM.
   requiredFeatures.kvm = false;
-  globalTimeout = 600;
+  globalTimeout = if arm64 then 900 else 600;
 
   nodes.machine = {
     imports = [ ./module.nix ];
     virtualisation.restrictNetwork = true;
+    virtualisation.qemu.virtioKeyboard = pkgs.lib.mkIf arm64 false;
+    systemd.units."dev-hvc0.device" = pkgs.lib.mkIf arm64 {
+      overrideStrategy = "asDropin";
+      text = ''
+        [Unit]
+        JobRunningTimeoutSec=600s
+      '';
+    };
     services.gnunet-rs = {
       enable = true;
       inherit package;
@@ -124,10 +133,12 @@ pkgs.testers.runNixOSTest {
                 machine.succeed(f"{arm} -e")
                 machine.wait_until_succeeds(f"test ! -e {private}/arm && test ! -e {private}/statistics")
 
-    machine.start()
-    architecture = machine.succeed("uname -m").strip()
-    assert architecture == "${pkgs.stdenv.hostPlatform.parsed.cpu.name}", architecture
-    first = check_ready()
+    with subtest("Start the VM and connect to the guest console"):
+        machine.start()
+        architecture = machine.succeed("uname -m").strip()
+        assert architecture == "${pkgs.stdenv.hostPlatform.parsed.cpu.name}", architecture
+    with subtest("Verify the installed node and its private IPC"):
+        first = check_ready()
     config = "runuser -u gnunet -- /run/current-system/sw/bin/gnunet-config"
     for option, directory in (("DATADIR", "share/gnunet"), ("LIBEXECDIR", "lib/gnunet/libexec")):
         discovered = machine.succeed(f'realpath -e "$({config} --section PATHS --option {option})"')
@@ -135,12 +146,14 @@ pkgs.testers.runNixOSTest {
     included = machine.succeed(f"{config} --section peerstore --option USE_INCLUDED_HELLOS")
     assert included.strip() == "YES", included
     machine.succeed("grep -q '^gnunet://hello/' ${package}/share/gnunet/hellos/gnunet-bootstrap.hello")
-    check_user_arm()
-    first_pid = check_stop()
-    machine.succeed(f"systemctl start {unit}")
-    assert check_ready() == first
-    second_pid = check_stop()
-    assert second_pid != first_pid
+    with subtest("Exercise user service activation and persistence"):
+        check_user_arm()
+    with subtest("Restart and stop the original node installation"):
+        first_pid = check_stop()
+        machine.succeed(f"systemctl start {unit}")
+        assert check_ready() == first
+        second_pid = check_stop()
+        assert second_pid != first_pid
     lifecycle = [line for line in events() if line.startswith(("READY ", "STOPPED"))]
     assert lifecycle == [
         f"READY {first} tcp=none udp=none", "STOPPED",

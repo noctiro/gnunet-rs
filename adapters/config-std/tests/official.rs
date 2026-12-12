@@ -13,6 +13,74 @@ use std::{
     },
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[test]
+fn serialization_counts_each_escaped_newline_against_the_output_limit() -> Result<()> {
+    let expected = b"[s]\nkey = \\n\\nend\\n\n\n";
+    let make_config = |max_expanded_bytes| -> Result<Configuration> {
+        let mut config = Configuration::new(Limits {
+            max_expanded_bytes,
+            ..Limits::default()
+        });
+        config.set_value(b"s", b"key", Some(b"\n\nend\n"))?;
+        Ok(config)
+    };
+    assert_eq!(make_config(expected.len())?.serialize()?, expected);
+    assert!(matches!(
+        make_config(expected.len() - 1)?.serialize(),
+        Err(Error::Capacity)
+    ));
+    let diagnostic = make_config(usize::MAX)?.serialize_diagnostics()?;
+    assert!(
+        diagnostic
+            .windows(15)
+            .any(|part| part == b"key = \\n\\nend\\n")
+    );
+    assert_eq!(
+        make_config(diagnostic.len())?.serialize_diagnostics()?,
+        diagnostic
+    );
+    assert!(matches!(
+        make_config(diagnostic.len() - 1)?.serialize_diagnostics(),
+        Err(Error::Capacity)
+    ));
+    Ok(())
+}
+
+#[test]
+fn assignments_reuse_storage_and_preserve_slots_until_section_removal() -> Result<()> {
+    let mut config = Configuration::new(Limits {
+        max_entries: 2,
+        max_definitions: 2,
+        ..Limits::default()
+    });
+    config.enable_diagnostics();
+    config.deserialize(b"[First]\nKey=old\n=\n", None)?;
+    let original = config.get(b"first", b"key").ok_or(Error::Missing)?.as_ptr();
+    config.set_value(b"FIRST", b"KEY", Some(b"new"))?;
+    let entry = config.entry(b"first", b"Key").ok_or(Error::Missing)?;
+    assert_eq!(entry.value().ok_or(Error::Missing)?.as_ptr(), original);
+    assert_eq!(entry.definitions()[0].value, b"old");
+    assert_eq!(config.serialize()?, b"[First]\n = \nKey = new\n\n");
+    config.set_value(b"first", b"key", None)?;
+    config.set_value(b"first", b"", None)?;
+    assert!(matches!(
+        config.set_value(b"other", b"key", None),
+        Err(Error::Capacity)
+    ));
+    assert_eq!(config.sections().count(), 1);
+    assert_eq!(config.entries().count(), 0);
+    config.set_value(b"first", b"key", Some(b""))?;
+    config.set_value(b"first", b"", Some(b"\xff\n"))?;
+    assert_eq!(config.serialize()?, b"[First]\n = \xff\\n\nKey = \n\n");
+    config.set_value(b"first", b"key", None)?;
+    assert!(config.remove_section(b"FIRST"));
+    config.deserialize(b"[other]\nkey=1\nKEY=22\n", None)?;
+    config.set_value(b"other", b"second", None)?;
+    assert_eq!(config.serialize()?, b"[other]\nkey = 22\n\n");
+    Ok(())
+}
+
 struct Directory(PathBuf);
 impl Directory {
     fn new() -> io::Result<Self> {

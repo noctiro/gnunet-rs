@@ -54,6 +54,24 @@ pub fn encode(value: &OsStr) -> Cow<'_, [u8]> {
     }
 }
 
+/// Encode an owned native name as in [`encode`], moving its Unix byte allocation.
+#[must_use]
+pub fn encode_owned(value: OsString) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        value.into_vec()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        match value.into_string() {
+            Ok(text) => text.into_bytes(),
+            Err(native) => encode_wide(native.encode_wide()),
+        }
+    }
+}
+
 /// Decode local bytes to a native string. Unix accepts every byte; Windows
 /// accepts UTF-8 and canonical isolated-surrogate encodings, preserving code units.
 pub fn decode(value: &[u8]) -> io::Result<Cow<'_, OsStr>> {
@@ -212,6 +230,7 @@ mod tests {
         let units = [0xd800, 0x61, 0xdc00, 0xd83d, 0xde80];
         let original = OsString::from_wide(&units);
         let encoded = encode(&original);
+        assert_eq!(encode_owned(original.clone()), encoded.as_ref());
         let decoded = decode(&encoded)?;
         assert_eq!(decoded.encode_wide().collect::<Vec<_>>(), units);
         assert_eq!(decode_owned(encoded.into_owned())?, original);
@@ -227,7 +246,11 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         let bytes = b"\xff\0\xed\xa0\x80";
         assert!(matches!(encode(OsStr::from_bytes(bytes)), Cow::Borrowed(value) if value == bytes));
-        assert_eq!(decode_owned(bytes.to_vec())?.as_bytes(), bytes);
+        let original = bytes.to_vec();
+        let address = original.as_ptr();
+        let encoded = encode_owned(decode_owned(original)?);
+        assert_eq!(encoded.as_ptr(), address);
+        assert_eq!(encoded, bytes);
         Ok(())
     }
 }

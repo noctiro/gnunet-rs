@@ -4,7 +4,6 @@ use std::{
     fs,
     path::Path,
     process::{Command, Output},
-    time::{SystemTime, UNIX_EPOCH},
 };
 fn cargo(root: &Path, operation: &str, locked: bool) -> Result<Output, Box<dyn Error>> {
     let mut command = Command::new("cargo");
@@ -21,12 +20,9 @@ fn cargo(root: &Path, operation: &str, locked: bool) -> Result<Output, Box<dyn E
 #[test]
 fn borrowed_creation_retains_two_distinct_tags_and_rejects_each_early_owner_drop()
 -> Result<(), Box<dyn Error>> {
-    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "gnunet-block-creation-{}-{nonce}",
-        std::process::id()
-    ));
-    fs::create_dir(&root)?;
+    let builds = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    fs::create_dir_all(builds)?;
+    let root = tempfile::tempdir_in(builds)?.keep();
     fs::create_dir(root.join("src"))?;
     let package = Path::new(env!("CARGO_MANIFEST_DIR"));
     // gnunet-types is re-exported as Error through the block crate below; only one

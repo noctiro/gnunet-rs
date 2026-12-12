@@ -306,7 +306,6 @@ async fn emit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn testbed_sparse_statistics_keep_node_columns_and_zero_fill() -> Result<(), Failure> {
@@ -353,19 +352,9 @@ mod tests {
 
     #[test]
     fn testbed_discovery_selects_numbered_configs_in_node_order() -> Result<(), Failure> {
-        struct Directory(PathBuf);
-        impl Drop for Directory {
-            fn drop(&mut self) {
-                let _cleanup = fs::remove_dir_all(&self.0);
-            }
-        }
-        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("gn-stat-testbed-{}-{nonce:x}", std::process::id()));
-        fs::create_dir(&path)?;
-        let directory = Directory(path);
+        let directory = gnunet_test_fixtures::private_directory()?;
         for node in ["10", "2", "ignore", "4"] {
-            fs::create_dir(directory.0.join(node))?;
+            fs::create_dir(directory.path().join(node))?;
         }
         for name in [
             "2/config-a",
@@ -374,13 +363,13 @@ mod tests {
             "ignore/config",
             "4/other",
         ] {
-            fs::write(directory.0.join(name), b"")?;
+            fs::write(directory.path().join(name), b"")?;
         }
-        let nodes = discover(&directory.0, Instant::now() + Duration::from_secs(1))?;
+        let nodes = discover(directory.path(), Instant::now() + Duration::from_secs(1))?;
         if nodes
             != [
-                directory.0.join("2/config-a"),
-                directory.0.join("10/config"),
+                directory.path().join("2/config-a"),
+                directory.path().join("10/config"),
             ]
         {
             return Err(

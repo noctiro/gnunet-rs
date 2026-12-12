@@ -14,10 +14,9 @@ use gnunet_wire::official::{
 };
 use std::{fmt, io::Write as _, net::SocketAddr};
 
+mod buffers;
 mod receive;
-mod send_result;
-pub(crate) use receive::ReceiveFrames;
-pub(crate) use send_result::{SendResult, SendResults};
+pub(crate) use buffers::{EffectBuffers, SendResult};
 
 /// Fixed UDP communicator prefix; no private negotiation or URI envelope.
 pub const PREFIX: &[u8] = b"udp";

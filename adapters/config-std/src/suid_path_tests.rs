@@ -47,7 +47,7 @@ fn supplied_installation_is_lazy_and_first_successful_fallback_owns_cache() -> R
     let calls = Cell::new(0);
     let first = cfg.suid_binary_path_resolve(b"helper", &mut cache, || {
         calls.set(calls.get() + 1);
-        Ok(installation)
+        Ok(Cow::Borrowed(&installation))
     })?;
     assert_eq!(first, directory.0.join("lib/supplied-b/libexec/helper"));
     #[cfg(unix)]
@@ -112,7 +112,9 @@ fn unavailable_fallback_is_not_a_cached_negative_result() -> Result<()> {
     let cfg = Configuration::new(Limits::default());
     let mut cache = BinaryPathCache::new();
     assert_eq!(
-        cfg.suid_binary_path_resolve(b"helper", &mut cache, || Ok(Installation::empty()))?,
+        cfg.suid_binary_path_resolve(b"helper", &mut cache, || Ok(Cow::Owned(
+            Installation::empty()
+        )))?,
         Path::new("helper")
     );
     assert!(cache.libexec.is_none());
@@ -124,6 +126,7 @@ fn unavailable_fallback_is_not_a_cached_negative_result() -> Result<()> {
     let resolved = cfg.suid_binary_path_resolve(b"helper", &mut cache, || {
         directory
             .installation(&project)
+            .map(Cow::Owned)
             .map_err(|_| Error::InvalidValue)
     })?;
     assert!(resolved.ends_with("available-next/libexec/helper"));

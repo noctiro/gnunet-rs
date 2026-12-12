@@ -577,13 +577,12 @@ impl<C: for<'event> FnMut(TreeEvent<'event>) -> Control> Runner<'_, C> {
                     TreePublishCause::Limit(TreeBudget::Depth),
                 ));
             }
-            let kind = name.kind;
             let expected_stamp = name.stamp;
             let file = frames[last]
                 .source
                 .open(index)
                 .map_err(|e| Failed::at(&child, e))?;
-            if kind == Kind::Directory {
+            if expected_stamp.kind == Kind::Directory {
                 let frame = FrameSource::scan(
                     file,
                     limits.max_children,
@@ -659,14 +658,13 @@ impl<C: for<'event> FnMut(TreeEvent<'event>) -> Control> Runner<'_, C> {
                         TreePublishCause::Limit(TreeBudget::Depth),
                     ));
                 }
-                let kind = name.kind;
                 let expected = name.stamp;
                 let file = frames[last]
                     .source
                     .open(index)
                     .map_err(|e| Failed::at(&path, e))?;
                 frames[last].next += 1;
-                if kind == Kind::Directory {
+                if expected.kind == Kind::Directory {
                     self.check(&path, TreeStage::Directory).await?;
                     let parent = ParentEntry {
                         index,

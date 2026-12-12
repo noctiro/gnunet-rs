@@ -436,12 +436,6 @@ impl Drop for Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    struct LeaseDirectory(std::path::PathBuf);
-    impl Drop for LeaseDirectory {
-        fn drop(&mut self) {
-            let _cleanup = std::fs::remove_dir_all(&self.0);
-        }
-    }
     #[test]
     fn ready_native_completion_after_an_unpolled_deadline_is_not_admitted() -> io::Result<()> {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -485,20 +479,9 @@ mod tests {
     #[test]
     fn state_output_is_streamed_past_the_control_output_cap_without_a_pf_command() -> io::Result<()>
     {
-        use std::{
-            fs::{DirBuilder, OpenOptions},
-            os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-            time::{SystemTime, UNIX_EPOCH},
-        };
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(io::Error::other)?
-            .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("gnunet-pf-stream-{}-{stamp}", std::process::id()));
-        DirBuilder::new().mode(0o700).create(&path)?;
-        let directory = LeaseDirectory(path);
-        let path = directory.0.join("fixture");
+        use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt};
+        let directory = gnunet_test_fixtures::private_directory()?;
+        let path = directory.path().join("fixture");
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -540,21 +523,11 @@ mod tests {
     #[test]
     fn command_keeps_the_original_lease_after_parent_descriptors_close() -> io::Result<()> {
         use std::{
-            fs::{DirBuilder, OpenOptions, TryLockError},
-            os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-            time::{SystemTime, UNIX_EPOCH},
+            fs::{OpenOptions, TryLockError},
+            os::unix::fs::OpenOptionsExt,
         };
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(io::Error::other)?
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "gnunet-pf-child-lease-{}-{stamp}",
-            std::process::id()
-        ));
-        DirBuilder::new().mode(0o700).create(&path)?;
-        let directory = LeaseDirectory(path);
-        let path = directory.0.join("lease");
+        let directory = gnunet_test_fixtures::private_directory()?;
+        let path = directory.path().join("lease");
         let original = OpenOptions::new()
             .read(true)
             .write(true)

@@ -186,7 +186,7 @@ impl InterfacePort {
             family,
             mtu: row.NlMtu,
             metric: row.Metric,
-            connected: row.Connected,
+            connected: row.Connected != 0,
             dad_transmits: row.DadTransmits,
         })
     }

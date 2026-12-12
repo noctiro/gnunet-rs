@@ -37,6 +37,11 @@ primitives at their owning layer so a caller does not acquire unrelated service,
 cryptography or native capabilities. Keep backend types and errors at their
 adapter boundary.
 
+Release builds retain overflow checks except in `crypto-bigint`, whose
+constant-time arithmetic assumes optimized code without overflow checks or
+debug assertions. Downstream workspaces set their own Cargo profiles; use the
+same package override as the [workspace manifest](Cargo.toml).
+
 ## Lifetimes
 
 | Owner | Owns | Replacement rule |

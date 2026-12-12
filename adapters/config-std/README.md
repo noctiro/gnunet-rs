@@ -36,7 +36,9 @@ lookup and the original newest-created-first list order. Values are raw unless
 an explicit typed or filename accessor is used. Empty values exist; setting
 `None` leaves a removed-value tombstone. Scalar APIs support official decimal,
 floating point, size/time, YES/NO, choice and Crockford byte settings. Filename
-lists preserve the pinned escaping/tokenization rules.
+lists preserve the pinned escaping/tokenization rules. Use `iterate_value_filenames`
+to inspect borrowed tokens one at a time. Returning `false` stops the scan with
+`Error::IterationAborted`. Use `filenames` to retain an owned list instead.
 
 Use `get_optional_number`, `get_optional_size`, `get_optional_time` or
 `get_optional_yesno` when a service supplies a default. These methods look up

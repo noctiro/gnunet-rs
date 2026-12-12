@@ -1,40 +1,42 @@
 //! Exact TRANSPORT effect storage for one authenticated receive plan.
-use super::{ACK_NOTIFY_BYTES, incoming_header, notify};
+use super::{EffectBuffers, incoming_header, notify};
 use gnunet_service_runtime::framing::OwnedFrame;
 use gnunet_types::Error;
 use gnunet_udp_communicator_core::{PeerId, receive::ReceiveLayout, wire::Ack};
+use gnunet_wire::official::FrameBuffer;
 use zeroize::Zeroizing;
 
 pub(crate) struct ReceiveFrames {
     peer: PeerId,
-    acknowledgements: [Zeroizing<Vec<u8>>; 2],
+    acknowledgements: [FrameBuffer; 2],
     message: Zeroizing<Vec<u8>>,
 }
 
-impl ReceiveFrames {
-    pub(crate) fn reserve(peer: PeerId, layout: ReceiveLayout) -> Result<Self, Error> {
-        let mut acknowledgements = [Zeroizing::new(Vec::new()), Zeroizing::new(Vec::new())];
+impl EffectBuffers {
+    pub(crate) fn reserve_receive(
+        &mut self,
+        peer: PeerId,
+        layout: ReceiveLayout,
+    ) -> Result<ReceiveFrames, Error> {
+        let mut acknowledgements = [FrameBuffer::default(), FrameBuffer::default()];
         for output in acknowledgements.iter_mut().take(layout.acknowledgements()) {
-            output
-                .try_reserve_exact(ACK_NOTIFY_BYTES)
-                .map_err(|_| Error::Capacity)?;
-            output.resize(ACK_NOTIFY_BYTES, 0);
+            *output = self.notification()?;
         }
         let mut message = Zeroizing::new(Vec::new());
         if let Some(bytes) = layout.message_bytes() {
             let (header, size) = incoming_header(peer, bytes)?;
-            message
-                .try_reserve_exact(size)
-                .map_err(|_| Error::Capacity)?;
+            message = self.incoming(size)?;
             message.extend_from_slice(&header);
         }
-        Ok(Self {
+        Ok(ReceiveFrames {
             peer,
             acknowledgements,
             message,
         })
     }
+}
 
+impl ReceiveFrames {
     /// The receive core appends the proven message after the final frame header.
     pub(crate) fn message_output(&mut self) -> &mut Vec<u8> {
         &mut self.message
@@ -53,7 +55,7 @@ impl ReceiveFrames {
             .enumerate()
         {
             notify(self.peer, ack, &mut buffer)?;
-            frames[index] = Some(OwnedFrame::from_zeroizing(buffer));
+            frames[index] = Some(buffer.freeze());
         }
         if !self.message.is_empty() {
             frames[2] = Some(OwnedFrame::from_zeroizing(self.message));

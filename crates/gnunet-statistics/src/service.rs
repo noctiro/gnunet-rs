@@ -38,7 +38,7 @@ struct Client {
     watches: Option<Slot<Watch>>,
     events: Queue,
     #[cfg(feature = "alloc")]
-    next_snapshot: u64,
+    snapshot_generation: u64,
     #[cfg(feature = "alloc")]
     snapshot: Option<snapshot::Active>,
 }
@@ -52,7 +52,7 @@ impl Client {
         watches: None,
         events: Queue::EMPTY,
         #[cfg(feature = "alloc")]
-        next_snapshot: 0,
+        snapshot_generation: 0,
         #[cfg(feature = "alloc")]
         snapshot: None,
     };
@@ -545,11 +545,9 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
         let client_index = self.client_index(client)?;
         self.events.clear(&mut self.clients[client_index].events);
         self.drop_watches(client_index);
-        let entry = &mut self.clients[client_index];
         #[cfg(feature = "alloc")]
-        if let Some(snapshot) = entry.snapshot.take() {
-            self.snapshots_retained -= snapshot.retained_bytes();
-        }
+        self.release_snapshot(client_index);
+        let entry = &mut self.clients[client_index];
         entry.active = false;
         if let Some(next) = entry.generation.checked_add(1) {
             entry.generation = next;

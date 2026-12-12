@@ -76,7 +76,7 @@ impl System {
         if unsafe { GetDynamicTimeZoneInformation(&mut native) } == u32::MAX {
             return Err(io::Error::last_os_error());
         }
-        if native.DynamicDaylightTimeDisabled {
+        if native.DynamicDaylightTimeDisabled != 0 {
             return Ok(Self {
                 native,
                 years: None,
@@ -123,7 +123,7 @@ impl System {
                 return Err(io::Error::last_os_error());
             }
         }
-        let transitions = if self.native.DynamicDaylightTimeDisabled
+        let transitions = if self.native.DynamicDaylightTimeDisabled != 0
             || value.StandardDate.wMonth == 0 && value.DaylightDate.wMonth == 0
         {
             None

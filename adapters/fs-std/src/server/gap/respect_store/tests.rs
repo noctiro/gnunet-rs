@@ -5,12 +5,7 @@ use gnunet_peerstore_client_host::{
     ipc::{Envelope, Request, Response},
 };
 use gnunet_wire::official::MessageHeader;
-use std::{
-    error::Error,
-    future::poll_fn,
-    path::PathBuf,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{error::Error, future::poll_fn, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
@@ -21,24 +16,6 @@ type Failure = Box<dyn Error + Send + Sync>;
 const PEER: [u8; 32] = [0x29; 32];
 const LOADED: u32 = 0x1234_5678;
 const SAVED: u32 = 0x90ab_cdef;
-
-struct SocketDirectory(PathBuf);
-
-impl SocketDirectory {
-    fn new() -> Result<Self, Failure> {
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let path = std::env::temp_dir().join(format!("gfr-{}-{stamp:x}", std::process::id()));
-        std::fs::create_dir(&path)?;
-        Ok(Self(path))
-    }
-}
-
-impl Drop for SocketDirectory {
-    fn drop(&mut self) {
-        let _socket = std::fs::remove_file(self.0.join("p"));
-        let _directory = std::fs::remove_dir(&self.0);
-    }
-}
 
 async fn frame(stream: &mut UnixStream) -> Result<Vec<u8>, Failure> {
     let mut header = [0; 4];
@@ -171,8 +148,8 @@ fn respect_native_framing_load_stop_and_replace() -> Result<(), Failure> {
         .enable_all()
         .build()?
         .block_on(async {
-            let scratch = SocketDirectory::new()?;
-            let path = scratch.0.join("p");
+            let scratch = gnunet_test_fixtures::private_directory()?;
+            let path = scratch.path().join("p");
             let listener = UnixListener::bind(&path)?;
             let mut instance = Instance::new();
             let limits = Limits {

@@ -39,8 +39,8 @@ be released. This fits service shutdown after its host returns; an IPC
 DISCONNECT confirmation is not a filesystem commit. The core is immutably
 borrowed while a snapshot is encoded and written. One fallible
 `persistent_snapshot()` supplies both passes through `snapshot.iter()`: its
-sorted row indices are allocated for the persistent rows, within the
-core's remaining retained-memory budget, while names and encoded frames are
+ordering index holds a single row inline and charges larger allocations to
+the core's remaining retained-memory budget. Names and encoded frames are
 not copied into a second full database. Preflight checks frame sizes without
 encoding. The writer then batches whole frames in the caller's scratch buffer.
 Snapshot admission failure returns the original error at `Stage::Preflight`

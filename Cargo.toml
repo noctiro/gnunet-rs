@@ -70,7 +70,7 @@ bytes = { version = "1.12.2", default-features = false }
 # The session-crypto reference verifier checks this exact source and checksum.
 chacha20 = { version = "=0.10.2", default-features = false, features = ["cipher", "zeroize"] }
 cipher = { version = "0.5.2", default-features = false, features = ["zeroize", "stream-wrapper"] }
-crypto-bigint = { version = "0.7.11", default-features = false, features = ["zeroize"] }
+crypto-bigint = { version = "0.7.12", default-features = false, features = ["zeroize"] }
 ctr = { version = "0.10.1", default-features = false, features = ["zeroize"] }
 curve25519-dalek = { version = "5.1.0", default-features = false, features = ["zeroize"] }
 des = { version = "0.9.0", default-features = false, features = ["zeroize"] }
@@ -80,13 +80,13 @@ encoding_rs = { version = "0.8.44", default-features = false, features = ["alloc
 fax = { version = "0.3.0", default-features = false }
 fips203 = { version = "0.5.0", default-features = false }
 futures-core = { version = "0.3.34", default-features = false }
-getrandom = { version = "0.4.3", default-features = false }
+getrandom = { version = "0.4.4", default-features = false }
 ghash = { version = "0.6.0", default-features = false, features = ["zeroize"] }
 hashbrown = { version = "0.17.2", default-features = false }
 hkdf = { version = "0.13.0", default-features = false }
 hmac = { version = "0.13.0", default-features = false, features = ["zeroize"] }
 http-body-util = { version = "0.1.5", default-features = false }
-hyper = { version = "1.13.0", default-features = false }
+hyper = { version = "1.13.1", default-features = false }
 hyper-util = { version = "0.1.21", default-features = false }
 jpxl-bitstream = { version = "0.3.0", default-features = false }
 jpxl-core = { version = "0.3.0", default-features = false }
@@ -97,23 +97,23 @@ libm = { version = "0.2.16", default-features = false }
 macula-mldsa = { version = "0.3.0", default-features = false, features = ["internal"] }
 md-5 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
 miniz_oxide = { version = "0.9.1", default-features = false }
-ml-kem = { version = "0.3.4", default-features = false, features = ["zeroize"] }
+ml-kem = { version = "0.3.7", default-features = false, features = ["zeroize"] }
 nix = { version = "0.32.0", default-features = false }
-num-bigint = { version = "0.4.8", default-features = false }
+num-bigint = { version = "0.5.1", default-features = false }
 objc2 = { version = "0.6.5", default-features = false, features = ["std"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSError", "NSString"] }
 p256 = { version = "0.14.0", default-features = false, features = ["ecdsa"] }
 p384 = { version = "0.14.0", default-features = false, features = ["ecdsa"] }
-p521 = { version = "0.14.0", default-features = false }
+p521 = { version = "0.14.1", default-features = false }
 pem-rfc7468 = { version = "1.0.0", default-features = false }
 poly1305 = { version = "0.9.1", default-features = false, features = ["zeroize"] }
 quick-xml = { version = "0.42.0", default-features = false }
 rc2 = { version = "0.9.0", default-features = false, features = ["zeroize"] }
-rcgen = { version = "0.14.11", default-features = false }
+rcgen = { version = "0.14.12", default-features = false }
 rsa = { version = "0.10.0", default-features = false, features = ["encoding", "pkcs1v15"] }
 rscrypto = { version = "0.13.0", default-features = false, features = ["alloc", "ml-dsa"] }
 rusqlite = { version = "0.43.0", default-features = false }
-rustc-hash = { version = "2.1.3", default-features = false }
+rustc-hash = { version = "2.1.4", default-features = false }
 rustls = { version = "0.23.46", default-features = false, features = ["std"] }
 salsa20 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
 serde_json = { version = "1.0.157", default-features = false }
@@ -134,7 +134,7 @@ webpki = { package = "rustls-webpki", version = "0.103.17", default-features = f
 # GNS proxy pairs certificate DER with Mozilla's trust anchors from the same snapshot.
 webpki-root-certs = { version = "=1.0.12", default-features = false }
 webpki-roots = { version = "=1.0.12", default-features = false }
-windows-sys = { version = "0.61.2", default-features = false }
+windows-sys = { version = "0.101.0", default-features = false }
 x25519-dalek = { version = "3.0.0", default-features = false, features = ["static_secrets", "zeroize"] }
 x509-parser = { version = "0.18.1", default-features = false }
 yasna = { version = "0.6.0", default-features = false }
@@ -350,3 +350,6 @@ gnunet-zonemaster-host = { path = "adapters/zonemaster-std", default-features = 
 overflow-checks = true
 lto = "thin"
 codegen-units = 1
+
+[profile.release.package.crypto-bigint]
+overflow-checks = false

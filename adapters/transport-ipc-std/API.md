@@ -13,8 +13,9 @@ one-frame writes; report positive progress before reading a service response.
 Cancellation preserves the original cursor. Only wholly unwritten frames can
 be discarded without closing the connection.
 
-Large CORE SEND frames can transfer their allocation into the output FIFO;
-whole direct input can likewise transfer to CORE without copying the
+CORE SEND reserves space for the communicator prefix when both fit the
+receive limit. Admission can then move the original payload into the output
+FIFO. Whole direct input can likewise transfer to CORE without copying the
 payload. Each recipient of a shared frame tracks its own cursor. Remaining
 wire bytes decrease after writes, while the retained allocation may outlive
 the written prefix. Queue-budget exhaustion closes the slow client;

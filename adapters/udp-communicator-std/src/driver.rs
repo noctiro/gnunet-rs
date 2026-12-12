@@ -4,6 +4,7 @@
 pub use crate::ipc::Capacity;
 use crate::{
     ipc::{CheckedCapacity, RECEIVE_EFFECT_FRAMES, incoming_frame_bound},
+    outgoing::Outgoing,
     plaintext,
     replay::{Journal, JournalError},
     socket::{DatagramSocket, PeerTarget, Receipt, SocketError},
@@ -163,7 +164,7 @@ pub struct Driver {
     network: u32,
     socket: DatagramSocket,
     io: Framed<()>,
-    send_results: transport::SendResults,
+    effect_buffers: transport::EffectBuffers,
     sender: Sender,
     receiver: Receiver,
     capacity: CheckedCapacity,
@@ -222,7 +223,7 @@ impl Driver {
             network,
             socket,
             io,
-            send_results: transport::SendResults::default(),
+            effect_buffers: transport::EffectBuffers::default(),
             sender,
             receiver,
             capacity,
@@ -305,7 +306,7 @@ impl Driver {
         Ok(Some(Activity::Admitted))
     }
     fn write(&mut self, cx: &mut Context<'_>) -> Poll<Result<Activity, DriverError>> {
-        match self.send_results.poll_write(&mut self.io, cx) {
+        match self.effect_buffers.poll_write(&mut self.io, cx) {
             Poll::Ready(Ok(_)) => Poll::Ready(Ok(Activity::Io)),
             Poll::Ready(Err(error)) => {
                 self.close();
@@ -349,7 +350,7 @@ impl Driver {
                 }
                 Poll::Ready(Ok(())) => {}
             }
-            self.send_results.retire(&mut self.io);
+            self.effect_buffers.retire(&mut self.io);
             self.lifecycle = Lifecycle::Closed;
             return Poll::Ready(Ok(Activity::Closed));
         }
@@ -425,41 +426,27 @@ impl Driver {
                 peer,
                 message,
             } => {
-                let result = self.send_results.reserve(qid, mid, peer)?;
+                let result = self.effect_buffers.reserve_result(qid, mid, peer)?;
                 if peer != self.peer || (qid != 1 && Some(qid) != self.box_queue) {
                     self.push(result.finish(false)?)?;
                 } else {
-                    let prepared = if qid == 1 {
-                        let (stamp, _) = journal.reserve_monotime(1, 1)?;
-                        self.sender.initial(identity, message, stamp, now, entropy)
-                    } else {
-                        match self.sender.boxed(identity, message, now, entropy) {
-                            Err(Error::NotReady) if message.len() <= self.sender.initial_mtu() => {
-                                let (stamp, _) = journal.reserve_monotime(1, 1)?;
-                                self.sender.initial(identity, message, stamp, now, entropy)
-                            }
-                            result => result,
-                        }
+                    let outgoing = Outgoing {
+                        socket: &mut self.socket,
+                        target: self.target,
+                        sender: &mut self.sender,
+                        initial_queue: 1,
+                        queue: qid,
+                        message,
                     };
-                    match prepared {
-                        Ok(packet) => {
-                            let mode = packet.mode();
-                            match self.socket.queue_peer(self.target, packet, None) {
-                                Ok(()) => self.completion = Some(Completion { mode, result }),
-                                Err(rejected) => {
-                                    drop(rejected.value);
-                                    self.fail_send(result.finish(false)?)?;
-                                }
-                            }
-                        }
-                        Err(
-                            Error::TooLarge
-                            | Error::NotReady
-                            | Error::Capacity
-                            | Error::Entropy
-                            | Error::Timeout,
-                        ) => self.fail_send(result.finish(false)?)?,
-                        Err(error) => return Err(error.into()),
+                    if let Some(queued) =
+                        outgoing.enqueue::<DriverError>(None, identity, journal, now, entropy)?
+                    {
+                        self.completion = Some(Completion {
+                            mode: queued.mode,
+                            result,
+                        });
+                    } else {
+                        self.fail_send(result.finish(false)?)?;
                     }
                 }
             }
@@ -509,8 +496,8 @@ impl Driver {
         }
         // Authentication determines the exact output before a KID or durable
         // replay stamp can be consumed. Invalid packets reserve no frame storage.
-        let reserve = |layout: ReceiveLayout| {
-            let frames = transport::ReceiveFrames::reserve(self.peer, layout)?;
+        let mut reserve = |layout: ReceiveLayout| {
+            let frames = self.effect_buffers.reserve_receive(self.peer, layout)?;
             let grant = layout
                 .has_incoming_ack()
                 .then(|| Self::grant_buffer(self.box_queue, self.next_queue, grant_size))
@@ -758,7 +745,7 @@ impl Driver {
     /// Retire this exact physical MQ/native owner immediately. This is loss, never
     /// successful draining, local send completion or a cryptographic ACK refund.
     pub fn close(&mut self) {
-        self.send_results.retire(&mut self.io);
+        self.effect_buffers.retire(&mut self.io);
         self.socket.close();
         self.sender.close();
         self.receiver.close();

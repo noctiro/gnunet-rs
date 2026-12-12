@@ -228,28 +228,11 @@ pub(super) fn pack(repository: &OsStr, files: &[impl AsRef<OsStr>]) -> Result<Co
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        ffi::OsString,
-        fs,
-        path::PathBuf,
-        time::{SystemTime, UNIX_EPOCH},
-    };
-
-    struct Temporary(PathBuf);
-    impl Drop for Temporary {
-        fn drop(&mut self) {
-            match fs::remove_dir_all(&self.0) {
-                Ok(()) | Err(_) => {}
-            }
-        }
-    }
+    use std::{ffi::OsString, fs};
 
     #[test]
     fn packs_native_filename_bytes_and_empty_files() -> Result<()> {
-        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let path = std::env::temp_dir().join(format!("gnunet-pack-{}-{nonce}", std::process::id()));
-        crate::fs::create_private_directory(&path)?;
-        let temporary = Temporary(path);
+        let temporary = gnunet_test_fixtures::private_directory()?;
         // Windows protocol names require Unicode; APFS also refuses invalid
         // UTF-8 at file creation. Other Unix targets exercise opaque bytes.
         let name = if cfg!(any(target_os = "macos", windows)) {
@@ -257,12 +240,14 @@ mod tests {
         } else {
             vec![0xff, b'a', 0xfe]
         };
-        let input = temporary.0.join(&*gnunet_native::os_bytes::decode(&name)?);
-        let empty = temporary.0.join("empty");
+        let input = temporary
+            .path()
+            .join(&*gnunet_native::os_bytes::decode(&name)?);
+        let empty = temporary.path().join("empty");
         let data: Vec<_> = (0..70_000).map(|n| (n % 251) as u8).collect();
         fs::write(&input, &data)?;
         fs::write(&empty, b"")?;
-        let root = temporary.0.join("repository");
+        let root = temporary.path().join("repository");
         let files = [input.into_os_string(), empty.into_os_string()];
         let content = pack(root.as_os_str(), &files)?;
         let mut repository = Repository::open(&root)?;
@@ -309,7 +294,7 @@ mod tests {
             );
         }
         let too_many = vec![OsString::from("unused"); MAX_FILES + 1];
-        let refused = temporary.0.join("never-created");
+        let refused = temporary.path().join("never-created");
         assert!(pack(refused.as_os_str(), &too_many).is_err());
         assert!(!refused.exists());
         Ok(())

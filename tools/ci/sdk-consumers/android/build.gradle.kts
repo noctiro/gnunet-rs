@@ -1,9 +1,10 @@
 plugins {
-    id("com.android.application") version "8.13.2"
+    id("com.android.application") version "9.5.3"
 }
 
 val sdkCompile = providers.gradleProperty("sdkCompile").get().toInt()
 android {
+    enableKotlin = false
     namespace = "org.gnunet.consumer"
     compileSdk = sdkCompile
     buildToolsVersion = providers.gradleProperty("sdkBuildTools").get()

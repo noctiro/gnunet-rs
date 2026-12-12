@@ -133,15 +133,10 @@ struct Frame {
 }
 impl Frame {
     fn retained_bytes(&self) -> Result<usize, Error> {
-        self.source.names.iter().try_fold(
-            self.source
-                .names
-                .capacity()
-                .checked_mul(std::mem::size_of::<source::Name>())
-                .and_then(|n| n.checked_add(self.path.capacity()))
-                .ok_or(Error::Policy)?,
-            |n, name| n.checked_add(name.native.capacity()).ok_or(Error::Policy),
-        )
+        self.source
+            .retained_names_bytes()
+            .and_then(|bytes| bytes.checked_add(self.path.capacity()))
+            .ok_or(Error::Policy)
     }
 }
 struct Sink<V, E> {
@@ -411,7 +406,7 @@ pub(super) fn inspect_bound(
                 path.push(&parent.path);
                 path.push(&name.native);
                 let child = parent.source.open(index).map_err(source_error)?;
-                let directory = name.kind == Kind::Directory;
+                let directory = name.stamp.kind == Kind::Directory;
                 let original = name.stamp;
                 emit(
                     &mut extractor,

@@ -9,7 +9,7 @@ use gnunet_service_runtime::{
     clock::SystemClock, credentials::UnixAccess, service::ServiceOptions,
 };
 use gnunet_wire::official::cadet_peer::CONNECTION_INITIATOR_PURPOSE;
-use std::{path::PathBuf, sync::Arc};
+use std::sync::Arc;
 
 mod association;
 
@@ -19,12 +19,6 @@ impl Entropy for Draw {
         bytes.fill(self.0);
         self.0 = self.0.checked_add(1).ok_or(ProtocolError::Entropy)?;
         Ok(())
-    }
-}
-struct Directory(PathBuf);
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _removed = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -41,19 +35,9 @@ fn betty_signed_reset_uses_existing_reverse_path_without_replacing_original_rout
         };
         let local = *local_key.public_key().as_bytes();
         let relay = [9; 32];
-        let name = format!(
-            "gnrs-cadet-reset-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_nanos()
-        );
-        let directory = Directory(std::env::temp_dir().join(name));
-        gnunet_native::filesystem::Directory::open(&std::env::temp_dir())?
-            .create_private_directory(
-                directory.0.file_name().ok_or(ProtocolError::InvalidInput)?,
-            )?;
-        let mut store = crate::signing::monotime::Store::open(directory.0.join("monotime"), local)?;
+        let directory = gnunet_test_fixtures::private_directory()?;
+        let mut store =
+            crate::signing::monotime::Store::open(directory.path().join("monotime"), local)?;
         let mut service_instance = app::Instance::new();
         let mut clients = [app::ClientSlot::new(); 1];
         let mut ports = [app::PortSlot::new(); 1];

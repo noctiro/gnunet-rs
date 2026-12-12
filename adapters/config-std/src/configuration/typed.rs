@@ -13,6 +13,20 @@ fn optional<T>(value: Result<T, Error>) -> Result<Option<T>, Error> {
 }
 
 impl Configuration {
+    fn typed_value(
+        &self,
+        section: &[u8],
+        key: &[u8],
+        observer: Option<crate::diagnostic::BorrowedObserver<'_>>,
+    ) -> Result<(&[u8], CaseSnapshot), Error> {
+        let profile = self.case_context.snapshot();
+        let value = self
+            .entry_in(section, key, &profile, observer)
+            .and_then(super::Entry::value)
+            .ok_or(Error::Missing)?;
+        Ok((value, profile))
+    }
+
     /// Read a decimal unsigned value, if present.
     ///
     /// Missing and removed options return `None`. A present invalid value
@@ -31,11 +45,8 @@ impl Configuration {
         key: &[u8],
         observer: Option<crate::diagnostic::BorrowedObserver<'_>>,
     ) -> Result<u64, Error> {
-        values::parse_number_in(
-            self.get_observed(section, key, observer)
-                .ok_or(Error::Missing)?,
-            &self.case_context.snapshot(),
-        )
+        let (value, profile) = self.typed_value(section, key, observer)?;
+        values::parse_number_in(value, &profile)
     }
     /// C-locale float, including hexadecimal, inf and NaN forms.
     pub fn get_float(&self, section: &[u8], key: &[u8]) -> Result<f32, Error> {
@@ -48,11 +59,8 @@ impl Configuration {
         key: &[u8],
         observer: Option<crate::diagnostic::BorrowedObserver<'_>>,
     ) -> Result<f32, Error> {
-        values::parse_float(
-            self.get_observed(section, key, observer)
-                .ok_or(Error::Missing)?,
-            &self.case_context.snapshot(),
-        )
+        let (value, profile) = self.typed_value(section, key, observer)?;
+        values::parse_float(value, &profile)
     }
     /// Read an official fancy-size value, in bytes, if present.
     ///
@@ -72,11 +80,8 @@ impl Configuration {
         key: &[u8],
         observer: Option<crate::diagnostic::BorrowedObserver<'_>>,
     ) -> Result<u64, Error> {
-        values::parse_size_in(
-            self.get_observed(section, key, observer)
-                .ok_or(Error::Missing)?,
-            &self.case_context.snapshot(),
-        )
+        let (value, profile) = self.typed_value(section, key, observer)?;
+        values::parse_size_in(value, &profile)
     }
     /// Read an official relative time, in microseconds, if present.
     ///
@@ -97,11 +102,8 @@ impl Configuration {
         key: &[u8],
         observer: Option<crate::diagnostic::BorrowedObserver<'_>>,
     ) -> Result<u64, Error> {
-        let result = values::parse_relative_time_in(
-            self.get_observed(section, key, observer)
-                .ok_or(Error::Missing)?,
-            &self.case_context.snapshot(),
-        );
+        let (value, profile) = self.typed_value(section, key, observer)?;
+        let result = values::parse_relative_time_in(value, &profile);
         if result.is_err() {
             // The source's malformed relative parser has an uninitialized read.
             // This is a safe Rust error observation, never C-execution evidence.
@@ -146,10 +148,11 @@ impl Configuration {
         choices: &[&'a [u8]],
         observer: Option<crate::diagnostic::BorrowedObserver<'_>>,
     ) -> Result<&'a [u8], Error> {
-        let value = self
-            .get_observed(section, key, observer)
-            .ok_or(Error::Missing)?;
-        let choice = choices.iter().find(|c| self.case_equals(c, value)).copied();
+        let (value, profile) = self.typed_value(section, key, observer)?;
+        let choice = choices
+            .iter()
+            .find(|choice| profile.equals(choice, value))
+            .copied();
         if let Some(choice) = choice {
             return Ok(choice);
         }

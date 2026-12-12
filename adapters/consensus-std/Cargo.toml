@@ -15,6 +15,7 @@ gnunet-wire.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "time"] }
 
 [dev-dependencies]
+gnunet-test-fixtures.workspace = true
 gnunet-native.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
 

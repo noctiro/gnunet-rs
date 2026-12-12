@@ -202,9 +202,6 @@ impl Output {
 /// C scans signed MPI STD, then adds for range>0 and subtracts otherwise.
 /// A leading sign-padding byte and a negative MPI are not unsigned magnitudes.
 fn result_value(response: &Response) -> num_bigint::BigInt {
-    if response.product.is_empty() {
-        return num_bigint::BigInt::from(0u8);
-    }
     let value = num_bigint::BigInt::from_signed_bytes_be(&response.product);
     if response.range > 0 { value } else { -value }
 }
@@ -212,12 +209,12 @@ fn result_value(response: &Response) -> num_bigint::BigInt {
 fn result_line(response: &Response, limit: usize) -> Result<Vec<u8>, Failure> {
     use num_bigint::Sign;
 
-    let (sign, magnitude) = result_value(response).to_bytes_be();
+    let value = result_value(response);
     // GCRYMPI_FMT_HEX emits whole magnitude octets. A magnitude with its
     // high bit set gets a leading zero octet even after a minus sign.
-    let pad = magnitude.first().is_some_and(|byte| byte & 0x80 != 0);
-    let negative = sign == Sign::Minus;
-    let len = (magnitude.len() + usize::from(pad)) * 2 + usize::from(negative) + 1;
+    let octets = usize::try_from(value.bits() / 8)? + 1;
+    let negative = value.sign() == Sign::Minus;
+    let len = octets * 2 + usize::from(negative) + 1;
     if len > limit {
         return Err("SCALARPRODUCT signed result display exceeds stdout budget".into());
     }
@@ -226,13 +223,13 @@ fn result_line(response: &Response, limit: usize) -> Result<Vec<u8>, Failure> {
     if negative {
         line.push(b'-');
     }
-    if pad {
-        line.extend_from_slice(b"00");
-    }
+    let start = line.len();
+    line.resize(len - 1, b'0');
     let digits = b"0123456789ABCDEF";
-    for byte in magnitude {
-        line.push(digits[usize::from(byte >> 4)]);
-        line.push(digits[usize::from(byte & 0x0f)]);
+    let bytes = value.iter_u32_digits().flat_map(u32::to_le_bytes);
+    for (pair, byte) in line[start..].rchunks_exact_mut(2).zip(bytes) {
+        pair[0] = digits[usize::from(byte >> 4)];
+        pair[1] = digits[usize::from(byte & 0x0f)];
     }
     line.push(b'\n');
     Ok(line)
@@ -270,6 +267,10 @@ mod mpi_cases {
             (&[0x80], 1, b"-0080\n"),
             (&[0x80], -1, b"0080\n"),
             (&[0xff, 0x7f], 1, b"-0081\n"),
+            (&[0, 0, 0], -1, b"00\n"),
+            (&[0x80, 0, 0, 0], 1, b"-0080000000\n"),
+            (&[1, 0x23, 0x45, 0x67, 0x89], -1, b"-0123456789\n"),
+            (&[0, 0x80, 0, 0, 0, 0, 0, 0, 1], 1, b"008000000000000001\n"),
         ];
         for &(product, range, expected) in cases {
             let response = Response {

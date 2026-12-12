@@ -37,7 +37,10 @@ Check both sides of a changed `cfg_attr`; `cargo check` does not evaluate
 Clippy expectations.
 
 Use [native test fixtures](native-fixtures/src/lib.rs) for private files and
-sockets. Keep the fixture alive until its services and sockets close.
+sockets. Keep the fixture alive until its services and sockets close. Put fixed
+names inside the owned directory rather than deriving unique paths from the
+clock or process ID. Check socket options on the original socket; a port can
+belong to another process as soon as it is released.
 `TMPDIR=/private/tmp` can shorten macOS socket paths for tools that use the
 system temporary directory.
 

@@ -115,7 +115,7 @@ impl InterfacePort {
             dad,
             valid_seconds: row.ValidLifetime,
             preferred_seconds: row.PreferredLifetime,
-            skip_as_source: row.SkipAsSource,
+            skip_as_source: row.SkipAsSource != 0,
         })
     }
     /// Query an exact original-interface address, distinguishing actual absence

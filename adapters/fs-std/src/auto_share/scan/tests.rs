@@ -118,6 +118,44 @@ fn reserved_root_names_are_excluded_before_opening() -> Result<(), Box<dyn std::
 }
 
 #[test]
+fn top_level_names_move_to_the_snapshot_with_one_charge() -> Result<(), Box<dyn std::error::Error>>
+{
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let scratch = Scratch::create("name-budget")?;
+    let watched = scratch.0.join("watched");
+    fs::create_dir(&watched)?;
+    let names = [b"first".as_slice(), b"second-\xff"];
+    for name in names {
+        fs::write(watched.join(OsStr::from_bytes(name)), b"test")?;
+    }
+    let watch = Watch {
+        root_id: FileIdentity::of(Directory::open(&watched)?.as_file())?,
+        root: watched,
+        state_id: FileIdentity::of(Directory::open(&scratch.0)?.as_file())?,
+    };
+    let mut limits = ScanLimits {
+        names_bytes: names.iter().map(|name| name.len()).sum(),
+        ..ScanLimits::default()
+    };
+    let stop = Stop::default();
+    let snapshot = super::observe(&watch, limits, &stop)?;
+    assert!(
+        snapshot
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_slice())
+            .eq(names)
+    );
+    limits.names_bytes -= 1;
+    assert!(matches!(
+        super::observe(&watch, limits, &stop),
+        Err(ScanError::Source(SourceError::Limit))
+    ));
+    Ok(())
+}
+
+#[test]
 fn selected_source_refuses_replaced_watched_root() -> Result<(), Box<dyn std::error::Error>> {
     let scratch = Scratch::create("selected-source")?;
     let watched = scratch.0.join("watched");

@@ -350,24 +350,12 @@ mod tests {
     #[test]
     fn unpolled_external_resolution_does_not_keep_worker_or_index_alive()
     -> Result<(), Box<dyn std::error::Error>> {
-        let directory = std::env::temp_dir().join(format!(
-            "gnunet-index-resolver-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_nanos()
-        ));
-        gnunet_native::filesystem::Directory::open(&std::env::temp_dir())?
-            .create_private_directory(
-                directory
-                    .file_name()
-                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?,
-            )?;
+        let directory = gnunet_test_fixtures::private_directory()?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let result = runtime.block_on(async {
-            let index = Index::open(&directory, Default::default())?;
+        runtime.block_on(async {
+            let index = Index::open(directory.path(), Default::default())?;
             let mut worker = Worker::start(index, 2)?;
             let resolver = worker.resolver()?;
             let mut resolution = resolver.resolve([0; 64], [0; OnDemand::BYTES])?;
@@ -395,12 +383,8 @@ mod tests {
                 return Err("consumed resolution was polled as a new operation".into());
             }
             // The sole original WAL/Index has dropped despite live weak handles.
-            drop(Index::open(&directory, Default::default())?);
+            drop(Index::open(directory.path(), Default::default())?);
             Ok::<(), Box<dyn std::error::Error>>(())
-        });
-        let cleanup = std::fs::remove_dir_all(&directory);
-        result?;
-        cleanup?;
-        Ok(())
+        })
     }
 }

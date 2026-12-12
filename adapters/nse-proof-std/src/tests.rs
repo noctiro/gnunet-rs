@@ -39,9 +39,22 @@ fn actual_raw8_is_atomic_and_kernel_fence_releases_without_pid_guessing()
         })
     ));
     first.commit([0; 8])?;
+    let staging = first.staging_name.as_encoded_bytes().as_ptr();
+    let original_name = first.staging_name.clone();
     assert_eq!(first.loaded()?, Some([0; 8]));
     assert_eq!(fs::read(&path)?, [0; 8]);
     first.commit([3; 8])?;
+    assert_eq!(first.staging_name.as_encoded_bytes().as_ptr(), staging);
+    assert_ne!(first.staging_name, original_name);
+    for name in [&original_name, &first.staging_name] {
+        let suffix = name
+            .as_encoded_bytes()
+            .strip_prefix(b"proof.new-")
+            .ok_or("invalid staging prefix")?;
+        assert_eq!(suffix.len(), 32);
+        assert!(suffix.iter().all(u8::is_ascii_hexdigit));
+        assert!(!scratch.path().join(name).try_exists()?);
+    }
     assert_eq!(fs::read(&path)?, [3; 8]);
     assert_eq!(fs::metadata(&path)?.len(), 8);
     assert!(first.quiescent()?);
@@ -134,7 +147,8 @@ fn malformed_file_and_replaced_fence_never_authorize_another_epoch()
 fn staging_cleanup_never_deletes_a_replacement() -> Result<(), Box<dyn std::error::Error>> {
     let scratch = Scratch::new()?;
     let namespace = Namespace::open(&scratch.path().join("proof"))?;
-    let (name, file) = namespace.staging()?;
+    let mut name = OsString::new();
+    let file = namespace.staging(&mut name)?;
     let path = scratch.path().join(&name);
     fs::rename(&path, scratch.path().join("saved-stage"))?;
     fs::write(&path, [9])?;

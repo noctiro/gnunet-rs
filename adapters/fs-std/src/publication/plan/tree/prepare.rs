@@ -904,7 +904,6 @@ impl<C: FnMut(Progress) -> Control> Prepare<'_, '_, C> {
             if frames.len() > limits.max_depth {
                 return Err(TreeError::Limit(TreeBudget::Depth).into());
             }
-            let kind = name.kind;
             let expected_stamp = name.stamp;
             let file = frames[last].source.open(index).map_err(source_error)?;
             if report {
@@ -912,11 +911,11 @@ impl<C: FnMut(Progress) -> Control> Prepare<'_, '_, C> {
                     &mut self.observer,
                     Event::Scanning {
                         relative: &child,
-                        directory: kind == Kind::Directory,
+                        directory: expected_stamp.kind == Kind::Directory,
                     },
                 )?;
             }
-            if kind == Kind::Directory {
+            if expected_stamp.kind == Kind::Directory {
                 let source = FrameSource::scan(
                     file,
                     limits.max_children,
@@ -1214,7 +1213,6 @@ fn walk_tree(
             if frames.len() > limits.tree.max_depth {
                 return Err(TreeError::Limit(TreeBudget::Depth).into());
             }
-            let kind = name.kind;
             let expected = name.stamp;
             let mut file = frames[last].source.open(index).map_err(source_error)?;
             frames[last].next += 1;
@@ -1224,9 +1222,9 @@ fn walk_tree(
                 index,
                 &file,
                 &path,
-                kind == Kind::Directory,
+                expected.kind == Kind::Directory,
             )?;
-            if kind == Kind::Directory {
+            if expected.kind == Kind::Directory {
                 let parent = ParentEntry {
                     index,
                     stamp: expected,

@@ -42,6 +42,7 @@ def pinned_report(output):
 
 
 def run_monitor(output, report, *, exit_code=-signal.SIGSEGV, bad_read=False):
+    output = output.resolve(strict=True)
     direction = "Rust-to-C"
     rows = report["directions"]
     rows[direction] = {"status": "pending"}
@@ -136,6 +137,22 @@ class PeerstoreBlocker(TestCase):
             (output / "Rust-to-C" / monitor["stdout"]).write_bytes(altered)
             monitor["stdout_sha256"] = sha256(altered).hexdigest()
             with self.assertRaisesRegex(ValueError, "monitor-replacement"):
+                self.review(output, report)
+
+    def test_monitor_binds_canonical_configuration_under_symlinked_parent(self):
+        with TemporaryDirectory() as directory:
+            parent = Path(directory)
+            alias = parent / "alias"
+            real = parent / "real"
+            real.mkdir()
+            alias.symlink_to(real, target_is_directory=True)
+            output = alias / "peerstore/pinned"
+            report = pinned_report(output)
+            row = run_monitor(output, report)
+            self.review(output, report)
+            self.review(output.resolve(), report)
+            row["commands"][0]["argv"][2] = str(real / "other.conf")
+            with self.assertRaisesRegex(ValueError, "unbound PEERSTORE service"):
                 self.review(output, report)
 
     def test_other_exits_and_failed_recovery_are_runner_failures(self):

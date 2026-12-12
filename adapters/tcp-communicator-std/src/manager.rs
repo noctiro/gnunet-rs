@@ -956,8 +956,9 @@ impl<'a> Communicator<'a> {
         {
             match p.core.send(s.message.bytes()) {
                 Ok(()) => {
-                    p.pending_send = Some(s.send);
-                    p.sends.pop_front();
+                    let staged = p.sends.pop_front().ok_or(Error::Conflict)?;
+                    p.pending_send = Some(staged.send);
+                    self.transport.recycle_body(staged.message);
                     return Ok(EffectProgress::Applied(Activity::Prepared));
                 }
                 Err(Error::WouldBlock) => {}

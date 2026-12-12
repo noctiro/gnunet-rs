@@ -9,6 +9,31 @@ use gnunet_session_crypto::hkdf_extract;
 #[cfg(feature = "cake")]
 use gnunet_session_crypto::{Prk, session};
 use gnunet_types::Error;
+
+#[cfg(feature = "elligator")]
+#[test]
+fn elligator_inverse_recovers_both_residue_branches() -> Result<(), Error> {
+    use gnunet_session_crypto::elligator::{Representative, decode, encode};
+
+    let mut first = [0x55; 32];
+    first[..3].copy_from_slice(&[0x9c, 0xdb, 0x52]);
+    let second = [
+        0xb3, 0x49, 0x32, 0x8e, 0xe3, 0x38, 0x8e, 0xe3, 0x38, 0x8e, 0xe3, 0x38, 0x8e, 0xe3, 0x38,
+        0x8e, 0xe3, 0x38, 0x8e, 0xe3, 0x38, 0x8e, 0xe3, 0x38, 0x8e, 0xe3, 0x38, 0x8e, 0xe3, 0x38,
+        0x8e, 0x63,
+    ];
+    for (low_byte, expected, high) in [(1, first, true), (2, second, false)] {
+        let mut bytes = [0; 32];
+        bytes[0] = low_byte;
+        let representative = Representative::from_bytes(bytes);
+        let decoded = decode(representative);
+        assert_eq!(decoded.public.as_bytes(), &expected);
+        assert_eq!(decoded.high_y, high);
+        assert_eq!(encode(decoded.public, u8::from(high))?, representative);
+    }
+    Ok(())
+}
+
 #[cfg(feature = "kdf")]
 #[test]
 fn rfc5869_segments_and_output_refusal() -> Result<(), Error> {

@@ -50,6 +50,10 @@ impl<K: Ord + Copy> Ordered<K> {
         keys.sort_unstable();
         let mut pages = Vec::new();
         reserve_exact(&mut pages, keys.len().div_ceil(PAGE_KEYS))?;
+        if !keys.is_empty() && keys.capacity() <= PAGE_KEYS {
+            pages.push(keys);
+            return Ok(Self { pages });
+        }
         for group in keys.chunks(PAGE_KEYS) {
             let mut page = Vec::new();
             reserve_exact(&mut page, keys.len().min(PAGE_KEYS))?;
@@ -217,7 +221,7 @@ impl<K: Ord + Copy> Ordered<K> {
             return;
         };
         page.remove(slot);
-        if page.is_empty() {
+        if page.is_empty() && self.pages.len() > 1 {
             self.pages.remove(index);
         }
         self.compact(index.saturating_sub(1), index);
@@ -247,6 +251,29 @@ fn allocation() -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_page_moves_from_recovery_through_drain_and_refill() -> Result<(), Error> {
+        let keys = vec![6, 2, 4];
+        let original = keys.as_ptr();
+        let mut set = Ordered::from_keys(keys)?;
+        assert_eq!(set.pages[0].as_ptr(), original);
+        assert!(set.iter().eq([2, 4, 6]));
+        for key in [4, 6, 2] {
+            set.remove(key);
+        }
+        assert_eq!(set.pages.len(), 1);
+        assert!(set.prepare(Some(2), 9).is_err());
+        drop(set.prepare(None, 9)?);
+        assert!(set.iter().next().is_none());
+        for key in [8, 1, 5] {
+            let change = set.prepare(None, key)?.ok_or_else(allocation)?;
+            set.publish(change);
+        }
+        assert!(set.iter().eq([1, 5, 8]));
+        assert_eq!(set.pages[0].as_ptr(), original);
+        Ok(())
+    }
 
     #[test]
     fn split_and_merge_keep_order_after_an_aborted_reservation() -> Result<(), Error> {

@@ -291,11 +291,11 @@ impl<Origin: Copy> FrameTx<Origin> {
         self.bodies.add(backing);
         Ok(Some(shared))
     }
-    pub(super) fn poll_tagged(
+    pub(super) fn poll_tagged<'a>(
         &mut self,
         connection: &Connection,
         cx: &mut Context<'_>,
-        spare: Option<&mut FixedFrameSpare>,
+        spares: impl IntoIterator<Item = &'a mut FixedFrameSpare>,
     ) -> Poll<io::Result<WriteProgress<Origin>>> {
         let Some(front) = self.output.front() else {
             self.trim_idle();
@@ -311,6 +311,12 @@ impl<Origin: Copy> FrameTx<Origin> {
         if bytes == 0 {
             return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
         }
+        let length = front.frame.len();
+        let spare = if self.head_written + bytes == length {
+            spares.into_iter().find(|spare| spare.accepts(length))
+        } else {
+            None
+        };
         Poll::Ready(Ok(WriteProgress {
             origin: front.origin,
             bytes,

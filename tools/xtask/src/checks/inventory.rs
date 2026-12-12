@@ -75,6 +75,7 @@ pub(super) const DEVELOPMENT_ONLY: &[(&str, &[&str])] = &[
         "gnunet-arm-client-host",
         &["gnunet-resolver-broker", "libc", "nix", "socket2"],
     ),
+    ("gnunet-block", &["tempfile"]),
     (
         "gnunet-cadet-host",
         &[
@@ -129,6 +130,7 @@ pub(super) const DEVELOPMENT_ONLY: &[(&str, &[&str])] = &[
         &["gnunet-config", "gnunet-native", "socket2", "zeroize"],
     ),
     ("gnunet-namestore-storage", &["gnunet-wire"]),
+    ("gnunet-native", &["tempfile"]),
     ("gnunet-node-host", &["gnunet-hello", "gnunet-wire"]),
     (
         "gnunet-node-sdk",

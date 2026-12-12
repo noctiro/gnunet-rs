@@ -390,40 +390,29 @@ mod tests {
     fn reuse_requires_both_actors_from_one_native_build() -> CheckResult<()> {
         use std::fs;
 
-        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let root =
-            env::temp_dir().join(format!("gnunet-watch-test-{}-{nonce}", std::process::id()));
-        fs::create_dir(&root)?;
-        let result = (|| -> CheckResult<()> {
-            let root = root.canonicalize()?;
-            let as_arg = |path: &Path| Some(path.as_os_str().to_owned());
-            let target_dir = root.join("target");
-            let debug = target_dir.join("debug");
-            fs::create_dir_all(&debug)?;
-            let service = debug.join(STATISTICS_SERVICE.name);
-            let statistics = debug.join(STATISTICS.name);
-            let explicit_target = target_dir.join("aarch64-unknown-linux-gnu").join("debug");
-            fs::create_dir_all(&explicit_target)?;
-            let misplaced = explicit_target.join(STATISTICS.name);
-            for path in [&service, &statistics, &misplaced] {
-                fs::write(path, [])?;
-            }
-            assert!(WatchBuild::resolve(None, None, as_arg(&root))?.is_none());
-            assert!(WatchBuild::resolve(as_arg(&service), None, as_arg(&root)).is_err());
-            assert!(
-                WatchBuild::resolve(as_arg(&service), as_arg(&misplaced), as_arg(&root)).is_err()
-            );
-            assert!(WatchBuild::resolve(as_arg(&service), as_arg(&statistics), None).is_err());
-            let plan = WatchBuild::resolve(as_arg(&service), as_arg(&statistics), as_arg(&root))?
-                .ok_or("missing WATCH reuse plan")?;
-            assert_eq!(plan.target_dir, target_dir);
-            assert_eq!(plan.service, service);
-            assert_eq!(plan.statistics, statistics);
-            Ok(())
-        })();
-        let cleanup = fs::remove_dir_all(root);
-        result?;
-        cleanup?;
+        let directory = gnunet_test_fixtures::private_directory()?;
+        let root = directory.path().canonicalize()?;
+        let as_arg = |path: &Path| Some(path.as_os_str().to_owned());
+        let target_dir = root.join("target");
+        let debug = target_dir.join("debug");
+        fs::create_dir_all(&debug)?;
+        let service = debug.join(STATISTICS_SERVICE.name);
+        let statistics = debug.join(STATISTICS.name);
+        let explicit_target = target_dir.join("aarch64-unknown-linux-gnu").join("debug");
+        fs::create_dir_all(&explicit_target)?;
+        let misplaced = explicit_target.join(STATISTICS.name);
+        for path in [&service, &statistics, &misplaced] {
+            fs::write(path, [])?;
+        }
+        assert!(WatchBuild::resolve(None, None, as_arg(&root))?.is_none());
+        assert!(WatchBuild::resolve(as_arg(&service), None, as_arg(&root)).is_err());
+        assert!(WatchBuild::resolve(as_arg(&service), as_arg(&misplaced), as_arg(&root)).is_err());
+        assert!(WatchBuild::resolve(as_arg(&service), as_arg(&statistics), None).is_err());
+        let plan = WatchBuild::resolve(as_arg(&service), as_arg(&statistics), as_arg(&root))?
+            .ok_or("missing WATCH reuse plan")?;
+        assert_eq!(plan.target_dir, target_dir);
+        assert_eq!(plan.service, service);
+        assert_eq!(plan.statistics, statistics);
         Ok(())
     }
 }

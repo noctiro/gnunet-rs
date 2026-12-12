@@ -212,16 +212,9 @@ fn run_worker(peer_mode: u32) -> Result<(), Box<dyn std::error::Error>> {
     use readiness::Transport;
     use std::{
         fs,
-        os::unix::fs::DirBuilderExt,
         time::{Duration, Instant},
     };
 
-    struct Private(std::path::PathBuf);
-    impl Drop for Private {
-        fn drop(&mut self) {
-            let _cleanup = fs::remove_dir_all(&self.0);
-        }
-    }
     struct Handle(*mut GnNode);
     #[expect(
         unsafe_code,
@@ -236,18 +229,8 @@ fn run_worker(peer_mode: u32) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let parent = if cfg!(target_os = "macos") {
-        "/private/tmp".into()
-    } else {
-        std::env::temp_dir()
-    };
-    let namespace = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_nanos();
-    let root = parent.join(format!("gn-sdk-{}-{namespace:x}", std::process::id()));
-    fs::DirBuilder::new().mode(0o700).create(&root)?;
-    let root = Private(root);
-    let config = root.0.join("gnunet.conf");
+    let root = gnunet_test_fixtures::private_directory()?;
+    let config = root.path().join("gnunet.conf");
     let listening = peer_mode == PEERS_LISTENING;
     let configuration = format!(
         concat!(
@@ -259,11 +242,14 @@ fn run_worker(peer_mode: u32) -> Result<(), Box<dyn std::error::Error>> {
             "[communicator-http3]\nBINDTO = 127.0.0.1:0\n",
             "[communicator-unix]\nUNIXPATH = {}\n",
         ),
-        root.0.join("datagram").display(),
+        root.path().join("datagram").display(),
     );
     let binds = if listening { "127.0.0.1:0" } else { "" };
     fs::write(&config, configuration)?;
-    let directory = root.0.to_str().ok_or("SDK fixture directory encoding")?;
+    let directory = root
+        .path()
+        .to_str()
+        .ok_or("SDK fixture directory encoding")?;
     let config = config.to_str().ok_or("SDK fixture config encoding")?;
     let options = GnNodeOptions {
         state_dir: bytes(directory),
@@ -372,7 +358,7 @@ fn run_worker(peer_mode: u32) -> Result<(), Box<dyn std::error::Error>> {
     }
     drop(handle);
     for endpoint in ["transport", "nse", "dht", "cadet", "datagram"] {
-        if root.0.join(endpoint).try_exists()? {
+        if root.path().join(endpoint).try_exists()? {
             return Err(format!("SDK left the original {endpoint} listener open").into());
         }
     }

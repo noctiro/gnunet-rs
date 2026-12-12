@@ -20,7 +20,7 @@ pub struct Capacity {
     /// Retained domain-effect frames, excluding one original MQ write cursor.
     pub frames: usize,
     /// Retained domain-effect wire bytes, including each reserved SEND result.
-    /// Native RX, staging, and one erased SEND result spare are separate.
+    /// Native RX, staging and erased result, ACK and incoming spares are separate.
     pub bytes: usize,
     /// Maximum bytes offered by each native IPC read/write.
     pub io_slice: usize,

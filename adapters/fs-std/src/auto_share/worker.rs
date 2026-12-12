@@ -471,7 +471,7 @@ fn restore_members(request: &Load, root: &Directory, stop: &Stop) -> Result<Fram
             .zip(&wanted)
             .any(|(actual, (name, kind))| {
                 gnunet_native::os_bytes::encode(&actual.native).as_ref() != *name
-                    || actual.kind != *kind
+                    || actual.stamp.kind != *kind
             })
     {
         return Err(Error::Binding(

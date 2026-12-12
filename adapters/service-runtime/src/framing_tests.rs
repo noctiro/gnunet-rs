@@ -1929,7 +1929,12 @@ fn fixed_frame_spare_recovers_original_storage_only_after_complete_writes()
                 completed_frames: 1,
             }
         );
-        let recycled = spare.prepare()?;
+        let mut slot = Some(spare);
+        assert!(matches!(
+            FixedFrameSpare::select(&mut slot, 0),
+            Err(Error::InvalidInput)
+        ));
+        let recycled = FixedFrameSpare::select(&mut slot, 8)?.prepare()?;
         assert_eq!(recycled.as_ptr(), second_allocation);
         assert_eq!(recycled.bytes(), &[0; 8]);
         assert_eq!(io.charged_bytes(), 0);
@@ -1980,6 +1985,56 @@ fn tagged_write_reuses_storage_without_releasing_the_partial_origin()
         let mut received = [0; 8];
         peer.read_exact(&mut received).await?;
         assert_eq!(received.as_slice(), original.as_slice());
+        Ok(())
+    })
+}
+
+#[test]
+fn tagged_writes_fill_distinct_matching_spares_only_after_the_last_byte()
+-> Result<(), Box<dyn std::error::Error>> {
+    runtime()?.block_on(async {
+        let (connection, mut peer) = pair().await?;
+        let mut io = Framed::new(connection, limits(Accounting::Retained, 4, 16, 2))?;
+        let mut spares = [
+            FixedFrameSpare::new(9)?,
+            FixedFrameSpare::new(8)?,
+            FixedFrameSpare::new(8)?,
+        ];
+        let mut allocations = Vec::new();
+        for origin in [1, 2] {
+            let mut bytes = spares[1].prepare_append()?;
+            assert!(bytes.is_empty());
+            assert_eq!(bytes.capacity(), 8);
+            bytes.extend_from_slice(&frame(origin));
+            allocations.push(bytes.as_ptr());
+            io.enqueue_owned(OwnedFrame::from_zeroizing(bytes), origin, Class::Ordinary)
+                .map_err(|rejected| rejected.reason)?;
+        }
+        for origin in [1, 2] {
+            for complete in [false, true] {
+                let progress = poll_fn(|cx| io.poll_write_with_spares(cx, &mut spares)).await?;
+                assert_eq!(
+                    progress,
+                    WriteProgress {
+                        origin,
+                        bytes: 4,
+                        complete
+                    }
+                );
+                if !complete {
+                    let extra = spares[usize::from(origin)].prepare()?;
+                    assert!(!allocations.contains(&extra.as_ptr()));
+                }
+            }
+        }
+        let mut received = [0; 16];
+        peer.read_exact(&mut received).await?;
+        assert_eq!(received.as_slice(), [frame(1), frame(2)].concat());
+        for (spare, original) in spares[1..].iter_mut().zip(allocations) {
+            let recovered = spare.prepare()?;
+            assert_eq!(recovered.as_ptr(), original);
+            assert_eq!(recovered.bytes(), &[0; 8]);
+        }
         Ok(())
     })
 }

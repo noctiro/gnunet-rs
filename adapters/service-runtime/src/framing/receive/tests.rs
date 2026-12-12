@@ -102,6 +102,29 @@ fn recycled_body_reuses_its_allocation_and_keeps_the_next_read_cursor() -> Resul
 }
 
 #[test]
+fn detached_payload_reuse_obeys_full_capacity_and_partial_read_boundaries() -> Result<(), Error> {
+    let bytes = [0, 8, 0, 99, 1, 2, 3, 4];
+    let mut reader = ReadBounds::new(4..=8, 8)?.bind(bytes.as_slice());
+    let mut cx = Context::from_waker(Waker::noop());
+    reader.recycle_payload(FrameBuffer::copy_from(&[0xff], 8)?.freeze());
+    assert_eq!(reader.retained_bytes(), 0);
+
+    let payload = FrameBuffer::copy_from(&[0xff], 7)?.freeze();
+    let original = payload.as_ptr();
+    reader.recycle_payload(payload);
+    assert_eq!(reader.retained_bytes(), 8);
+    assert!(reader.is_erased());
+    assert!(matches!(reader.poll_read(&mut cx), Poll::Ready(Ok(_))));
+    reader.recycle_payload(FrameBuffer::copy_from(&[0x73], 7)?.freeze());
+    assert_eq!(reader.progress(), Some((HEADER_LEN, bytes.len())));
+    assert!(matches!(reader.poll_read(&mut cx), Poll::Ready(Ok(_))));
+    let complete = reader.frame().ok_or(Error::NotReady)?;
+    assert_eq!(complete, bytes);
+    assert_eq!(complete[7..].as_ptr(), original);
+    Ok(())
+}
+
+#[test]
 fn cached_and_transferable_frames_reuse_a_compatible_allocation() -> Result<(), Error> {
     const LIMIT: usize = 64;
     const HEADROOM: usize = 4;
@@ -156,6 +179,31 @@ fn cached_and_transferable_frames_reuse_a_compatible_allocation() -> Result<(), 
     ));
     assert_eq!(reader.retained_bytes(), 0);
     assert_eq!(reader.progress(), Some((HEADER_LEN, HEADER_LEN)));
+    Ok(())
+}
+
+#[test]
+fn idle_keeps_only_one_small_backing_and_drops_burst_storage() -> Result<(), Error> {
+    let mut backing = Backing::default();
+    let limit = CACHE_REUSE_BYTES * 3;
+    for (cached, transfer, expected) in [
+        (64, 512, 512),
+        (512, 64, 512),
+        (64, CACHE_REUSE_BYTES + 1, 64),
+        (CACHE_REUSE_BYTES + 1, CACHE_REUSE_BYTES, CACHE_REUSE_BYTES),
+        (CACHE_REUSE_BYTES + 1, CACHE_REUSE_BYTES + 1, 0),
+    ] {
+        for (body, size) in [(Body::Cached, cached), (Body::Transferable, transfer)] {
+            let mut frame = FrameBuffer::zeroed(size, 0)?;
+            frame.fill(0x73);
+            backing.recycle(body, frame.freeze(), limit);
+        }
+        backing.trim_idle();
+        assert!(backing.is_erased());
+        assert_eq!(backing.retained_bytes(), expected);
+        assert_eq!(backing.get(Body::Cached).retained_bytes(), expected);
+        backing = Backing::default();
+    }
     Ok(())
 }
 

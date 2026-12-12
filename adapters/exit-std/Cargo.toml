@@ -24,6 +24,7 @@ tokio = { workspace = true, features = ["net", "time", "rt"] }
 [lints]
 workspace = true
 [dev-dependencies]
+gnunet-test-fixtures.workspace = true
 gnunet-cadet = { workspace = true, features = ["service"] }
 gnunet-cadet-host = { workspace = true, features = ["service"] }
 tokio = { workspace = true, features = ["io-util"] }

@@ -182,17 +182,22 @@ impl Link {
     }
 
     /// Retain the validated SEND suffix after its peer has reserved a queue slot.
-    /// Large input can transfer its allocation, including the original prefix.
+    /// A suitably sized cache or large input moves with its original prefix.
     pub(crate) fn retain_body(&mut self, prefix: usize) -> Result<OwnedFrame, Error> {
         let State::Online(io) = &mut self.state else {
             return Err(Error::NotReady);
         };
-        io.with_frame_input(|mut input| {
+        io.with_retainable_frame_input(MAX_MESSAGE_SIZE, |mut input| {
             input.skip_prefix(prefix)?;
-            let body = input.try_retain(MAX_MESSAGE_SIZE)?;
-            Ok(body)
+            input.try_retain(MAX_MESSAGE_SIZE)
         })
         .ok_or(Error::NotReady)?
+    }
+
+    pub(crate) fn recycle_body(&mut self, message: OwnedFrame) {
+        if let State::Online(io) = &mut self.state {
+            io.recycle_payload(message);
+        }
     }
 
     pub(crate) fn release(&mut self) {
@@ -288,16 +293,11 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn large_send_keeps_its_payload_address_across_admission_and_replacement() -> TestResult {
+    async fn send_moves_suitable_backing_and_reuses_it_after_staging() -> TestResult {
         use gnunet_tcp_communicator_core::services::Transport;
 
         let (client, service) = crate::test_support::pair().await?;
         let mut link = Link::new_transport(Connection::from_tcp(client), MAX_MESSAGE_SIZE, 1)?;
-        let mut wire = vec![0x35; 8192];
-        let length = u16::try_from(wire.len())?;
-        wire[..2].copy_from_slice(&length.to_be_bytes());
-        wire[2..4].copy_from_slice(&1209u16.to_be_bytes());
-        wire[48..50].copy_from_slice(&(length - 48).to_be_bytes());
         let mut service = service;
         for generation in 0..2 {
             if generation != 0 {
@@ -308,29 +308,41 @@ mod tests {
                 service = replacement;
             }
             tokio::time::timeout(Duration::from_secs(2), async {
-                service.write_all(&wire).await?;
-                while link.frame().is_none() {
-                    poll_fn(|cx| link.poll_rx(cx)).await?;
-                }
-                let ready = link.frame().ok_or(Error::NotReady)?;
-                let Transport::Send(_, _, _, message) = Transport::decode(ready)? else {
-                    return Err(Error::Malformed.into());
-                };
-                let payload = message.as_ptr();
-                let prefix = ready.len() - message.len();
-                if !matches!(link.retain_body(wire.len()), Err(Error::Truncated))
-                    || link.frame() != Some(wire.as_slice())
-                {
-                    return Err(
-                        "refused retention must preserve the complete original frame".into(),
-                    );
-                }
-                let held = link.retain_body(prefix)?;
-                if held.bytes().as_ptr() != payload
-                    || held.bytes() != &wire[prefix..]
-                    || !link.input_idle()
-                {
-                    return Err("large SEND must transfer the original buffer on this MQ".into());
+                let mut previous = None;
+                for length in [1072u16, 1072, 8192] {
+                    let mut wire = vec![0x35; usize::from(length)];
+                    wire[..2].copy_from_slice(&length.to_be_bytes());
+                    wire[2..4].copy_from_slice(&1209u16.to_be_bytes());
+                    wire[48..50].copy_from_slice(&(length - 48).to_be_bytes());
+                    service.write_all(&wire).await?;
+                    while link.frame().is_none() {
+                        poll_fn(|cx| link.poll_rx(cx)).await?;
+                    }
+                    let ready = link.frame().ok_or(Error::NotReady)?;
+                    let Transport::Send(_, _, _, message) = Transport::decode(ready)? else {
+                        return Err(Error::Malformed.into());
+                    };
+                    let payload = message.as_ptr();
+                    let prefix = ready.len() - message.len();
+                    if !matches!(link.retain_body(wire.len()), Err(Error::Truncated))
+                        || link.frame() != Some(wire.as_slice())
+                    {
+                        return Err(
+                            "refused retention must preserve the complete original frame".into(),
+                        );
+                    }
+                    let held = link.retain_body(prefix)?;
+                    if held.bytes().as_ptr() != payload
+                        || held.bytes() != &wire[prefix..]
+                        || !link.input_idle()
+                    {
+                        return Err("SEND must transfer the original buffer on this MQ".into());
+                    }
+                    if length == 1072 {
+                        assert!(previous.is_none_or(|original| original == payload));
+                        previous = Some(payload);
+                    }
+                    link.recycle_body(held);
                 }
                 Ok::<_, Box<dyn std::error::Error>>(())
             })

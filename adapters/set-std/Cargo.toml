@@ -15,3 +15,6 @@ getrandom.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "time"] }
 [lints]
 workspace = true
+
+[dev-dependencies]
+gnunet-test-fixtures.workspace = true

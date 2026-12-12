@@ -6,37 +6,8 @@ use crate::coordinator::{
 };
 use gnunet_service_runtime::{clock::SystemClock, local::Listener};
 use gnunet_vpn::RouteAction;
-use std::{
-    cell::Cell,
-    fs::DirBuilder,
-    num::NonZeroU16,
-    os::unix::fs::DirBuilderExt,
-    rc::Rc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{cell::Cell, num::NonZeroU16, rc::Rc, time::Duration};
 use tokio::{runtime::Builder, sync::Notify, task::LocalSet, time::timeout};
-
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new() -> Result<Self, Box<dyn StdError>> {
-        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let base = if cfg!(target_os = "macos") {
-            PathBuf::from("/private/tmp")
-        } else {
-            std::env::temp_dir()
-        };
-        let path = base.join(format!("gvpn-{}-{nonce:x}", std::process::id()));
-        DirBuilder::new().mode(0o700).create(&path)?;
-        Ok(Self(path))
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _cleanup = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 async fn route(control: &Controller, action: RouteAction) -> io::Result<RouteRequest> {
     loop {
@@ -97,12 +68,12 @@ fn application_discovery_defaults_to_regex_and_validates_only_its_selected_limit
 
 #[test]
 fn embedded_readiness_requires_native_settings_and_live_cadet() -> Result<(), Box<dyn StdError>> {
-    let scratch = Scratch::new()?;
+    let scratch = gnunet_test_fixtures::private_directory()?;
     let runtime = Builder::new_current_thread().enable_all().build()?;
     LocalSet::new().block_on(&runtime, async {
         timeout(Duration::from_secs(5), async {
-            let vpn = scratch.0.join("vpn");
-            let cadet = scratch.0.join("cadet");
+            let vpn = scratch.path().join("vpn");
+            let cadet = scratch.path().join("cadet");
             let (control, provider) = application::channel(
                 NonZeroU16::new(1280)
                     .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?,

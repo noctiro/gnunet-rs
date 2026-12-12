@@ -6,7 +6,7 @@ use gnunet_seti_client_host::{
     clock::{ClockSample, ClockSubscription, RuntimeClock, SystemClock},
     ipc::{self, Request, Response},
 };
-use std::{error::Error, path::PathBuf, sync::Arc, time::Duration};
+use std::{error::Error, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
@@ -44,22 +44,6 @@ impl RuntimeClock for AheadClock {
     }
 }
 
-struct Directory(PathBuf);
-impl Directory {
-    fn new() -> Result<Self, Failure> {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("gseti-{}-{stamp}", std::process::id()));
-        std::fs::create_dir(&path)?;
-        Ok(Self(path))
-    }
-}
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _cleanup = std::fs::remove_dir_all(&self.0);
-    }
-}
 async fn frame(stream: &mut UnixStream) -> Result<Vec<u8>, Failure> {
     let mut header = [0; 4];
     stream.read_exact(&mut header).await?;
@@ -242,10 +226,10 @@ async fn incoming<'id>(client: &mut Client<'id>, until: Instant) -> Result<Incom
 }
 #[test]
 fn original_set_cancel_listener_lease_and_reconnect_are_distinct() -> Result<(), Failure> {
-    let directory = Directory::new()?;
+    let directory = gnunet_test_fixtures::private_directory()?;
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
         tokio::time::timeout(Duration::from_secs(8), async {
-            let socket = directory.0.join("seti.sock");
+            let socket = directory.path().join("seti.sock");
             let actor = tokio::spawn(actor(UnixListener::bind(&socket)?));
             let clock = Arc::new(SystemClock);
             let source = || EndpointSource::unix_with_clock(socket.clone(), clock.clone());

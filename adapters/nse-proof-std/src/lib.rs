@@ -8,6 +8,7 @@ use gnunet_native::{
 };
 use namespace::Namespace;
 use std::{
+    ffi::OsString,
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
     path::PathBuf,
@@ -82,6 +83,7 @@ struct Pending {
 /// Callers serialize namespace administration and exclude hostile mutation.
 pub struct Store {
     namespace: Namespace,
+    staging_name: OsString,
     unknown: Option<Pending>,
     directory_sync: DirectorySync,
 }
@@ -96,6 +98,7 @@ impl Store {
             .map_err(|cause| error(Stage::DirectorySync, Outcome::Unknown, cause))?;
         let store = Self {
             namespace,
+            staging_name: OsString::new(),
             unknown: None,
             directory_sync,
         };
@@ -172,9 +175,9 @@ impl Store {
             ));
         }
         self.fence()?;
-        let (name, mut file) = self
+        let mut file = self
             .namespace
-            .staging()
+            .staging(&mut self.staging_name)
             .map_err(|cause| error(Stage::Create, Outcome::NotCommitted, cause))?;
         let prepared = (|| {
             let mut offset = 0;
@@ -197,12 +200,12 @@ impl Store {
             self.fence()
         })();
         if let Err(mut original) = prepared {
-            original.cleanup = self.namespace.discard(&name, &file).err();
+            original.cleanup = self.namespace.discard(&self.staging_name, &file).err();
             return Err(original);
         }
         // Keep this exact file even on a failed publication request. No later
         // read of a different inode with equal bytes can settle its effects.
-        let result = self.namespace.publish(&name, &file);
+        let result = self.namespace.publish(&self.staging_name, &file);
         self.unknown = Some(Pending { bytes, file });
         result.map_err(|cause| error(Stage::Rename, Outcome::Unknown, cause))?;
         after_rename();

@@ -87,7 +87,6 @@ pub(crate) fn stamp(file: &File) -> Result<Stamp, SourceError> {
 #[derive(Debug)]
 pub(crate) struct Name {
     pub native: OsString,
-    pub kind: Kind,
     pub stamp: Stamp,
 }
 fn at_entry(name: OsString, cause: SourceError) -> SourceError {
@@ -219,7 +218,6 @@ impl FrameSource {
             names.try_reserve(1).map_err(|_| SourceError::Limit)?;
             names.push(Name {
                 native: name,
-                kind: observed.kind,
                 stamp: observed,
             });
         }
@@ -238,6 +236,14 @@ impl FrameSource {
             names_bytes,
         })
     }
+    #[cfg(feature = "extraction")]
+    pub fn retained_names_bytes(&self) -> Option<usize> {
+        let rows = self.names.capacity().checked_mul(size_of::<Name>())?;
+        self.names.iter().try_fold(rows, |total, name| {
+            total.checked_add(name.native.capacity())
+        })
+    }
+
     pub fn verify(&self) -> Result<(), SourceError> {
         if stamp(&self.file)? != self.stamp {
             return Err(SourceError::Changed);

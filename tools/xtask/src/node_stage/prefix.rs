@@ -294,25 +294,6 @@ pub(super) fn copy_new(input: &File, destination: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{path::PathBuf, time::SystemTime};
-
-    struct Scratch(PathBuf);
-    impl Scratch {
-        fn new(purpose: &str) -> Result<Self> {
-            let path = std::env::temp_dir().join(format!(
-                "gnunet-node-{purpose}-{}-{}",
-                std::process::id(),
-                SystemTime::UNIX_EPOCH.elapsed()?.as_nanos()
-            ));
-            fs::create_dir(&path)?;
-            Ok(Self(path))
-        }
-    }
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _removed = fs::remove_dir_all(&self.0);
-        }
-    }
 
     #[test]
     fn unix_communicator_profile_follows_target_availability() -> Result<()> {
@@ -329,7 +310,7 @@ mod tests {
 
     #[test]
     fn staged_desktop_assets_match_the_selected_target() -> Result<()> {
-        let scratch = Scratch::new("service")?;
+        let scratch = gnunet_test_fixtures::private_directory()?;
         for (os, expected) in [
             ("linux", &["README.md", "gnunet-node.service"][..]),
             ("macos", &["README.md", "org.gnunet.node.plist"]),
@@ -337,7 +318,7 @@ mod tests {
             ("windows", &["README.md", "register-gnunet-node.ps1"]),
         ] {
             let target = Target::from_cfg(os.to_owned(), &format!("target_os=\"{os}\""))?;
-            let output = scratch.0.join(os);
+            let output = scratch.path().join(os);
             let prefix = "/opt/gnunet-2.0+node";
             let install = (os != "windows").then_some(std::ffi::OsStr::new(prefix));
             let service = service::Assets::new(target.platform(), install)?;
@@ -388,8 +369,8 @@ mod tests {
         const PRIVATE: &[u8] =
             include_bytes!("../../../../crates/gnunet-hello/tests/fixtures/normal.url");
 
-        let scratch = Scratch::new("bootstrap")?;
-        let private = scratch.0.join("private");
+        let scratch = gnunet_test_fixtures::private_directory()?;
+        let private = scratch.path().join("private");
         fs::create_dir(&private)?;
         fs::write(private.join("fixture.url"), PRIVATE)?;
         let target = Target::from_cfg("linux".to_owned(), "target_os=\"linux\"")?;
@@ -403,7 +384,7 @@ mod tests {
             ("private", Directory(private), Some(("0000.hello", PRIVATE))),
             ("disabled", Disabled, None),
         ] {
-            let output = scratch.0.join(name);
+            let output = scratch.path().join(name);
             Data::load(&selection, None)?.stage(&output, &target, &service)?;
             let data = output.join(DATA);
             let hellos = data.join("hellos");
@@ -444,14 +425,14 @@ mod tests {
 
     #[test]
     fn stage_node_preserves_installed_gnunet_catalogs() -> Result<()> {
-        let scratch = Scratch::new("locale")?;
-        let input = scratch.0.join("input");
+        let scratch = gnunet_test_fixtures::private_directory()?;
+        let input = scratch.path().join("input");
         let messages = input.join("fr/LC_MESSAGES");
         fs::create_dir_all(&messages)?;
         let mut catalog = [0_u8; 28];
         catalog[..4].copy_from_slice(&[0xde, 0x12, 0x04, 0x95]);
         fs::write(messages.join("gnunet.mo"), catalog)?;
-        let output = scratch.0.join("output");
+        let output = scratch.path().join("output");
         let target = Target::resolve(None)?;
         let service = service::Assets::new(target.platform(), None)?;
         Data::load(&bootstrap::Selection::Disabled, Some(&input))?

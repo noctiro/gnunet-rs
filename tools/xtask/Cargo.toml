@@ -13,3 +13,6 @@ workspace = true
 gnunet-native.workspace = true
 serde_json = { workspace = true, features = ["std"] }
 sha2.workspace = true
+
+[dev-dependencies]
+gnunet-test-fixtures.workspace = true

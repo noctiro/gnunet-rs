@@ -5,30 +5,10 @@ use super::{
 };
 use gnunet_snapshot_host::backend::{Limits as SnapshotLimits, Store};
 use gnunet_transport_dv_crypto::Instance;
-use std::{fs, future::poll_fn, path::PathBuf, time::SystemTime};
+use std::future::poll_fn;
 use zeroize::Zeroizing;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
-
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new() -> TestResult<Self> {
-        let unique = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)?
-            .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("gnunet-dv-store-{}-{unique}", std::process::id()));
-        fs::create_dir(&path)?;
-        Ok(Self(path))
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _cleanup = fs::remove_dir_all(&self.0);
-    }
-}
 
 fn on_disk_image(rows: &[(u8, PeerId, u64)]) -> Zeroizing<Vec<u8>> {
     let mut body = b"GNDVM001".to_vec();
@@ -65,8 +45,8 @@ fn refused<T>(result: Result<T, super::Error>, reason: Protocol) -> TestResult {
 
 #[test]
 fn inserts_and_canceled_replacements_preserve_the_catalog_on_reopen() -> TestResult {
-    let scratch = Scratch::new()?;
-    let path = scratch.0.join("catalog");
+    let scratch = gnunet_test_fixtures::private_directory()?;
+    let path = scratch.path().join("catalog");
     let limits = Limits { records: 3 };
     let raw_limits = SnapshotLimits {
         body_bytes: 16 + 3 * 48,
@@ -138,8 +118,8 @@ fn inserts_and_canceled_replacements_preserve_the_catalog_on_reopen() -> TestRes
 
 #[test]
 fn install_failure_fences_the_original_canceled_job_after_publication() -> TestResult {
-    let scratch = Scratch::new()?;
-    let path = scratch.0.join("catalog");
+    let scratch = gnunet_test_fixtures::private_directory()?;
+    let path = scratch.path().join("catalog");
     let limits = Limits { records: 1 };
     let crypto = Instance::new();
     let source = crypto.source(PeerId([9; 32]), 1, 100)?;

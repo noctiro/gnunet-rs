@@ -12,31 +12,12 @@ use gnunet::{
     },
 };
 use gnunet_program_host::helpers::Target;
-use std::{
-    ffi::OsString,
-    path::PathBuf,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{ffi::OsString, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
 };
 use zeroize::Zeroizing;
-
-struct Directory(PathBuf);
-impl Directory {
-    fn new() -> Result<Self> {
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.subsec_nanos();
-        let directory = std::env::temp_dir().join(format!("gr-{}-{stamp:x}", std::process::id()));
-        std::fs::create_dir(&directory)?;
-        Ok(Self(directory))
-    }
-}
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _cleanup = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 async fn request(stream: &mut UnixStream) -> Result<Zeroizing<Vec<u8>>> {
     let mut header = [0; 4];
@@ -133,13 +114,13 @@ fn combined_store_issue_and_list_use_one_identity_and_original_service_replies()
             Action::TicketList
         ]
     );
-    let dir = Directory::new()?;
+    let dir = gnunet_test_fixtures::private_directory()?;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(async {
-            let identity_path = dir.0.join("id");
-            let service_path = dir.0.join("rc");
+            let identity_path = dir.path().join("id");
+            let service_path = dir.path().join("rc");
             let identity_listener = UnixListener::bind(&identity_path)?;
             let service_listener = UnixListener::bind(&service_path)?;
             let original_identity = async {

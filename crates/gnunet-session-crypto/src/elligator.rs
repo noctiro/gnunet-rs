@@ -5,7 +5,7 @@ use crate::{
     exchange::{DhSecret, EcdhePublic, EcdheSecret},
     hkdf_extract,
 };
-use crypto_bigint::{Choice, CtEq, CtGt, CtLt, CtSelect, U256, const_monty_params};
+use crypto_bigint::{Choice, CtEq, CtGt, CtLt, U256, const_monty_params};
 use curve25519_dalek::{
     edwards::{CompressedEdwardsY, EdwardsPoint},
     traits::Identity,
@@ -29,20 +29,19 @@ const HALF: U256 =
     U256::from_be_hex("3ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff6");
 const ROOT: U256 =
     U256::from_be_hex("0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe");
-fn a() -> Field {
-    Field::new(&U256::from_u64(486662))
-}
+const MONTGOMERY_A: Field = Field::new(&U256::from_u64(486662));
+const SQRT_MINUS_ONE: Field = Field::new(&U256::from_be_hex(
+    "2b8324804fc1df0b2b4d00993dfbd7a72f431806ad2fe478c4ee1b274a0ea0b0",
+));
+
 fn inv(x: Field) -> Field {
     x.pow(&INVERSE)
 }
 fn least_root(x: Field) -> Field {
     let first = x.pow(&ROOT);
-    let alt = first
-        * Field::new(&U256::from_be_hex(
-            "2b8324804fc1df0b2b4d00993dfbd7a72f431806ad2fe478c4ee1b274a0ea0b0",
-        ));
-    let candidate = Field::ct_select(&alt, &first, (first * first).ct_eq(&x));
-    Field::ct_select(&candidate, &-candidate, candidate.retrieve().ct_gt(&HALF))
+    let alt = first * SQRT_MINUS_ONE;
+    let candidate = alt.select(&first, first.square().ct_eq(&x));
+    candidate.select(&-candidate, candidate.retrieve().ct_gt(&HALF))
 }
 /// Exact opaque32-byte representative, including the two random top bits.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -74,11 +73,11 @@ pub fn decode(repr: Representative) -> Decoded {
     let mut bytes = repr.0;
     bytes[31] &= 63;
     let r = Field::new(&U256::from_le_slice(&bytes));
-    let w = -a() * inv(Field::ONE + Field::new(&U256::from_u64(2)) * r * r);
-    let g = w * w * w + a() * w * w + w;
+    let w = -MONTGOMERY_A * inv(Field::ONE + r.square().double());
+    let g = w.square() * (w + MONTGOMERY_A) + w;
     let leg = g.pow(&HALF);
     let high = leg.ct_eq(&Field::ONE) | leg.ct_eq(&Field::ZERO);
-    let point = Field::ct_select(&(-w - a()), &w, high);
+    let point = (-w - MONTGOMERY_A).select(&w, high);
     Decoded {
         public: EcdhePublic::from_bytes(point.retrieve().to_le_bytes().into()),
         high_y: bool::from(high),
@@ -94,11 +93,11 @@ pub fn encode(public: EcdhePublic, random_tweak: u8) -> Result<Representative, E
         return Err(Error::InvalidInput);
     }
     let x = Field::new(&raw);
-    let b = -x * inv(x + a());
-    let b = Field::ct_select(&b, &inv(b), Choice::from_u8_eq(random_tweak & 1, 1));
-    let c = b * inv(Field::new(&U256::from_u64(2)));
+    let b = -x * inv(x + MONTGOMERY_A);
+    let b = b.select(&inv(b), Choice::from_u8_eq(random_tweak & 1, 1));
+    let c = b.div_by_2();
     let root = least_root(c);
-    let valid = (root * root).ct_eq(&c);
+    let valid = root.square().ct_eq(&c);
     let mut bytes: [u8; 32] = root.retrieve().to_le_bytes().into();
     bytes[31] |= ((random_tweak >> 1) & 1) << 7;
     bytes[31] |= ((random_tweak >> 2) & 1) << 6;

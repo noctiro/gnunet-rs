@@ -19,6 +19,41 @@ fn row(uid: u64) -> Stored {
 }
 
 #[test]
+fn draining_reuses_one_page_without_carrying_uid_rank_or_replication() -> Result<(), TryReserveError>
+{
+    let mut rows = Rows::default();
+    let last = 2 * PAGE_ROWS as u64 + 1;
+    for uid in 1..=last {
+        let mut stored = row(uid);
+        stored.meta.replication = 8;
+        rows.prepare_append(stored)?.publish();
+    }
+    let address = rows.pages[2].data.as_ptr();
+    rows.delete_sorted(1..=last, |_| {});
+    assert_eq!(rows.pages.len(), 1);
+    assert_eq!(rows.pages[0].data.as_ptr(), address);
+    assert_eq!(rows.len(), 0);
+    assert_eq!(rows.iter().len(), 0);
+    assert!(rows.get(last).is_none());
+    assert!(rows.by_rank(0).is_none());
+    assert!(rows.highest_replication(|_| 0).is_none());
+    drop(rows.prepare_append(row(last + 1))?);
+    assert!(rows.iter().next().is_none());
+    rows.prepare_append(row(last + 2))?.publish();
+    assert_eq!(rows.pages[0].data.as_ptr(), address);
+    assert_eq!(rows.by_rank(0).map(|entry| entry.meta.uid), Some(last + 2));
+    assert_eq!(
+        rows.highest_replication(|count| {
+            assert_eq!(count, 1);
+            0
+        })
+        .map(|entry| entry.meta.uid),
+        Some(last + 2)
+    );
+    Ok(())
+}
+
+#[test]
 fn cross_page_eviction_reclaims_pages_and_keeps_exact_ranks() -> Result<(), TryReserveError> {
     let mut rows = Rows::default();
     let page = PAGE_ROWS as u64;

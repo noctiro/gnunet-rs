@@ -20,7 +20,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -89,10 +89,8 @@ fn bounded_capacity_original_rids_and_clock_loss_after_partial_write()
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let dir = std::env::temp_dir().join(format!("gvpn-ipc-{}-{nonce:x}", std::process::id()));
-        std::fs::create_dir(&dir)?;
-        let path = dir.join("a");
+        let directory = gnunet_test_fixtures::private_directory()?;
+        let path = directory.path().join("a");
         let listener = UnixListener::bind(&path)?;
         let clock = Arc::new(Clock {
             fail: AtomicBool::new(false),
@@ -262,7 +260,6 @@ fn bounded_capacity_original_rids_and_clock_loss_after_partial_write()
         drop(a);
         drop(b);
         drop(listener);
-        std::fs::remove_dir_all(dir)?;
         result?;
         if let Some(error) = stopped.failure {
             return Err(error.into());

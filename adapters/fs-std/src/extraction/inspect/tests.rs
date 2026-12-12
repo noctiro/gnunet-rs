@@ -34,6 +34,44 @@ impl Drop for Directory {
 }
 
 #[test]
+fn publish_helper_rechecks_each_file_when_reusing_empty_metadata() -> Result<(), Box<dyn StdError>>
+{
+    let directory = Directory::new()?;
+    let first = directory.0.join("a-first");
+    let last = directory.0.join("z-last");
+    fs::create_dir(&first)?;
+    fs::create_dir(&last)?;
+    let changed = first.join("changed");
+    let other = directory.0.join("middle");
+    let nested = last.join("nested");
+    for file in [&changed, &other, &nested] {
+        fs::write(file, b"original")?;
+    }
+    let mut visited = Vec::new();
+    let mut address = None;
+    let settings = MetadataSettings::new(true, None, None)?;
+    let result = scan_publish_helper(&directory.0, settings, |event| {
+        if let PublishHelperEvent::Metadata { path, metadata } = event {
+            if let Some(original) = address {
+                assert_eq!(metadata.as_ptr(), original);
+            }
+            address = Some(metadata.as_ptr());
+            visited.push(path.to_owned());
+            if path == other {
+                fs::write(&changed, b"replaced after counting")?;
+            }
+        }
+        Ok(())
+    });
+    assert_eq!(visited, [nested, other]);
+    assert!(matches!(
+        result,
+        Err(Error::Source(source::SourceError::Changed))
+    ));
+    Ok(())
+}
+
+#[test]
 fn publish_helper_refuses_a_file_changed_after_counting() -> Result<(), Box<dyn StdError>> {
     let directory = Directory::new()?;
     let file = directory.0.join("source.txt");

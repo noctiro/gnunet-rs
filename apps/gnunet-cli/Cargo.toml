@@ -204,6 +204,7 @@ tokio = { workspace = true, features = ["rt", "net", "time"], optional = true }
 zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
+gnunet-test-fixtures.workspace = true
 tokio = { workspace = true, features = ["macros", "io-util", "sync"] }
 
 [target.'cfg(any(unix, windows))'.dependencies]

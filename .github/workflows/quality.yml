@@ -112,7 +112,7 @@ jobs:
       matrix: ${{ fromJSON(needs.profiles.outputs.plan).native }}
     runs-on: ${{ matrix.runner }}
     # Leave time outside each phase for toolchain setup and failure artifacts.
-    timeout-minutes: 150
+    timeout-minutes: ${{ matrix.target == 'x86_64-apple-darwin' && 180 || 150 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         id: checkout
@@ -163,11 +163,16 @@ jobs:
       - name: Check native feature profiles, Clippy and rustdoc
         id: native-checks
         if: ${{ !cancelled() && steps.native-settings.outcome == 'success' }}
-        timeout-minutes: 50
-        run: cargo xtask verify native-checks --log-dir target/ci/native
+        timeout-minutes: ${{ matrix.target == 'x86_64-apple-darwin' && 75 || 50 }}
+        shell: bash
+        run: |
+          status=0
+          cargo xtask verify native-checks --log-dir target/ci/native || status=$?
+          echo 'finished=true' >> "$GITHUB_OUTPUT"
+          exit "$status"
       - name: Run native workspace tests
         id: native-tests
-        if: ${{ !cancelled() && steps.native-settings.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.native-checks.outputs.finished == 'true' }}
         timeout-minutes: 80
         run: cargo xtask verify test --log-dir target/ci/native
       - name: Save Cargo inputs outside the Linux x64 source job

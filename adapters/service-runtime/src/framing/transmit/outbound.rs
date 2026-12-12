@@ -60,23 +60,70 @@ impl FixedFrameSpare {
         })
     }
 
-    /// Take a compact zeroed frame for encoding, allocating if the spare is empty.
-    /// A compact frame needs no backing allowance when admitted later.
-    pub fn prepare(&mut self) -> Result<FrameBuffer, Error> {
-        if let Some(buffer) = self.buffer.take() {
+    /// Keep a matching spare, replacing incompatible storage only after
+    /// validating the new frame size. This does not allocate a frame.
+    ///
+    /// # Errors
+    /// An invalid size leaves the current slot intact.
+    pub fn select(slot: &mut Option<Self>, bytes: usize) -> Result<&mut Self, Error> {
+        let Some(spare) = slot else {
+            return Ok(slot.insert(Self::new(bytes)?));
+        };
+        if spare.bytes != bytes {
+            *spare = Self::new(bytes)?;
+        }
+        Ok(spare)
+    }
+
+    /// The exact allocation and wire size this spare accepts.
+    #[must_use]
+    pub const fn frame_bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub(in crate::framing) fn accepts(&self, bytes: usize) -> bool {
+        self.buffer.is_none() && self.bytes == bytes
+    }
+
+    /// Move only recovered, erased storage to an encoder that selects its
+    /// output size later. An empty spare never triggers an allocation here.
+    pub fn take_recovered(&mut self) -> Option<FrameBuffer> {
+        self.buffer.take()
+    }
+
+    fn take_buffer(&mut self) -> Result<FrameBuffer, Error> {
+        if let Some(buffer) = self.take_recovered() {
             return Ok(buffer);
         }
-        let buffer = FrameBuffer::zeroed(self.bytes, 0)?;
+        let buffer = FrameBuffer::with_capacity(self.bytes)?;
         if buffer.retained_bytes() != self.bytes {
             return Err(Error::Capacity);
         }
         Ok(buffer)
     }
 
+    /// Reserve an empty, erased vector for an encoder that appends in order.
+    /// Its capacity is exactly [`Self::frame_bytes`].
+    ///
+    /// # Errors
+    /// Returns `Capacity` if a compact allocation cannot be obtained.
+    pub fn prepare_append(&mut self) -> Result<Zeroizing<Vec<u8>>, Error> {
+        let mut bytes = Zeroizing::new(self.take_buffer()?.freeze().into_bytes());
+        bytes.clear();
+        Ok(bytes)
+    }
+
+    /// Take a compact zeroed frame for encoding, allocating if the spare is empty.
+    /// A compact frame needs no backing allowance when admitted later.
+    pub fn prepare(&mut self) -> Result<FrameBuffer, Error> {
+        let mut buffer = self.take_buffer()?;
+        buffer.try_set_extent(self.bytes, 0)?;
+        Ok(buffer)
+    }
+
     pub(super) fn recover(&mut self, frame: OutboundFrame) {
-        if self.buffer.is_none()
-            && let OutboundFrame::Whole(FrameStorage::Unique(frame)) = frame
-            && frame.len() == self.bytes
+        if let OutboundFrame::Whole(FrameStorage::Unique(frame)) = frame
+            && self.accepts(frame.len())
             && frame.retained_bytes() == self.bytes
         {
             self.buffer = Some(frame.into_zeroed_buffer());

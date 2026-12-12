@@ -6,6 +6,7 @@
 //! Call shutdown to join the original worker; Drop closes sockets and requests
 //! termination but makes no claim that an outstanding filesystem call finished.
 mod credentials;
+mod reply;
 mod request;
 #[cfg(all(test, feature = "backend"))]
 mod tests;
@@ -19,12 +20,13 @@ use gnunet_resources::{PackedSlot, PackedSlots};
 use gnunet_service_runtime::{
     accepted::{AcceptState, SocketEvent},
     clock::RuntimeClock,
-    framing::{Accounting, Budget, Class, Framed, Limits as FrameLimits, ReadStep},
+    framing::{Accounting, Budget, Framed, Limits as FrameLimits, ReadStep},
     readiness::ReadySlots,
     service::{Listener, PeerAddress, ServiceOptions, ShutdownMode},
 };
 use gnunet_types::Error as ProtocolError;
 use gnunet_wire::official::MAX_MESSAGE_SIZE;
+use reply::Replies;
 use std::{
     fmt,
     future::{Future, poll_fn},
@@ -35,7 +37,7 @@ use std::{
     time::Duration,
 };
 use tokio::time::{Instant, Sleep};
-use worker::{Action, Command, Pending, Reply, Worker};
+use worker::{Action, Command, Pending, Worker};
 
 /// Original native/service/backend failure. Backend uncertainty never becomes
 /// a fabricated failure STATUS; the original physical MQ is closed instead.
@@ -218,6 +220,7 @@ pub struct Server {
     peers: PackedSlots<Peer>,
     ready: ReadySlots,
     worker: Worker,
+    replies: Replies,
     limits: Limits,
     options: ServiceOptions,
     unix: UnixAccess,
@@ -290,6 +293,7 @@ impl Server {
             peers,
             ready,
             worker,
+            replies: Replies::default(),
             limits,
             options,
             unix,
@@ -401,18 +405,7 @@ impl Server {
                             if let Some(peer) = self.peers.get_mut(slot)
                                 && let Some(framed) = &mut peer.framed
                             {
-                                let result = match reply {
-                                    Reply::Status(bytes) => {
-                                        framed.enqueue_copy(&bytes, serial, Class::Ordinary)
-                                    }
-                                    Reply::End(bytes) => {
-                                        framed.enqueue_copy(&bytes, serial, Class::Ordinary)
-                                    }
-                                    Reply::Owned(frame) => framed
-                                        .enqueue_owned(frame, serial, Class::Ordinary)
-                                        .map_err(|error| error.reason),
-                                };
-                                match result {
+                                match self.replies.enqueue(framed, serial, reply) {
                                     Ok(()) => {
                                         self.report.replies = self.report.replies.saturating_add(1)
                                     }
@@ -464,7 +457,7 @@ impl Server {
             }
             return Poll::Ready(());
         };
-        match framed.poll_write(cx) {
+        match self.replies.poll_write(framed, cx) {
             Poll::Ready(Ok(progress)) => {
                 self.report.written_bytes = self
                     .report
@@ -501,6 +494,7 @@ impl Server {
             };
             match self.worker.submit(Command::Request {
                 client: peer.serial,
+                query_buffer: self.replies.take_for(&request),
                 request,
             }) {
                 Ok(job) => {

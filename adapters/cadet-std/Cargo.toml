@@ -56,6 +56,7 @@ gnunet-wire.workspace = true
 tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
+gnunet-test-fixtures.workspace = true
 gnunet-pils = { workspace = true, features = ["service"] }
 socket2.workspace = true
 gnunet-eddsa.workspace = true

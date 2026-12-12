@@ -2,14 +2,8 @@
 //! success is scripted: the real original MQ is physically detached by guards.
 use super::*;
 use gnunet_service_runtime::local::{Listener, Stream};
-use std::{error::Error as StdError, path::PathBuf};
+use std::error::Error as StdError;
 type Failure = Box<dyn StdError>;
-struct Directory(PathBuf);
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _removed = std::fs::remove_dir_all(&self.0);
-    }
-}
 #[track_caller]
 fn check(value: bool) -> Result<(), Failure> {
     if value {
@@ -32,14 +26,8 @@ fn actual_partial_input_detach_retains_forced_trigger_beside_requested() -> Resu
         .build()?
         .block_on(async {
             tokio::time::timeout(Duration::from_secs(3), async {
-                let stamp = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)?
-                    .as_nanos();
-                let path =
-                    std::env::temp_dir().join(format!("set-loss-{}-{stamp:x}", std::process::id()));
-                std::fs::create_dir(&path)?;
-                let directory = Directory(path);
-                let path = directory.0.join("c");
+                let directory = gnunet_test_fixtures::private_directory()?;
+                let path = directory.path().join("c");
                 let listener = Listener::bind(&path)?;
                 let mut set_instance = gnunet_set::Instance::new();
                 let core = Service::new(
@@ -199,13 +187,8 @@ fn expired_channel_gets_independent_cleanup_then_actual_shared_mq_fence() -> Res
         })
 }
 async fn two_channel_retirement() -> Result<(), Failure> {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_nanos();
-    let path = std::env::temp_dir().join(format!("set-two-{}-{stamp:x}", std::process::id()));
-    std::fs::create_dir(&path)?;
-    let directory = Directory(path);
-    let path = directory.0.join("c");
+    let directory = gnunet_test_fixtures::private_directory()?;
+    let path = directory.path().join("c");
     let listener = Listener::bind(&path)?;
     let now = cadet::clock::SystemClock.sample()?.now.as_micros();
     let mut set_instance = gnunet_set::Instance::new();

@@ -1,23 +1,11 @@
 use super::*;
 use gnunet::wire::identity::{Request, Response};
-use std::{
-    error::Error,
-    fs,
-    path::PathBuf,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{error::Error, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixListener,
     sync::mpsc,
 };
-
-struct Scratch(PathBuf);
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _removed = fs::remove_dir_all(&self.0);
-    }
-}
 
 const KEY: [u8; 36] = [
     0, 1, 0, 20, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
@@ -57,14 +45,8 @@ fn live_inventory_uses_original_add_rename_and_delete_after_end() -> Result<()> 
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let scratch = std::env::temp_dir().join(format!(
-            "gnrs-inv-{}-{}",
-            std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-        ));
-        fs::create_dir(&scratch)?;
-        let scratch = Scratch(scratch);
-        let socket = scratch.0.join("id");
+        let scratch = gnunet_test_fixtures::private_directory()?;
+        let socket = scratch.path().join("id");
         let listener = UnixListener::bind(&socket)?;
         let (change, mut changes) = mpsc::unbounded_channel::<Option<&'static [u8]>>();
         let source = tokio::spawn(async move {

@@ -5,25 +5,10 @@ use std::{
     io::{Read, Write},
     os::unix::net::{UnixListener, UnixStream},
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
-    path::PathBuf,
     task::Waker,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 type Failure = Box<dyn std::error::Error>;
-struct Directory(PathBuf);
-impl Directory {
-    fn new() -> Result<Self, Failure> {
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let path = std::env::temp_dir().join(format!("set-reject-{}-{stamp}", std::process::id()));
-        std::fs::create_dir(&path)?;
-        Ok(Self(path))
-    }
-}
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _cleanup = std::fs::remove_dir_all(&self.0);
-    }
-}
 fn check(value: bool) -> Result<(), Failure> {
     if value {
         Ok(())
@@ -136,8 +121,8 @@ fn callback_unwind_rejects_the_offer_without_delivering_it_again() -> Result<(),
         .enable_all()
         .build()?
         .block_on(async {
-            let directory = Directory::new()?;
-            let path = directory.0.join("set.sock");
+            let directory = gnunet_test_fixtures::private_directory()?;
+            let path = directory.path().join("set.sock");
             let socket = UnixListener::bind(&path)?;
             socket.set_nonblocking(true)?;
             let factory = Factory::new(EndpointSource::unix(path))?;
@@ -218,8 +203,8 @@ fn original_prepared_reject_checks_domain_epoch_capacity_and_actual_whole_write(
         .enable_all()
         .build()?
         .block_on(async {
-            let directory = Directory::new()?;
-            let path = directory.0.join("set.sock");
+            let directory = gnunet_test_fixtures::private_directory()?;
+            let path = directory.path().join("set.sock");
             let socket = UnixListener::bind(&path)?;
             socket.set_nonblocking(true)?;
             let factory = Factory::new(EndpointSource::unix(path.clone()))?;

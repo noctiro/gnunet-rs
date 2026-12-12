@@ -14,7 +14,6 @@ use gnunet_wire::official::{MessageHeader, identity::SecretKeyView};
 use std::{
     error::Error,
     future::Future,
-    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -35,22 +34,6 @@ const MOCK: [u8; 36] = [
     0, 1, 0, 20, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
     3, 3, 3, 3, 3,
 ];
-struct Scratch(PathBuf);
-impl Scratch {
-    fn new() -> Result<Self, Failure> {
-        let t = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let p = std::env::temp_dir().join(format!("gnsc-{}-{t}", std::process::id()));
-        std::fs::create_dir(&p)?;
-        Ok(Self(p))
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _cleanup = std::fs::remove_dir_all(&self.0);
-    }
-}
 async fn frame(s: &mut UnixStream) -> Result<Zeroizing<Vec<u8>>, Failure> {
     let mut h = [0; 4];
     s.read_exact(&mut h).await?;
@@ -262,8 +245,8 @@ async fn done<'id>(
     }
 }
 async fn model() -> Result<(), Failure> {
-    let scratch = Scratch::new()?;
-    let path = scratch.0.join("s");
+    let scratch = gnunet_test_fixtures::private_directory()?;
+    let path = scratch.path().join("s");
     let listener = UnixListener::bind(&path)?;
     let actor = tokio::spawn(actor(listener));
     let clock: Arc<dyn RuntimeClock> = Arc::new(SystemClock);
@@ -532,8 +515,8 @@ fn active_calls_original_sources_and_stream_credit() -> Result<(), Failure> {
 }
 
 async fn follow_model() -> Result<(), Failure> {
-    let scratch = Scratch::new()?;
-    let path = scratch.0.join("follow");
+    let scratch = gnunet_test_fixtures::private_directory()?;
+    let path = scratch.path().join("follow");
     let listener = UnixListener::bind(&path)?;
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await?;
@@ -602,8 +585,8 @@ fn synchronized_follow_accepts_next_after_initial_deadline() -> Result<(), Failu
 }
 
 async fn multiplexed_model() -> Result<(), Failure> {
-    let scratch = Scratch::new()?;
-    let path = scratch.0.join("mux");
+    let scratch = gnunet_test_fixtures::private_directory()?;
+    let path = scratch.path().join("mux");
     let listener = UnixListener::bind(&path)?;
     let clock = Arc::new(SystemClock);
     let until = clock.sample()?.now.as_micros() + 4_000_000;
@@ -752,10 +735,10 @@ async fn deadline_model() -> Result<(), Failure> {
     let clock = Arc::new(SampleClock(AtomicU64::new(100)));
     let instance = Instance::new();
     let zone = SecretKey::from_serialized(&MOCK)?;
-    let scratch = Scratch::new()?;
+    let scratch = gnunet_test_fixtures::private_directory()?;
     let mut client = Client::new(
         &instance,
-        EndpointSource::unix_with_clock(scratch.0.join("unused"), clock.clone()),
+        EndpointSource::unix_with_clock(scratch.path().join("unused"), clock.clone()),
         Limits::default(),
     )?;
     let logical_deadline = 30_000_000;

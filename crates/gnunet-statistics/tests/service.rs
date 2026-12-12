@@ -523,6 +523,64 @@ fn get_wildcards_are_independent_and_list_order_tracks_c_move_to_front() -> Resu
 
 #[cfg(feature = "alloc")]
 #[test]
+fn single_row_snapshots_are_frozen_without_extra_heap_quota() -> Result<(), Error> {
+    use gnunet_statistics::{AllocatedStatistics, ResourceLimits};
+
+    let mut state = AllocatedStatistics::with_limits(ResourceLimits {
+        max_rows: 2,
+        max_name_bytes: 32,
+        max_clients: 1,
+        max_watches: 1,
+        max_events: 1,
+        max_retained_bytes: 4096,
+    })?;
+    let client = state.connect()?;
+    let other = Selector {
+        subsystem: b"s",
+        name: b"b",
+    };
+    state.set(client, set(A, SET_PERSISTENT, 42))?;
+    state.set(client, set(other, 0, 12))?;
+    let limit = state.limits().max_retained_bytes;
+    state.set_external_retained_bytes(limit - state.retained_bytes()?)?;
+    assert_eq!(state.snapshot(client, ALL), Err(Error::Capacity));
+    assert_eq!(
+        state.snapshot_with_frame_limit(client, A, 19),
+        Err(Error::Capacity)
+    );
+    {
+        let persistent = state.persistent_snapshot()?;
+        assert!(persistent.iter().eq([set(A, SET_PERSISTENT, 42)]));
+        assert_eq!(state.retained_bytes()?, limit);
+    }
+    let snapshot = state.snapshot_with_frame_limit(client, A, 20)?;
+    assert_eq!(state.retained_bytes()?, limit);
+    state.set(client, set(A, 0, 99))?;
+    let Reply::Value(frozen) = state.next_snapshot_reply(snapshot)? else {
+        return Err(Error::NotFound);
+    };
+    assert_eq!((frozen.value, frozen.persistent()), (42, true));
+    assert!(!state.consume_snapshot_reply(snapshot)?);
+    assert_eq!(state.next_snapshot_reply(snapshot)?, Reply::End);
+    assert!(state.consume_snapshot_reply(snapshot)?);
+    let next = state.snapshot(client, A)?;
+    assert_eq!(
+        state.consume_snapshot_reply(snapshot),
+        Err(Error::StaleGeneration)
+    );
+    assert_eq!(
+        state.next_snapshot_reply(snapshot),
+        Err(Error::StaleGeneration)
+    );
+    assert!(matches!(state.next_snapshot_reply(next)?, Reply::Value(row) if row.value == 99));
+    state.disconnect(client)?;
+    assert_eq!(state.retained_bytes()?, limit);
+    assert_eq!(state.next_snapshot_reply(next), Err(Error::StaleGeneration));
+    Ok(())
+}
+
+#[cfg(feature = "alloc")]
+#[test]
 fn indexed_get_preserves_subsystem_order_and_freezes_the_original_value() -> Result<(), Error> {
     use gnunet_statistics::{AllocatedStatistics, ResourceLimits};
 

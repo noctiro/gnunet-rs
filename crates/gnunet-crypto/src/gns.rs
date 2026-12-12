@@ -5,7 +5,7 @@
 //! PKEY is ECDSA on Edwards25519 with RFC6979/SHA512; EDKEY is an expanded
 //! Ed25519 scalar and nonce prefix. Neither is a private protocol envelope.
 use crate::{Entropy, hash256_parts, hash512, hash512_parts, hkdf_gnunet, hmac512_parts};
-use crypto_bigint::{Choice, CtEq, CtSelect, U256, const_monty_params};
+use crypto_bigint::{Choice, CtEq, U256, const_monty_params};
 use curve25519_dalek::{
     edwards::{CompressedEdwardsY, EdwardsPoint},
     scalar::Scalar,
@@ -382,7 +382,7 @@ fn affine_x_scalar(point: &EdwardsPoint) -> Result<Scalar, Error> {
     let d = Field::new(&U256::from_be_hex(
         "52036cee2b6ffe738cc740797779e89800700a4d4141d8ab75eb4dca135978a3",
     ));
-    let yy = y * y;
+    let yy = y.square();
     let inverse =
         Option::<Field>::from((d * yy + Field::ONE).invert()).ok_or(Error::Authentication)?;
     let xx = (yy - Field::ONE) * inverse;
@@ -392,12 +392,11 @@ fn affine_x_scalar(point: &EdwardsPoint) -> Result<Scalar, Error> {
     let alternative = x * Field::new(&U256::from_be_hex(
         "2b8324804fc1df0b2b4d00993dfbd7a72f431806ad2fe478c4ee1b274a0ea0b0",
     ));
-    x = Field::ct_select(&alternative, &x, (x * x).ct_eq(&xx));
-    if x * x != xx {
+    x = alternative.select(&x, x.square().ct_eq(&xx));
+    if x.square() != xx {
         return Err(Error::Authentication);
     }
-    x = Field::ct_select(
-        &x,
+    x = x.select(
         &-x,
         !Choice::from_u8_eq(x.retrieve().to_le_bytes()[0] & 1, parity),
     );

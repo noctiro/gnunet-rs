@@ -224,19 +224,9 @@ fn canonical_and_native_session_targets_produce_same_deadline_cause() -> Result<
         })
 }
 
-struct Socket(std::path::PathBuf);
-impl Drop for Socket {
-    fn drop(&mut self) {
-        let _removed = std::fs::remove_file(&self.0);
-    }
-}
-
 #[test]
 fn final_native_read_checks_existing_partial_target_before_clearing_it() -> Result<(), Failure> {
-    use std::{
-        future::{Future, poll_fn},
-        time::{SystemTime, UNIX_EPOCH},
-    };
+    use std::future::{Future, poll_fn};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::UnixListener,
@@ -245,15 +235,13 @@ fn final_native_read_checks_existing_partial_target_before_clearing_it() -> Resu
         .enable_all()
         .build()?
         .block_on(async {
-            let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-            let socket = Socket(
-                format!("/tmp/gnrs-set-postio-{}-{stamp:x}.sock", std::process::id()).into(),
-            );
-            let listener = UnixListener::bind(&socket.0)?;
+            let directory = gnunet_test_fixtures::private_directory()?;
+            let socket = directory.path().join("postio.sock");
+            let listener = UnixListener::bind(&socket)?;
             let clock = Arc::new(Clock::new());
             let original = Bounds::new(clock.as_ref(), Duration::from_secs(5))?;
             let mut owner: Session<u8> = Session::new(
-                EndpointSource::unix_with_clock(socket.0.clone(), clock.clone()),
+                EndpointSource::unix_with_clock(socket, clock.clone()),
                 crate::encode(gnunet_wire::official::set::ClientRequest::Create { operation: 2 })?,
                 Limits {
                     input_timeout: Duration::from_secs(1),

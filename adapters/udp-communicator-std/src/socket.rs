@@ -6,7 +6,7 @@ use gnunet_service_runtime::network::{
     listener_socket::{self, BindAddress},
 };
 use gnunet_types::{Error, Rejected};
-use gnunet_udp_communicator_core::send::{Datagram, DatagramLayout};
+use gnunet_udp_communicator_core::send::{Datagram, DatagramBuffer, DatagramLayout};
 use socket2::SockRef;
 use std::{
     io,
@@ -93,6 +93,36 @@ struct Pending {
     #[cfg(feature = "transport")]
     completion: Option<gnunet_resources::PackedSlot>,
 }
+
+enum SendSlot {
+    Idle(DatagramBuffer),
+    Queued(Pending),
+}
+
+impl Default for SendSlot {
+    fn default() -> Self {
+        Self::Idle(DatagramBuffer::default())
+    }
+}
+
+impl SendSlot {
+    fn pending(&self) -> Option<&Pending> {
+        match self {
+            Self::Idle(_) => None,
+            Self::Queued(pending) => Some(pending),
+        }
+    }
+
+    fn take(&mut self) -> Option<Pending> {
+        match std::mem::take(self) {
+            Self::Queued(pending) => Some(pending),
+            idle @ Self::Idle(_) => {
+                *self = idle;
+                None
+            }
+        }
+    }
+}
 /// Local completion of one complete atomic UDP syscall. It is not delivery or
 /// incoming flow-control authority and never replenishes cryptographic ACK credit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -158,7 +188,7 @@ pub struct DatagramSocket {
     owner: SocketId,
     socket: Option<BoundSocket>,
     local: SocketAddr,
-    pending: Option<Pending>,
+    send_slot: SendSlot,
     #[cfg(feature = "transport")]
     discovery: Option<discovery::Pending>,
     received: Option<PendingReceive>,
@@ -237,7 +267,7 @@ impl DatagramSocket {
                 broadcast_enabled: false,
             }),
             local,
-            pending: None,
+            send_slot: SendSlot::default(),
             #[cfg(feature = "transport")]
             discovery: None,
             received: None,
@@ -293,10 +323,28 @@ impl DatagramSocket {
     /// Whether an encrypted or discovery datagram owns the native send slot.
     #[must_use]
     pub const fn has_pending_send(&self) -> bool {
-        let pending = self.pending.is_some();
+        let pending = matches!(self.send_slot, SendSlot::Queued(_));
         #[cfg(feature = "transport")]
         let pending = pending || self.discovery.is_some();
         pending
+    }
+    /// Take the erased allocation from the last whole native send, or an empty buffer.
+    ///
+    /// # Errors
+    /// Returns [`Error::Stale`] after close or [`Error::WouldBlock`] while a
+    /// packet owns the socket's send slot.
+    pub fn take_send_buffer(&mut self) -> Result<DatagramBuffer, Error> {
+        if self.socket.is_none() {
+            return Err(Error::Stale);
+        }
+        #[cfg(feature = "transport")]
+        if self.discovery.is_some() {
+            return Err(Error::WouldBlock);
+        }
+        match &mut self.send_slot {
+            SendSlot::Idle(buffer) => Ok(std::mem::take(buffer)),
+            SendSlot::Queued(_) => Err(Error::WouldBlock),
+        }
     }
     /// Admit exactly one original immutable prepared packet. Refusal returns that
     /// same owner. There is no implicit send, payload copy or nonce regeneration.
@@ -362,7 +410,7 @@ impl DatagramSocket {
                 });
             }
         };
-        self.pending = Some(Pending {
+        self.send_slot = SendSlot::Queued(Pending {
             target,
             packet,
             #[cfg(feature = "transport")]
@@ -373,23 +421,29 @@ impl DatagramSocket {
 
     #[cfg(feature = "transport")]
     pub(crate) fn pending_completion(&self) -> Option<gnunet_resources::PackedSlot> {
-        self.pending.as_ref().and_then(|pending| pending.completion)
+        self.send_slot
+            .pending()
+            .and_then(|pending| pending.completion)
     }
     /// Inspect retained original TX bytes, including while its wait was cancelled.
     #[must_use]
     pub fn pending(&self) -> Option<(SocketAddr, &Datagram)> {
-        self.pending.as_ref().map(|p| (p.target, &p.packet))
+        self.send_slot
+            .pending()
+            .map(|pending| (pending.target, &pending.packet))
     }
     /// Explicitly cancel only the original native TX owner. Its core preparation
     /// has already burned a BOX sequence and no grant is fabricated by cancellation.
     pub fn cancel_send(&mut self) -> Option<(SocketAddr, Datagram)> {
-        self.pending.take().map(|p| (p.target, p.packet))
+        self.send_slot
+            .take()
+            .map(|pending| (pending.target, pending.packet))
     }
     /// Send the whole immutable datagram in one syscall. Pending and errors retain
     /// the same original packet; no suffix send or local delivery receipt exists.
     pub fn poll_send(&mut self, cx: &mut Context<'_>) -> Poll<Result<Sent, SocketError>> {
         let socket = self.socket.as_ref().ok_or(Error::Stale)?;
-        let pending = self.pending.as_ref().ok_or(Error::NotReady)?;
+        let pending = self.send_slot.pending().ok_or(Error::NotReady)?;
         match socket
             .io
             .poll_send_to(cx, pending.packet.bytes(), pending.target)
@@ -408,7 +462,8 @@ impl DatagramSocket {
                     target: pending.target,
                     bytes: n,
                 };
-                drop(self.pending.take());
+                let completed = self.send_slot.take().ok_or(Error::NotReady)?;
+                self.send_slot = SendSlot::Idle(completed.packet.into_buffer());
                 Poll::Ready(Ok(sent))
             }
         }
@@ -530,7 +585,7 @@ impl DatagramSocket {
         {
             self.discovery = None;
         }
-        drop(self.pending.take());
+        self.send_slot = SendSlot::default();
         self.received = None;
     }
 }

@@ -18,7 +18,7 @@ use gnunet_session_crypto::{
 };
 use gnunet_types::{Entropy, Error};
 use gnunet_wire::official::{Frame, HEADER_LEN, communicator::DEFAULT_PEER_IDLE_TIMEOUT};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 /// Explicit local storage/rotation choices, not negotiated private wire fields.
 #[derive(Clone, Copy, Debug)]
 pub struct Policy {
@@ -70,6 +70,13 @@ pub struct Datagram {
     mode: Mode,
 }
 impl Datagram {
+    /// Erase the packet and return only its allocation, never its sequence or credit.
+    #[must_use]
+    pub fn into_buffer(mut self) -> DatagramBuffer {
+        self.bytes.as_mut_slice().zeroize();
+        DatagramBuffer(self.bytes)
+    }
+
     /// Exact original bytes for atomic native UDP send; never send a suffix.
     #[must_use]
     pub fn bytes(&self) -> &[u8] {
@@ -123,11 +130,27 @@ pub struct Sender {
     operation: u64,
     closed: bool,
 }
-fn storage(n: usize) -> Result<Zeroizing<Vec<u8>>, Error> {
-    let mut b = Vec::new();
-    b.try_reserve_exact(n).map_err(|_| Error::Capacity)?;
-    b.resize(n, 0);
-    Ok(Zeroizing::new(b))
+/// One erased packet allocation. An empty buffer allocates only on admission.
+#[derive(Default)]
+pub struct DatagramBuffer(Zeroizing<Vec<u8>>);
+
+impl DatagramBuffer {
+    /// Full allocation retained between packets, including any unused space.
+    #[must_use]
+    pub fn retained_bytes(&self) -> usize {
+        self.0.capacity()
+    }
+
+    fn take(&mut self, size: usize) -> Result<Zeroizing<Vec<u8>>, Error> {
+        if self.0.len() != size {
+            self.0 = Zeroizing::default();
+            self.0
+                .try_reserve_exact(size)
+                .map_err(|_| Error::Capacity)?;
+            self.0.resize(size, 0);
+        }
+        Ok(core::mem::take(&mut self.0))
+    }
 }
 fn pad_into(
     message: &[u8],
@@ -263,6 +286,30 @@ impl Sender {
         now: u64,
         entropy: &mut impl Entropy,
     ) -> Result<Datagram, Error> {
+        self.initial_reusing(
+            identity,
+            message,
+            monotonic,
+            now,
+            entropy,
+            &mut DatagramBuffer::default(),
+        )
+    }
+
+    /// Prepare an Initial as in [`Self::initial`], moving matching erased storage.
+    ///
+    /// # Errors
+    /// Identity, time, frame, allocation or handshake failure admits no new master.
+    /// Failed encoding erases the draft rather than returning it to the buffer.
+    pub fn initial_reusing(
+        &mut self,
+        identity: &Identity,
+        message: &[u8],
+        monotonic: u64,
+        now: u64,
+        entropy: &mut impl Entropy,
+        buffer: &mut DatagramBuffer,
+    ) -> Result<Datagram, Error> {
         self.check(identity, now)?;
         Frame::decode(message)?;
         if message.len() > self.initial_mtu() {
@@ -273,7 +320,7 @@ impl Sender {
         }
         let operation = self.operation.checked_add(1).ok_or(Error::Overflow)?;
         self.reserve_master()?;
-        let mut bytes = storage(self.layout.datagram_bytes())?;
+        let mut bytes = buffer.take(self.layout.datagram_bytes())?;
         pad_into(message, None, &mut bytes[wire::INITIAL_PREFIX..], entropy)?;
         let secret = handshake::seal_in_place(
             identity,
@@ -319,6 +366,28 @@ impl Sender {
         message: &[u8],
         now: u64,
         entropy: &mut impl Entropy,
+    ) -> Result<Datagram, Error> {
+        self.boxed_reusing(
+            identity,
+            message,
+            now,
+            entropy,
+            &mut DatagramBuffer::default(),
+        )
+    }
+
+    /// Prepare a BOX as in [`Self::boxed`], moving matching erased storage.
+    ///
+    /// # Errors
+    /// Missing credit, invalid input, allocation or encoding failure consumes no
+    /// sequence. A failed draft is erased; [`Error::NotReady`] leaves storage available.
+    pub fn boxed_reusing(
+        &mut self,
+        identity: &Identity,
+        message: &[u8],
+        now: u64,
+        entropy: &mut impl Entropy,
+        buffer: &mut DatagramBuffer,
     ) -> Result<Datagram, Error> {
         self.check(identity, now)?;
         Frame::decode(message)?;
@@ -373,7 +442,7 @@ impl Sender {
         } else {
             None
         };
-        let mut bytes = storage(size)?;
+        let mut bytes = buffer.take(size)?;
         pad_into(message, header, &mut bytes[wire::PREFIX..], entropy)?;
         DatagramKey::derive(old.master.key(), sequence)?.seal_box_in_place(&mut bytes)?;
         self.secrets[index].used = sequence;

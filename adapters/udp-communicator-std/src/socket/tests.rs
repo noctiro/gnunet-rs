@@ -9,16 +9,56 @@ use tokio::{net::UdpSocket, time::timeout};
 
 type TestError = Box<dyn std::error::Error>;
 
+struct Random;
+impl Entropy for Random {
+    fn fill(&mut self, output: &mut [u8]) -> Result<(), Error> {
+        getrandom::fill(output).map_err(|_| Error::Entropy)
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn only_a_whole_send_recycles_the_original_packet() -> Result<(), TestError> {
+    let mut socket = DatagramSocket::bind("127.0.0.1:0".parse()?, SocketPolicy::default())?;
+    let receiver = UdpSocket::bind("127.0.0.1:0").await?;
+    let target = receiver.local_addr()?;
+    let local = Identity::from_seed([3; 32]);
+    let remote = Identity::from_seed([5; 32]);
+    let mut sender = Sender::new(
+        local.peer(),
+        remote.peer(),
+        socket.layout(),
+        Policy::default(),
+        100,
+    )?;
+    let payload = [0, 4, 0, 1];
+    let first = sender.initial(&local, &payload, 1, 100, &mut Random)?;
+    let address = first.bytes().as_ptr();
+    socket.queue(target, first).map_err(|error| error.reason)?;
+    assert!(matches!(socket.take_send_buffer(), Err(Error::WouldBlock)));
+    let (_, cancelled) = socket.cancel_send().ok_or(Error::NotReady)?;
+    assert_eq!(socket.take_send_buffer()?.retained_bytes(), 0);
+    assert_eq!(cancelled.bytes().as_ptr(), address);
+    socket
+        .queue(target, cancelled)
+        .map_err(|error| error.reason)?;
+    let sent = timeout(Duration::from_secs(2), socket.send()).await??;
+    assert!(socket.cancel_send().is_none());
+    let mut buffer = socket.take_send_buffer()?;
+    assert_eq!(buffer.retained_bytes(), sent.bytes);
+    let second = sender.initial_reusing(&local, &payload, 2, 101, &mut Random, &mut buffer)?;
+    assert_eq!(second.bytes().as_ptr(), address);
+    socket.queue(target, second).map_err(|error| error.reason)?;
+    timeout(Duration::from_secs(2), socket.send()).await??;
+    socket.retire_packets();
+    assert_eq!(socket.take_send_buffer()?.retained_bytes(), 0);
+    socket.close();
+    assert!(matches!(socket.take_send_buffer(), Err(Error::Stale)));
+    Ok(())
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn native_queue_resolves_only_link_local_unicast_using_the_original_bind()
 -> Result<(), TestError> {
-    struct Random;
-    impl Entropy for Random {
-        fn fill(&mut self, output: &mut [u8]) -> Result<(), Error> {
-            getrandom::fill(output).map_err(|_| Error::Entropy)
-        }
-    }
-
     let mut socket = DatagramSocket::bind("[::]:0".parse()?, SocketPolicy::default())?;
     let local = Identity::from_seed([3; 32]);
     let remote = Identity::from_seed([5; 32]);

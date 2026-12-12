@@ -16,8 +16,8 @@ use std::{
 };
 
 const RECEIVE_STORAGE: ReceiveStorage = ReceiveStorage::TransferSelected(&[
-    ReceiveLayout::large(TRANSPORT_SEND, CORE_SEND_HEADROOM),
-    ReceiveLayout::large(TRANSPORT_INCOMING_MSG, 0),
+    ReceiveLayout::bounded(TRANSPORT_SEND, CORE_SEND_HEADROOM, MAX_MESSAGE_SIZE),
+    ReceiveLayout::exact(TRANSPORT_INCOMING_MSG),
 ]);
 
 struct Tag {

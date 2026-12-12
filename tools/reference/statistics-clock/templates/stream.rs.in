@@ -1,13 +1,10 @@
 //! Finite OS return provider, not a protocol or client-state implementation.
-#![allow(dead_code)]
 use std::{
     collections::VecDeque,
     io,
-    pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
 };
-use tokio::io::{AsyncRead, ReadBuf};
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Send {
     Bytes(usize),
@@ -57,14 +54,5 @@ impl Stream {
                 Ok(n)
             }
         }
-    }
-}
-impl AsyncRead for Stream {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        _: &mut Context<'_>,
-        _: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Poll::Pending
     }
 }

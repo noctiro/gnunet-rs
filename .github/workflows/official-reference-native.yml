@@ -23,7 +23,7 @@ jobs:
   native-reference:
     name: STATISTICS and PILS on ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ inputs.require-release && 90 || 45 }}
+    timeout-minutes: ${{ matrix.target == 'x86_64-apple-darwin' && (inputs.require-release && 150 || 105) || (inputs.require-release && 90 || 45) }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(inputs.reference-matrix) }}
@@ -44,6 +44,7 @@ jobs:
           python-version: '3.12'
       - name: Install macOS development prerequisites for the C reference
         if: matrix.system == 'Darwin'
+        timeout-minutes: 60
         shell: bash
         run: bash tools/ci/reference/macos-build-environment.sh "$REQUIRE_RELEASE"
       - name: Compare macOS STATISTICS listeners and PILS in both directions

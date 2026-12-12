@@ -18,32 +18,13 @@ use gnunet_pils_host::client::{self as native, EndpointSource, Progress};
 use gnunet_service_runtime::clock::{RuntimeClock, SystemClock};
 use gnunet_types::{Error, MonoInstant};
 use gnunet_wire::official::cadet_peer::{PathPeers, PeerMessage};
-use std::{error::Error as StdError, path::PathBuf, sync::Arc, time::Duration};
+use std::{error::Error as StdError, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
     time::Instant,
 };
 type Failure = Box<dyn StdError + Send + Sync>;
-struct Socket(PathBuf);
-impl Socket {
-    fn new() -> Result<(Self, UnixListener), Failure> {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "gnrs-cadet-sign-{}-{nanos}.sock",
-            std::process::id()
-        ));
-        let listener = UnixListener::bind(&path)?;
-        Ok((Self(path), listener))
-    }
-}
-impl Drop for Socket {
-    fn drop(&mut self) {
-        let _removed = std::fs::remove_file(&self.0);
-    }
-}
 fn hello() -> HelloLimits {
     HelloLimits {
         maximum_input_bytes: 65535,
@@ -94,7 +75,9 @@ fn actual_signer_retains_capacity_result_and_drains_original_partial_cancel_on_o
         .build()?;
     let _entered = rt.enter();
     rt.block_on(tokio::time::timeout(Duration::from_secs(8), async {
-        let (socket, listener) = Socket::new()?;
+        let directory = gnunet_test_fixtures::private_directory()?;
+        let socket = directory.path().join("sign.sock");
+        let listener = UnixListener::bind(&socket)?;
         let mut service = Service::<4096>::new(
             MasterKey::from_seed([17; 32]),
             Profile::Reference029,
@@ -138,7 +121,7 @@ fn actual_signer_retains_capacity_result_and_drains_original_partial_cancel_on_o
         let mut instance = Instance::new();
         let mut connecting = Connecting::<4>::new(
             &mut instance,
-            EndpointSource::unix(socket.0.clone()),
+            EndpointSource::unix(socket),
             local,
             Profile::Reference029,
             native::Limits {

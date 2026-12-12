@@ -7,6 +7,76 @@ fn encoded(request: Request<'_>, headroom: usize) -> Result<FrameBuffer, Error> 
     Ok(frame)
 }
 
+#[cfg(unix)]
+#[test]
+fn socket_hands_small_values_to_the_worker_in_place() -> Result<(), Box<dyn std::error::Error>> {
+    use gnunet_service_runtime::connection::Connection;
+    use std::{
+        future::poll_fn,
+        task::{Context, Waker},
+    };
+    use tokio::{io::AsyncWriteExt, net::UnixStream};
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let (mut client, server) = UnixStream::pair()?;
+        let mut framed = super::Framed::with_receive_storage(
+            Connection::from_unix(server),
+            crate::server::Limits::default().framing(),
+            super::STORAGE,
+        )?;
+        let data = Data {
+            reservation: 0,
+            kind: 1,
+            priority: 0,
+            anonymity: 0,
+            replication: 0,
+            uid: 0,
+            expiration: super::AbsoluteTime::from_micros(1),
+            key: &[7; 64],
+            value: &[0x73; 1024],
+        };
+        let mut previous = None;
+        for request in [
+            Request::Put(data),
+            Request::Remove {
+                key: data.key,
+                value: data.value,
+            },
+        ] {
+            client.write_all(&encoded(request, 0)?).await?;
+            while framed.frame().is_none() {
+                poll_fn(|cx| framed.poll_read(cx)).await?;
+            }
+            let original = framed.frame().ok_or(Error::NotReady)?[super::DATA_LEN..].as_ptr();
+            let received = super::receive(&mut framed)??;
+            assert!(framed.frame().is_none());
+            assert_eq!(received.borrow(), request);
+            let value = match received.borrow() {
+                Request::Put(data) => data.value,
+                Request::Remove { value, .. } => value,
+                _ => return Err(Error::InvalidInput.into()),
+            };
+            assert_eq!(value.as_ptr(), original);
+            if let Some(previous) = previous {
+                assert_eq!(original, previous);
+            }
+            previous = Some(original);
+            let payload = received.into_value().ok_or(Error::NotReady)?;
+            assert_eq!(payload.retained_bytes(), super::DATA_LEN + payload.len());
+            framed.recycle_payload(payload);
+            assert!(
+                framed
+                    .poll_read(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        }
+        Ok(())
+    })
+}
+
 #[test]
 fn remove_keeps_only_the_value_when_backing_cannot_move() -> Result<(), Error> {
     let key = [0x7c; 64];

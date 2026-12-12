@@ -1,13 +1,15 @@
 #![forbid(unsafe_code)]
-// These aliases bind unchanged production imports to the tool's I/O capability
-// facade. Actual CLIENT selection, Resolver, clocks and leases remain delegated.
-extern crate self as gnunet_client_host;
 extern crate self as gnunet_service_runtime;
-pub use client_host_real::{LiveConfiguration, resolution};
+pub use gnunet_client_host::{LiveConfiguration, resolution};
 pub use gnunet_statistics_host::IpcError;
-pub use ports::{ConnectionAttempt, Endpoint, EndpointSource};
 pub use runtime_real::clock;
-pub mod connection;
-mod ports;
+mod error {
+    pub use gnunet_statistics_host::handle::DriveError;
+}
+#[cfg(not(test))]
+use runtime_real::framing;
+#[cfg(test)]
+mod framing;
 pub mod staged_handle;
+#[cfg(test)]
 mod stream;

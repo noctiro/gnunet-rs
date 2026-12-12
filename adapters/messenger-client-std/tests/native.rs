@@ -10,7 +10,7 @@ use gnunet_messenger_client_host::{
 use gnunet_service_runtime::framing::OwnedFrame;
 use gnunet_types::Error as Fault;
 use gnunet_wire::official::MessageHeader;
-use std::{error::Error, path::PathBuf, time::Duration};
+use std::{error::Error, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
@@ -29,22 +29,6 @@ fn room() -> Room<'static> {
         key: &ROOM,
         previous: &HASH,
         epoch: &EPOCH,
-    }
-}
-struct Scratch(PathBuf);
-impl Scratch {
-    fn new() -> Result<Self, Failure> {
-        let n = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("gmsc-{}-{n}", std::process::id()));
-        std::fs::create_dir(&path)?;
-        Ok(Self(path))
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _cleanup = std::fs::remove_dir_all(&self.0);
     }
 }
 async fn frame(stream: &mut UnixStream) -> Result<Vec<u8>, Failure> {
@@ -234,8 +218,8 @@ async fn connected(client: &mut Client<'_>) -> Result<(), Failure> {
     Ok(())
 }
 async fn model() -> Result<(), Failure> {
-    let scratch = Scratch::new()?;
-    let path = scratch.0.join("m");
+    let scratch = gnunet_test_fixtures::private_directory()?;
+    let path = scratch.path().join("m");
     let listener = UnixListener::bind(&path)?;
     let actor = tokio::spawn(actor(listener));
     let domain = Instance::new();
@@ -379,8 +363,8 @@ fn active_ipc_original_prefix_retirement_reconnect_and_input_bound() -> Result<(
 }
 
 async fn owned_submission() -> Result<(), Failure> {
-    let scratch = Scratch::new()?;
-    let path = scratch.0.join("m");
+    let scratch = gnunet_test_fixtures::private_directory()?;
+    let path = scratch.path().join("m");
     let listener = UnixListener::bind(&path)?;
     let request = Request::Send {
         key: &ROOM,

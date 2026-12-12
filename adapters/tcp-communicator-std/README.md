@@ -38,6 +38,11 @@ CREATE requests are retained in a bounded owned queue. Their CreateId capabiliti
 
 Received messages retain their original flow callback until the matching official flow-ID/peer ACK or service failure. Each peer advertises the finite limit of its waiting-send queue. Its local send continuation admits ACK and then one additive capacity frame exactly once, retaining the original owner between those stages even with a one-frame IPC budget. Neither admission claims remote delivery. Unexpected excess SENDs remain in the bounded original input frame while peer writes and service TX continue; capacity pressure does not report a broken TCP route.
 
+Waiting SENDs take the original IPC allocation when it fits the new frame's
+cache size. An oversized cache stays on the link and only the payload is copied.
+After BOX staging, the link can reuse the erased allocation at an empty input
+boundary without waiting for the send continuation.
+
 Session, replay, receive callback and waiting-send storage grows on demand within
 configured limits. The scheduler rotates through shared service directions and
 ready peers. A peer is polled after native readiness, a local state change, or a

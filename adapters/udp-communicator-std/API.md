@@ -77,8 +77,11 @@ retain their socket, keys, replay state and MQ. Failed packets are never retried
 and consumed BOX sequences are not refunded. Socket-owner, resource and positive
 short-write failures remain terminal.
 
-`socket::DatagramSocket` owns one nonblocking socket, one retained immutable
-outgoing `Datagram`, and at most one received datagram. Default and selected
+`socket::DatagramSocket` owns one nonblocking socket, one outgoing slot and at
+most one received datagram. The outgoing slot holds either an immutable packet
+or the erased allocation from a completed whole send. The next Initial or BOX
+can reuse that allocation when its extent matches. Cancellation transfers the
+original packet instead; retirement drops the slot. Default and selected
 scan sockets share one cached 64 KiB receive buffer, allocated on readiness.
 Each held datagram keeps its own buffer until its receipt is consumed or its
 socket retires. Received bytes are erased before the buffer can be reused.
@@ -198,6 +201,11 @@ ACK and application frames. Endpoint, selector index and effect allocations
 finish before the KID or replay stamp commits. The commit writes the message
 from scratch into the final IPC frame without UDP padding or an intermediate
 payload allocation. The fixed peer driver uses the same frame storage.
+Each attached MQ can keep one erased allocation each for a SEND result, an ACK
+notification and the last ordinary incoming frame size, outside the live effect
+budget. Only complete writes release storage. Incoming frames larger than the
+IPv4 BOX message limit plus the IPC header use temporary storage. Retiring the
+MQ drops all three spares.
 
 An incoming datagram whose worst-case effects cannot fit even an empty configured
 frame/byte budget is explicitly consumed as `Discarded(Capacity)` before crypto

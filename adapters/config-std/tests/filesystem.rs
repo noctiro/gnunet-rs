@@ -123,6 +123,30 @@ fn secret_sections_preserve_duplicate_sources_and_unreadable_state()
 }
 
 #[test]
+fn includes_share_the_exact_remaining_input_budget() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = Directory::new()?;
+    let parent = b"[s]\nfirst=kept\n@INLINE@ child.conf\n";
+    let child = b"[s]\nsecond=loaded\n";
+    let path = directory.put("parent.conf", parent)?;
+    directory.put("child.conf", child)?;
+    let limits = Limits {
+        max_loaded_bytes: parent.len() + child.len(),
+        ..Limits::default()
+    };
+    let mut exact = Configuration::new(limits);
+    exact.parse(&path)?;
+    assert_eq!(exact.get(b"s", b"second"), Some(b"loaded".as_slice()));
+    let mut short = Configuration::new(Limits {
+        max_loaded_bytes: limits.max_loaded_bytes - 1,
+        ..limits
+    });
+    assert!(matches!(short.parse(path), Err(Error::Capacity)));
+    assert_eq!(short.get(b"s", b"first"), Some(b"kept".as_slice()));
+    assert_eq!(short.get(b"s", b"second"), None);
+    Ok(())
+}
+
+#[test]
 fn cycles_and_all_declared_admission_bounds_are_real_errors()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = Directory::new()?;
@@ -168,6 +192,39 @@ fn cycles_and_all_declared_admission_bounds_are_real_errors()
         let main = dir.put("glob.conf", content.as_bytes())?;
         assert!(Configuration::default().parse(main).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn filename_iteration_borrows_plain_tokens_and_stops_at_the_first_refusal() -> Result<(), Error> {
+    let mut config = Configuration::default();
+    let encoded = b"plain  two\\ words path\\\\name  \\ tail ";
+    config.set_value(b"s", b"paths", Some(encoded))?;
+    let original = config.get(b"s", b"paths").ok_or(Error::Missing)?;
+    let mut calls = 0;
+    let result = config.iterate_value_filenames(b"s", b"paths", |token| {
+        calls += 1;
+        assert_eq!(token, b"plain");
+        assert_eq!(token.as_ptr(), original.as_ptr());
+        false
+    });
+    assert!(matches!(result, Err(Error::IterationAborted)));
+    assert_eq!(calls, 1);
+    assert_eq!(
+        config.filenames(b"s", b"paths"),
+        [
+            b"plain".as_slice(),
+            b"two words",
+            b"path\\name",
+            b"\\",
+            b"tail",
+        ]
+    );
+    assert!(config.remove_filename(b"s", b"paths", b"two words")?);
+    assert_eq!(
+        config.get(b"s", b"paths"),
+        Some(b"plain  path\\\\name  \\ tail ".as_slice())
+    );
     Ok(())
 }
 

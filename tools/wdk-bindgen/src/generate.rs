@@ -93,7 +93,7 @@ pub fn run(inputs: &Inputs) -> Result<()> {
         builder = builder.allowlist_var(pattern);
     }
     let mut generated = Vec::new();
-    builder.generate()?.write(Box::new(&mut generated))?;
+    builder.generate()?.write(&mut generated)?;
     let text = std::str::from_utf8(&generated)?;
     for required in [
         "pub fn NdisGetDataBuffer(",

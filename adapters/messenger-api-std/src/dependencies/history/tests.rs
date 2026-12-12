@@ -1,9 +1,6 @@
 use super::*;
 use gnunet_wire::official::MessageHeader;
-use std::{
-    path::PathBuf,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::time::Duration;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
@@ -25,14 +22,6 @@ async fn during<T>(
     tokio::time::timeout(TIMEOUT, step)
         .await
         .map_err(|_| format!("Messenger test timed out waiting for {stage}"))?
-}
-
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _cleanup = std::fs::remove_dir_all(&self.0);
-    }
 }
 
 async fn frame(stream: &mut UnixStream) -> Result<Vec<u8>, Failure> {
@@ -200,11 +189,8 @@ fn written_get_missing_prepares_one_member_signed_request() -> Result<(), Failur
 }
 
 async fn scenario() -> Result<(), Failure> {
-    let n = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let path = std::env::temp_dir().join(format!("gm-{}-{n}", std::process::id()));
-    std::fs::create_dir(&path)?;
-    let scratch = Scratch(path);
-    let path = scratch.0.join("s");
+    let scratch = gnunet_test_fixtures::private_directory()?;
+    let path = scratch.path().join("s");
     let listener = UnixListener::bind(&path)?;
     let mut core = domain::Instance::new();
     let instance = ipc::Instance::new();

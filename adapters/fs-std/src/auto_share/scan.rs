@@ -2,7 +2,7 @@
 use super::{Error, Stop};
 use crate::{
     FileIdentity,
-    input_tree::{FrameSource, InputDir, Kind, Selected, SourceError, Stamp, stamp},
+    input_tree::{FrameSource, InputDir, Kind, Selected, SourceError, Stamp, open_observed, stamp},
 };
 use gnunet_crypto::Hash512State;
 use gnunet_native::filesystem::require_comparable_identity;
@@ -304,7 +304,7 @@ pub(super) fn observe(
     let mut excluded = 0u64;
     // Exclude the private state name before observing it. These names still
     // consume the same enumeration budget as any other top-level entry.
-    let frame = scan_directory(
+    let mut frame = scan_directory(
         input.descriptor().try_clone().map_err(SourceError::from)?,
         original,
         limits,
@@ -327,19 +327,20 @@ pub(super) fn observe(
         .map_err(|_| ScanError::Limit)?;
     let mut objects = 0u64;
     let mut bytes = 0u64;
-    let mut output_names = 0usize;
-    for (index, name) in frame.names.iter().enumerate() {
+    let mut retained_names = frame.names_bytes;
+    for name in frame.names.drain(..) {
         cancelled(stop)?;
-        let local_name = gnunet_native::os_bytes::encode(&name.native);
-        let child = frame.open(index)?;
-        output_names = output_names
-            .checked_add(local_name.len())
+        let child = open_observed(&frame.file, original, &name)?;
+        let listed_bytes = name.native.as_encoded_bytes().len();
+        let local_name = gnunet_native::os_bytes::encode_owned(name.native);
+        retained_names = retained_names
+            .checked_sub(listed_bytes)
+            .and_then(|bytes| bytes.checked_add(local_name.capacity()))
             .ok_or(ScanError::Limit)?;
         let mut available = limits;
         available.names_bytes = limits
             .names_bytes
-            .checked_sub(frame.names_bytes)
-            .and_then(|n| n.checked_sub(output_names))
+            .checked_sub(retained_names)
             .ok_or(ScanError::Limit)?;
         available.objects = object_budget.checked_sub(objects).ok_or(ScanError::Limit)?;
         available.file_bytes = limits
@@ -351,9 +352,9 @@ pub(super) fn observe(
         objects = objects.checked_add(count).ok_or(ScanError::Limit)?;
         bytes = bytes.checked_add(size).ok_or(ScanError::Limit)?;
         entries.push(Entry {
-            name: copy(&local_name)?,
+            name: local_name,
             fingerprint,
-            kind: if name.kind == Kind::File {
+            kind: if name.stamp.kind == Kind::File {
                 EntryKind::File
             } else {
                 EntryKind::Directory

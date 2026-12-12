@@ -2,11 +2,7 @@ use super::*;
 use crate::node_stage::{prefix, publication::Output};
 use crate::profiles::node::{IMAGE_NAT_HELPERS, image_node};
 use serde_json::json;
-use std::{
-    env,
-    io::Cursor,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{env, io::Cursor};
 
 #[test]
 fn image_plan_requires_both_nat_helper_packages_when_selected() -> Result<()> {
@@ -46,8 +42,8 @@ fn image_plan_requires_both_nat_helper_packages_when_selected() -> Result<()> {
 
 #[test]
 fn stage_uses_the_original_cargo_target_and_a_fresh_prefix() -> Result<()> {
-    let directory = directory()?;
-    let binary = directory.0.join("gnunet-arm.exe");
+    let directory = gnunet_test_fixtures::private_directory()?;
+    let binary = directory.path().join("gnunet-arm.exe");
     fs::write(&binary, b"fixture artifact")?;
     let target = Target::from_cfg("x86_64-pc-windows-msvc".into(), "target_os=\"windows\"")?;
     let unit = Unit {
@@ -77,9 +73,9 @@ fn stage_uses_the_original_cargo_target_and_a_fresh_prefix() -> Result<()> {
     }
     let messages = format!("{}\n{finished}\n", message("workspace-arm", false));
     let artifacts = unit.collect(Cursor::new(messages.as_bytes()), target.executable_suffix())?;
-    fs::rename(&binary, directory.0.join("retired artifact.exe"))?;
+    fs::rename(&binary, directory.path().join("retired artifact.exe"))?;
     fs::write(&binary, b"replacement artifact")?;
-    let output = directory.0.join("installed prefix");
+    let output = directory.path().join("installed prefix");
     let stage = Output::resolve(&output)?.begin()?;
     prefix::stage(
         stage.path(),
@@ -99,21 +95,6 @@ fn stage_uses_the_original_cargo_target_and_a_fresh_prefix() -> Result<()> {
         );
     }
     Ok(())
-}
-
-struct Directory(PathBuf);
-
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _cleanup = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn directory() -> Result<Directory> {
-    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let path = env::temp_dir().join(format!("gnunet-stage-{}-{nonce:x}", std::process::id()));
-    fs::create_dir(&path)?;
-    Ok(Directory(path.canonicalize()?))
 }
 
 #[test]
@@ -177,8 +158,9 @@ fn desktop_dispatcher_and_standalone_commands_ship_their_declared_groups() -> Re
 
 #[test]
 fn release_builds_do_not_unify_features_across_executables() -> Result<()> {
-    let directory = directory()?;
-    let root = &directory.0;
+    let directory = gnunet_test_fixtures::private_directory()?;
+    let canonical = directory.path().canonicalize()?;
+    let root = canonical.as_path();
     fs::write(
         root.join("Cargo.toml"),
         r#"[workspace]

@@ -17,11 +17,8 @@ use std::{
     ffi::c_void,
     fs,
     io::{self, Read, Write},
-    os::unix::{
-        fs::{DirBuilderExt, FileTypeExt},
-        net::UnixStream,
-    },
-    path::{Path, PathBuf},
+    os::unix::{fs::FileTypeExt, net::UnixStream},
+    path::Path,
     ptr,
     sync::{
         Arc,
@@ -29,13 +26,6 @@ use std::{
     },
     time::Duration,
 };
-
-struct Scratch(PathBuf);
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _cleaned = fs::remove_dir_all(&self.0);
-    }
-}
 
 #[derive(Default)]
 struct Handles {
@@ -151,20 +141,8 @@ fn protected_worker_uses_one_original_context_for_peer_socket_families()
 }
 
 fn run_embedded_worker(probe: Option<&Arc<Probe>>) -> Result<(), Box<dyn std::error::Error>> {
-    let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
-    let parent: PathBuf = if cfg!(target_os = "macos") {
-        "/private/tmp".into()
-    } else {
-        std::env::temp_dir()
-    };
-    let root = parent.join(format!(
-        "gn-vpn-{}-{}",
-        std::process::id(),
-        timestamp.subsec_nanos()
-    ));
-    fs::DirBuilder::new().mode(0o700).create(&root)?;
-    let root = Scratch(root);
-    let config = root.0.join("test.conf");
+    let root = gnunet_test_fixtures::private_directory()?;
+    let config = root.path().join("test.conf");
     let mut config_text = String::from("[nat]\nUSE_STUN=NO\nENABLE_UPNP=NO\n[nse]\nWORKBITS=0\n");
     if probe.is_some() {
         config_text.push_str(
@@ -172,7 +150,10 @@ fn run_embedded_worker(probe: Option<&Arc<Probe>>) -> Result<(), Box<dyn std::er
         );
     }
     fs::write(&config, config_text)?;
-    let directory = root.0.to_str().ok_or("fixture directory is not UTF-8")?;
+    let directory = root
+        .path()
+        .to_str()
+        .ok_or("fixture directory is not UTF-8")?;
     let config = config.to_str().ok_or("fixture config is not UTF-8")?;
     let options = GnNodeOptions {
         state_dir: bytes(directory),
@@ -223,7 +204,7 @@ fn run_embedded_worker(probe: Option<&Arc<Probe>>) -> Result<(), Box<dyn std::er
         if command.kind != 1 || command.mtu != 1280 || command.ipv4.family != 4 {
             return Err("expected an original, complete install plan".into());
         }
-        let regex = root.0.join("regex");
+        let regex = root.path().join("regex");
         if !fs::symlink_metadata(&regex)?.file_type().is_socket() {
             return Err("VPN requested routes before its private REGEX listener".into());
         }
@@ -285,7 +266,7 @@ fn run_embedded_worker(probe: Option<&Arc<Probe>>) -> Result<(), Box<dyn std::er
             return Err("protected worker exposed the wrong set of communicator ports".into());
         }
         if probe.is_some() {
-            check_regex_exit_lookup(&root.0, &*handles.vpn, snapshot.peer)?;
+            check_regex_exit_lookup(root.path(), &*handles.vpn, snapshot.peer)?;
         }
         check(crate::gnunet_node_stop(handles.node))?;
         check(gnunet_vpn_next(
@@ -323,7 +304,7 @@ fn run_embedded_worker(probe: Option<&Arc<Probe>>) -> Result<(), Box<dyn std::er
     }
     drop(handles);
     for service in ["vpn", "cadet", "regex", "dht", "pils"] {
-        if root.0.join(service).try_exists()? {
+        if root.path().join(service).try_exists()? {
             return Err(format!("private {service} IPC survived worker retirement").into());
         }
     }

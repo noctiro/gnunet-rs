@@ -26,12 +26,12 @@ impl Configuration {
             .max_input_bytes
             .min(self.limits.max_expanded_bytes)
             .min(self.limits.max_loaded_bytes - (load.bytes - original.len()));
+        let profile = current.case_context.snapshot();
         let secret = current.files.iter().any(|file| {
             file.restrict_section
                 .as_deref()
-                .is_some_and(|name| current.case_equals(name, section))
+                .is_some_and(|name| profile.equals(name, section))
         });
-        let profile = current.case_context.snapshot();
         let mut lines = BTreeMap::new();
         let mut append = Vec::new();
         let mut encoded = Vec::new();

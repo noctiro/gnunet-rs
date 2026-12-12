@@ -109,9 +109,16 @@ pub fn scan_publish_helper(
     };
     let mut extractor = Extractor::for_output(None, policy, limits, &context, &metadata)?;
     extractor.provider = metadata.open(&context, policy, limits.max_file_bytes)?;
+    let source = if policy.extract {
+        ReplayMetadata::Extract(&mut extractor)
+    } else {
+        let wire = super::encode_values(&[], limits.publication_metadata(policy))?;
+        context.budget.borrow_mut().add(wire.capacity())?;
+        ReplayMetadata::Empty(wire)
+    };
     let mut replay = Replay {
         limits,
-        extractor: &mut extractor,
+        source,
         bytes: 0,
         send: &mut send,
     };
@@ -133,9 +140,9 @@ pub fn scan_publish_helper(
     Ok(())
 }
 
-enum Child {
-    File(Name),
-    Directory(Name, Vec<Self>),
+struct CountedDirectory {
+    names: Vec<Name>,
+    directories: Vec<Self>,
 }
 
 struct Counting {
@@ -163,7 +170,7 @@ impl Counting {
         path: &mut PathBuf,
         depth: usize,
         send: &mut impl FnMut(PublishHelperEvent<'_>) -> io::Result<()>,
-    ) -> Result<Vec<Child>, Error> {
+    ) -> Result<CountedDirectory, Error> {
         let cap = self.limits.tree;
         let (frame, skipped) = FrameSource::scan_skipping(
             file,
@@ -184,14 +191,21 @@ impl Counting {
         }
         self.entries += entries as u64;
         self.names += frame.names_bytes;
-        let mut children = Vec::new();
-        children
-            .try_reserve_exact(frame.names.len())
+        self.memory
+            .add(frame.retained_names_bytes().ok_or(Error::Limit)?)?;
+        let directory_count = frame
+            .names
+            .iter()
+            .filter(|name| name.stamp.kind == Kind::Directory)
+            .count();
+        let mut directories = Vec::new();
+        directories
+            .try_reserve_exact(directory_count)
             .map_err(|_| Error::Limit)?;
         self.memory.add(
-            children
+            directories
                 .capacity()
-                .checked_mul(size_of::<Child>())
+                .checked_mul(size_of::<CountedDirectory>())
                 .ok_or(Error::Limit)?,
         )?;
         for name in skipped {
@@ -199,34 +213,39 @@ impl Counting {
             send(PublishHelperEvent::SkipFile(path))?;
             path.pop();
         }
-        for name in frame.names {
-            self.memory.add(name.native.capacity())?;
+        for name in &frame.names {
             push(path, &name.native, cap.max_path_bytes)?;
-            let child = match name.kind {
+            match name.stamp.kind {
                 Kind::File => {
                     self.file(name.stamp)?;
                     send(PublishHelperEvent::File(path))?;
-                    Child::File(name)
                 }
                 Kind::Directory => {
-                    let next = open_observed(&frame.file, original, &name)?;
+                    let next = open_observed(&frame.file, original, name)?;
                     send(PublishHelperEvent::EnterDirectory(path))?;
                     let nested = self.directory(next, name.stamp, path, depth + 1, send)?;
                     send(PublishHelperEvent::LeaveDirectory)?;
-                    Child::Directory(name, nested)
+                    directories.push(nested);
                 }
-            };
+            }
             path.pop();
-            children.push(child);
         }
         verify(&frame.file, original)?;
-        Ok(children)
+        Ok(CountedDirectory {
+            names: frame.names,
+            directories,
+        })
     }
+}
+
+enum ReplayMetadata<'a, 'context, C> {
+    Extract(&'a mut Extractor<'context, C>),
+    Empty(Vec<u8>),
 }
 
 struct Replay<'a, 'context, C, S> {
     limits: Limits,
-    extractor: &'a mut Extractor<'context, C>,
+    source: ReplayMetadata<'a, 'context, C>,
     bytes: u64,
     send: &'a mut S,
 }
@@ -240,21 +259,20 @@ where
         &mut self,
         file: &File,
         original: Stamp,
-        children: Vec<Child>,
+        mut children: CountedDirectory,
         path: &mut PathBuf,
     ) -> Result<(), Error> {
         verify(file, original)?;
         // The C scanner prepends each counted sibling to its parent list.
-        for child in children.into_iter().rev() {
-            let (name, nested) = match child {
-                Child::File(name) => (name, None),
-                Child::Directory(name, nested) => (name, Some(nested)),
-            };
+        for name in children.names.into_iter().rev() {
             push(path, &name.native, self.limits.tree.max_path_bytes)?;
             let child = open_observed(file, original, &name)?;
-            match nested {
-                None => self.file(&child, name.stamp, path)?,
-                Some(nested) => self.directory(&child, name.stamp, nested, path)?,
+            match name.stamp.kind {
+                Kind::File => self.file(&child, name.stamp, path)?,
+                Kind::Directory => {
+                    let nested = children.directories.pop().ok_or(Error::Binding)?;
+                    self.directory(&child, name.stamp, nested, path)?;
+                }
             }
             path.pop();
         }
@@ -262,20 +280,22 @@ where
     }
 
     fn file(&mut self, file: &File, original: Stamp, path: &Path) -> Result<(), Error> {
-        let maximum = self.limits.object_metadata_bytes(self.extractor.policy);
-        let object = self
-            .extractor
-            .extract_one(file, Path::new(""), false, &[], maximum)?;
+        let object;
+        let metadata = match &mut self.source {
+            ReplayMetadata::Empty(wire) => wire.as_slice(),
+            ReplayMetadata::Extract(extractor) => {
+                let maximum = self.limits.object_metadata_bytes(extractor.policy);
+                object = extractor.extract_one(file, Path::new(""), false, &[], maximum)?;
+                &object.wire
+            }
+        };
         self.bytes = self
             .bytes
-            .checked_add(object.wire.len() as u64)
+            .checked_add(metadata.len() as u64)
             .filter(|total| *total <= self.limits.max_total_metadata_bytes)
             .ok_or(Error::Limit)?;
         verify(file, original)?;
-        (self.send)(PublishHelperEvent::Metadata {
-            path,
-            metadata: &object.wire,
-        })?;
+        (self.send)(PublishHelperEvent::Metadata { path, metadata })?;
         verify(file, original)
     }
 }

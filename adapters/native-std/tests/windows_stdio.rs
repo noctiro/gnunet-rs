@@ -14,7 +14,6 @@ mod windows {
         os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle},
         path::{Path, PathBuf},
         process::{Command, Stdio},
-        time::{SystemTime, UNIX_EPOCH},
     };
     use windows_sys::Win32::{
         Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE},
@@ -341,13 +340,7 @@ mod windows {
     fn run_directory() -> io::Result<PathBuf> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/native-stdio");
         fs::create_dir_all(&root)?;
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(io::Error::other)?
-            .as_nanos();
-        let path = root.join(format!("{}-{stamp}", std::process::id()));
-        fs::create_dir(&path)?;
-        Ok(path)
+        Ok(tempfile::tempdir_in(root)?.keep())
     }
     pub(super) fn main() -> io::Result<()> {
         let mut arguments = std::env::args_os().skip(1);

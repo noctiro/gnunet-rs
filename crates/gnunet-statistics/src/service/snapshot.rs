@@ -1,5 +1,5 @@
 //! Owned metadata snapshots. Names remain in never-evicted original core rows.
-use super::{ClientId, Row, Statistics, raw_uid};
+use super::{ClientId, Row, Statistics, Table, raw_uid};
 use crate::{PERSIST_BIT, Reply, SET_PERSISTENT, Selector, Set, Statistic};
 use alloc::vec::Vec;
 use core::mem::size_of;
@@ -39,25 +39,23 @@ impl Frozen {
     }
 }
 pub(super) struct Active {
-    generation: u64,
-    rows: Vec<Frozen>,
+    rows: Table<Frozen, 1>,
     cursor: usize,
-}
-impl Active {
-    pub(super) fn retained_bytes(&self) -> usize {
-        self.rows.capacity() * size_of::<Frozen>()
-    }
+    bytes: usize,
 }
 impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: usize>
     Statistics<R, N, C, W, E>
 {
-    fn sort_newest<T>(&self, entries: &mut [T], slot: impl Fn(&T) -> usize) {
-        entries.sort_unstable_by_key(|entry| {
-            core::cmp::Reverse(self.rows[slot(entry)].as_ref().map(Row::order))
-        });
-    }
-
-    fn reserve_snapshot<T>(&self, count: usize) -> Result<(Vec<T>, usize), Error> {
+    fn capture_order<T>(
+        &self,
+        count: usize,
+        mut matching: impl Iterator<Item = Result<T, Error>>,
+        slot: impl Fn(&T) -> usize,
+    ) -> Result<(Table<T, 1>, usize), Error> {
+        if count == 1 {
+            let entry = matching.next().ok_or(Error::Conflict)??;
+            return Ok((Table::fixed([entry]), 0));
+        }
         let available = self
             .limits
             .max_retained_bytes
@@ -75,12 +73,18 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
         if retained > available {
             return Err(Error::Capacity);
         }
-        Ok((entries, retained))
+        for entry in matching {
+            entries.push(entry?);
+        }
+        entries.sort_unstable_by_key(|entry| {
+            core::cmp::Reverse(self.rows[slot(entry)].as_ref().map(Row::order))
+        });
+        Ok((Table::Allocated(entries), retained))
     }
 
     /// Capture the original matching set and values once, before releasing its
     /// immutable view. Row names never change or disappear during this core's
-    /// lifetime; the original client generation owns this metadata allocation.
+    /// lifetime; the original client generation owns the frozen metadata.
     /// No response or END has been sent or admitted by this call.
     pub fn snapshot(
         &mut self,
@@ -108,27 +112,25 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
             return Err(Error::Capacity);
         }
         let generation = self.clients[slot]
-            .next_snapshot
+            .snapshot_generation
             .checked_add(1)
             .ok_or(Error::Overflow)?;
         let (count, matching) = self.matching_rows(selector);
-        let (mut rows, bytes) = self.reserve_snapshot(count)?;
-        for row in matching {
+        let frozen = matching.map(|row| {
             let size = Reply::Value(row.statistic()).encoded_len()?;
             if size > frame_limit {
                 return Err(Error::Capacity);
             }
             max_frame_bytes = max_frame_bytes.max(size);
-            rows.push(Frozen::from_row(row));
-        }
-        // The vector preserves the admission order through any later SET.
-        self.sort_newest(&mut rows, Frozen::slot);
+            Ok(Frozen::from_row(row))
+        });
+        let (rows, bytes) = self.capture_order(count, frozen, Frozen::slot)?;
         self.snapshots_retained += bytes;
-        self.clients[slot].next_snapshot = generation;
+        self.clients[slot].snapshot_generation = generation;
         self.clients[slot].snapshot = Some(Active {
-            generation,
             rows,
             cursor: 0,
+            bytes,
         });
         Ok(SnapshotId {
             client,
@@ -136,17 +138,19 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
             max_frame_bytes,
         })
     }
-    fn active_snapshot(&self, id: SnapshotId) -> Result<&Active, Error> {
+    fn snapshot_slot(&self, id: SnapshotId) -> Result<usize, Error> {
         let slot = self.client_index(id.client)?;
-        self.clients[slot]
-            .snapshot
-            .as_ref()
-            .filter(|s| s.generation == id.generation)
-            .ok_or(Error::StaleGeneration)
+        if self.clients[slot].snapshot_generation != id.generation {
+            return Err(Error::StaleGeneration);
+        }
+        Ok(slot)
     }
     /// Borrow the next original snapshot reply without consuming it.
     pub fn next_snapshot_reply(&self, id: SnapshotId) -> Result<Reply<'_>, Error> {
-        let snapshot = self.active_snapshot(id)?;
+        let snapshot = self.clients[self.snapshot_slot(id)?]
+            .snapshot
+            .as_ref()
+            .ok_or(Error::StaleGeneration)?;
         Ok(if let Some(frozen) = snapshot.rows.get(snapshot.cursor) {
             let row = self
                 .rows
@@ -170,38 +174,35 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
     /// Commit one actual host-queue admission. True means the original END was
     /// admitted and snapshot metadata is now released, not that bytes were sent.
     pub fn consume_snapshot_reply(&mut self, id: SnapshotId) -> Result<bool, Error> {
-        let slot = self.client_index(id.client)?;
+        let slot = self.snapshot_slot(id)?;
         let snapshot = self.clients[slot]
             .snapshot
             .as_mut()
-            .filter(|s| s.generation == id.generation)
             .ok_or(Error::StaleGeneration)?;
         if snapshot.cursor < snapshot.rows.len() {
             snapshot.cursor += 1;
             return Ok(false);
         }
-        if let Some(snapshot) = self.clients[slot].snapshot.take() {
-            self.snapshots_retained -= snapshot.retained_bytes();
-        }
+        self.release_snapshot(slot);
         Ok(true)
     }
+
+    pub(super) fn release_snapshot(&mut self, slot: usize) {
+        if let Some(snapshot) = self.clients[slot].snapshot.take() {
+            self.snapshots_retained -= snapshot.bytes;
+        }
+    }
+
     /// Prepare one immutable persistent ordering index in O(R log R) time and
     /// actual O(persistent rows) metadata. It borrows names/values from this
     /// unchanged core for both preflight and writing, without encoded buffering.
     pub fn persistent_snapshot(&self) -> Result<PersistentSnapshot<'_, N>, Error> {
-        let count = self
-            .rows
+        let matching = self.rows[..self.row_count]
             .iter()
-            .flatten()
-            .filter(|row| row.persistent)
-            .count();
-        let (mut order, bytes) = self.reserve_snapshot(count)?;
-        for (index, row) in self.rows.iter().enumerate() {
-            if row.as_ref().is_some_and(|r| r.persistent) {
-                order.push(index);
-            }
-        }
-        self.sort_newest(&mut order, |&slot| slot);
+            .enumerate()
+            .filter_map(|(index, row)| row.as_ref()?.persistent.then_some(index));
+        let (order, bytes) =
+            self.capture_order(matching.clone().count(), matching.map(Ok), |&slot| slot)?;
         self.persistent_retained.set(
             self.persistent_retained
                 .get()
@@ -216,11 +217,11 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
         })
     }
 }
-/// An immutable borrowed database view with one fallibly allocated ordering index.
+/// An immutable borrowed database view with a bounded ordering index.
 /// The core borrow prevents mutation until both preflight and write passes end.
 pub struct PersistentSnapshot<'a, const N: usize> {
     rows: &'a [Option<Row<N>>],
-    order: Vec<usize>,
+    order: Table<usize, 1>,
     retained: &'a core::cell::Cell<usize>,
     bytes: usize,
 }

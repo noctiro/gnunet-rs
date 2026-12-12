@@ -154,6 +154,7 @@ impl RouteNotifications {
         reason = "All native registrations borrow one stable Arc context until cancellation joins the callbacks; callback signatures match the exact SDK row types"
     )]
     fn register(&mut self) -> io::Result<()> {
+        const NO_INITIAL_NOTIFICATION: u8 = 0;
         let context = Arc::as_ptr(&self.signal).cast();
         for (slot, subscription) in self.registrations.iter_mut().zip([
             Subscription::Interface,
@@ -169,21 +170,21 @@ impl RouteNotifications {
                         AF_UNSPEC,
                         Some(interface_changed),
                         context,
-                        false,
+                        NO_INITIAL_NOTIFICATION,
                         &raw mut handle,
                     ),
                     Subscription::Address => NotifyUnicastIpAddressChange(
                         AF_UNSPEC,
                         Some(address_changed),
                         context,
-                        false,
+                        NO_INITIAL_NOTIFICATION,
                         &raw mut handle,
                     ),
                     Subscription::Route => NotifyRouteChange2(
                         AF_UNSPEC,
                         Some(route_changed),
                         context,
-                        false,
+                        NO_INITIAL_NOTIFICATION,
                         &raw mut handle,
                     ),
                 }

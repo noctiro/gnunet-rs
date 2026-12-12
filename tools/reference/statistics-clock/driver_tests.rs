@@ -6,7 +6,7 @@ mod finite_io_proof {
     use std::sync::Arc;
     use std::task::Waker;
     type Handle<'owner> = StatisticsHandle<'owner, 8, 64, 4, 16, 8>;
-    fn poll<'owner>(h: &mut Handle<'owner>) -> Poll<Result<IoEvent<'owner>, IpcError>> {
+    fn poll<'owner>(h: &mut Handle<'owner>) -> Poll<Result<IoEvent<'owner>, DriveError>> {
         let mut cx = Context::from_waker(Waker::noop());
         h.poll_write(&mut cx, None)
     }
@@ -39,15 +39,16 @@ mod finite_io_proof {
         h.set(b"a", 1, persistent).unwrap();
         assert_eq!(h.core.mq_nontransmitted_length(), 1);
         let (stream, state) = Stream::scripted(sends);
-        h.stream = Some(Connection::Scripted(stream));
+        h.reader = Some(FrameReader::Scripted(stream));
         (h, state)
     }
     fn counters<'owner>(h: &Handle<'owner>) -> (usize, usize, bool, usize) {
-        let e = &h.scheduler.envelopes[h.scheduler.head];
+        let sending = h.scheduler.envelopes[h.scheduler.head].sending.as_ref();
+        assert_eq!(sending.is_some(), h.scheduler.len != 0);
         (
-            e.written,
+            sending.map_or(0, |active| active.written),
             h.core.mq_nontransmitted_length(),
-            e.first_attempt,
+            sending.is_some_and(|active| active.first_attempt),
             h.core.transmit_count(),
         )
     }
@@ -62,7 +63,7 @@ mod finite_io_proof {
             "normalized-io|full|0|{}|{}|{}|{}|0",
             state.lock().unwrap().accepted.len(),
             h.core.mq_nontransmitted_length(),
-            u8::from(h.scheduler.envelopes[h.scheduler.head].first_attempt),
+            u8::from(counters(&h).2),
             u8::from(h.core.transmit_count() == 0)
         );
         h.destroy(false).unwrap();
@@ -102,7 +103,7 @@ mod finite_io_proof {
                     "normalized-io|{name}|{i}|{}|{}|{}|{}|0",
                     state.lock().unwrap().accepted.len(),
                     h.core.mq_nontransmitted_length(),
-                    u8::from(h.scheduler.envelopes[h.scheduler.head].first_attempt),
+                    u8::from(counters(&h).2),
                     u8::from(h.core.transmit_count() == 0)
                 );
             }
@@ -113,7 +114,7 @@ mod finite_io_proof {
                 "normalized-io|{name}|4|{}|{}|{}|{}|0",
                 state.lock().unwrap().accepted.len(),
                 h.core.mq_nontransmitted_length(),
-                u8::from(h.scheduler.envelopes[h.scheduler.head].first_attempt),
+                u8::from(counters(&h).2),
                 u8::from(h.core.transmit_count() == 0)
             );
             h.destroy(false).unwrap();
@@ -161,7 +162,7 @@ mod finite_io_proof {
         assert!(h.core.connection_epoch().is_none());
         // Old immutable storage may remain until the next epoch or close.
         // It has no socket/epoch authority and cannot issue another send.
-        assert!(h.stream.is_none());
+        assert!(h.reader.is_none());
         assert!(h.io_epoch.is_none());
         assert!(poll(&mut h).is_pending());
         assert_eq!(state.lock().unwrap().calls.len(), 1);
@@ -229,7 +230,7 @@ mod finite_io_proof {
         assert_eq!(&h.scheduler.envelopes[1].bytes[..20], &second);
         println!(
             "immutable|partial|{}|{}|{}|{}",
-            h.scheduler.envelopes[h.scheduler.head].written,
+            counters(&h).0,
             h.core.mq_nontransmitted_length(),
             h.core.pending_actions(),
             u64::from_be_bytes(
@@ -240,11 +241,11 @@ mod finite_io_proof {
         );
         ready(&mut h);
         assert_eq!(h.scheduler.head, 1);
-        assert_eq!(h.scheduler.envelopes[1].written, 0);
+        assert_eq!(counters(&h).0, 0);
         assert_eq!(state.lock().unwrap().accepted, original);
         println!(
             "immutable|second|{}|{}|{}",
-            h.scheduler.envelopes[h.scheduler.head].written,
+            counters(&h).0,
             h.core.mq_nontransmitted_length(),
             u64::from_be_bytes(
                 h.scheduler.envelopes[h.scheduler.head].bytes[8..16]
@@ -412,24 +413,9 @@ mod port_proof {
             .build()
             .unwrap();
         runtime.block_on(async {
-            struct OwnedDirectory(std::path::PathBuf);
-            impl Drop for OwnedDirectory {
-                fn drop(&mut self) {
-                    let _ = std::fs::remove_dir_all(&self.0);
-                }
-            }
-            let root = std::env::temp_dir().join(format!(
-                "gnunet-clock-port-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            std::fs::create_dir(&root).unwrap();
-            let owned = OwnedDirectory(root);
-            let original = owned.0.join("old");
-            let replacement = owned.0.join("new");
+            let owned = gnunet_test_fixtures::private_directory().expect("private clock fixture");
+            let original = owned.path().join("old");
+            let replacement = owned.path().join("new");
             let listener = tokio::net::UnixListener::bind(&replacement).unwrap();
             let mut cfg = Configuration::default();
             cfg.set_value(
@@ -454,7 +440,6 @@ mod port_proof {
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(matches!(connection, Connection::Native(_)));
             let (accepted, _) = listener.accept().await.unwrap();
             drop(connection);
             drop(accepted);

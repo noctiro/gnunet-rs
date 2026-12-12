@@ -4,6 +4,7 @@ use crate::driver::Time;
 use crate::{
     discovery::{self, Discovered},
     ipc::{Capacity, CheckedCapacity},
+    outgoing::{Outgoing, admitted},
     plaintext,
     replay::{Journal, JournalError},
     socket::{DatagramSocket, PeerTarget, Receipt, SocketError},
@@ -307,7 +308,7 @@ pub struct Communicator<'id> {
     sockets: Sockets,
     burst: Option<burst::Port<'id>>,
     io: Framed<WriteOrigin>,
-    send_results: transport::SendResults,
+    effect_buffers: transport::EffectBuffers,
     publication_owner: Arc<()>,
     publication_source: Arc<recovery::PublicationSource>,
     transport_attached: bool,
@@ -400,8 +401,6 @@ impl<'id> Communicator<'id> {
         let io = capacity.frame_transport(connection)?;
         // Retained FIFO effects and native SEND results share the same frame
         // budget. MQ framing can own one additional write and one held input.
-        // SEND results retain one fixed spare; discovery can own one operation
-        // per default socket.
         let loss = recovery::Ledger::new(
             capacity
                 .frames()
@@ -422,7 +421,7 @@ impl<'id> Communicator<'id> {
             burst: None,
             sockets: Sockets::new(sockets),
             io,
-            send_results: transport::SendResults::default(),
+            effect_buffers: transport::EffectBuffers::default(),
             publication_owner,
             publication_source,
             transport_attached: true,
@@ -619,7 +618,7 @@ impl<'id> Communicator<'id> {
     pub fn close(&mut self) {
         self.cancel_burst();
         self.retire_discovery_routes();
-        self.send_results.retire(&mut self.io);
+        self.effect_buffers.retire(&mut self.io);
         self.publication_source.retire();
         self.transport_attached = false;
         self.pending_mq = None;
@@ -817,7 +816,10 @@ impl<'id> Communicator<'id> {
                     self.endpoints
                         .send_slot(qid, peer, self.publication_source.generation);
                 let Some(index) = endpoint else {
-                    let failure = self.send_results.reserve(qid, mid, peer)?.finish(false)?;
+                    let failure = self
+                        .effect_buffers
+                        .reserve_result(qid, mid, peer)?
+                        .finish(false)?;
                     self.push(failure, Origin::Effect)?;
                     if !self.io.release_frame() {
                         return Err(Error::Stale.into());
@@ -833,58 +835,35 @@ impl<'id> Communicator<'id> {
                 if socket.has_pending_send() {
                     return Ok(None);
                 }
-                let callback = self.send_results.reserve(qid, mid, peer)?;
+                let callback = self.effect_buffers.reserve_result(qid, mid, peer)?;
                 // Reserve the callback row before preparing a packet or
                 // mutating its sender. The effect budget already covers it.
-                let reservation = self.completions.reserve_entry_with_floor(1);
-                let packet = if let Err(error) = &reservation {
-                    Err(*error)
-                } else if endpoint.queues().kx == qid {
-                    let (stamp, _) = journal.reserve_monotime(1, 1)?;
-                    endpoint
-                        .sender
-                        .initial(identity, message, stamp, now, entropy)
+                let reservation = admitted(self.completions.reserve_entry_with_floor(1))?;
+                let queued = if let Some(entry) = reservation {
+                    let outgoing = Outgoing {
+                        socket,
+                        target,
+                        initial_queue: endpoint.queues().kx,
+                        sender: &mut endpoint.sender,
+                        queue: qid,
+                        message,
+                    };
+                    outgoing
+                        .enqueue::<Failure>(Some(entry.slot()), identity, journal, now, entropy)?
+                        .map(|packet| (entry, packet))
                 } else {
-                    match endpoint.sender.boxed(identity, message, now, entropy) {
-                        Err(Error::NotReady) if message.len() <= endpoint.sender.initial_mtu() => {
-                            let (stamp, _) = journal.reserve_monotime(1, 1)?;
-                            endpoint
-                                .sender
-                                .initial(identity, message, stamp, now, entropy)
-                        }
-                        result => result,
-                    }
+                    None
                 };
-                match packet {
-                    Ok(packet) => {
-                        let operation = packet.operation();
-                        let mode = packet.mode();
-                        let completion = Completion {
-                            endpoint: index,
-                            generation: endpoint.generation(),
-                            operation,
-                            mode,
-                            callback,
-                        };
-                        let reservation = reservation?;
-                        match socket.queue_peer(target, packet, Some(reservation.slot())) {
-                            Ok(()) => {
-                                let _slot = reservation.insert(completion);
-                            }
-                            Err(rejected) => {
-                                drop(rejected.value);
-                                self.fail_endpoint_send(index, completion.callback.finish(false)?)?;
-                            }
-                        }
-                    }
-                    Err(
-                        Error::TooLarge
-                        | Error::NotReady
-                        | Error::Capacity
-                        | Error::Entropy
-                        | Error::Timeout,
-                    ) => self.fail_endpoint_send(index, callback.finish(false)?)?,
-                    Err(error) => return Err(error.into()),
+                if let Some((entry, packet)) = queued {
+                    let _slot = entry.insert(Completion {
+                        endpoint: index,
+                        generation: endpoint.generation(),
+                        operation: packet.operation,
+                        mode: packet.mode,
+                        callback,
+                    });
+                } else {
+                    self.fail_endpoint_send(index, callback.finish(false)?)?;
                 }
             }
             Event::Backchannel { peer, ack } => {
@@ -982,7 +961,7 @@ impl<'id> Communicator<'id> {
         Ok(Some(Activity::Admitted))
     }
     fn write(&mut self, cx: &mut Context<'_>) -> Poll<Result<Activity, Failure>> {
-        match self.send_results.poll_write(&mut self.io, cx) {
+        match self.effect_buffers.poll_write(&mut self.io, cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(error)) => Poll::Ready(Err(self.transport_failed(Some(error)))),
             Poll::Ready(Ok(progress)) => {
@@ -1078,7 +1057,7 @@ impl<'id> Communicator<'id> {
                 }
                 Poll::Ready(Ok(())) => {}
             }
-            self.send_results.retire(&mut self.io);
+            self.effect_buffers.retire(&mut self.io);
             self.publication_source.retire();
             self.transport_attached = false;
             self.effects = VecDeque::new();

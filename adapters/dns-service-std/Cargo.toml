@@ -77,6 +77,7 @@ tokio = { workspace = true, features = ["process", "io-util"], optional = true }
 libc = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
+gnunet-test-fixtures.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

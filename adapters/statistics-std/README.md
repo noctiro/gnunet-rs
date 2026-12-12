@@ -65,7 +65,9 @@ without successful I/O progress, not a fixed total connection lifetime. `Duratio
 SET, GET, WATCH and DISCONNECT use the core. Notifications cross connection
 boundaries and remain ordered. The session encodes replies directly into its
 bounded output buffer and commits a queued effect after the append succeeds.
-GET ends only with the official END message. DISCONNECT is a processing
+GET freezes matching values and persistence flags before streaming replies.
+One match fits in the client slot. Larger snapshots charge their metadata
+capacity until the session queues END or disconnects. DISCONNECT is a processing
 barrier: its confirmation does not close the socket
 and does not claim a disk sync. EOF, shutdown and external future cancellation
 close sockets and release client generations, watches and their queued effects. `serve_statistics_soft` instead applies the reference soft-shutdown policy: stop

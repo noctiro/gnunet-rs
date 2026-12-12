@@ -192,7 +192,11 @@ pub(crate) fn frame(
             dir::MIME_ITEM,
         ];
         let bytes = metadata(
-            &items[..if name.kind == Kind::Directory { 2 } else { 1 }],
+            &items[..if name.stamp.kind == Kind::Directory {
+                2
+            } else {
+                1
+            }],
             limits.max_metadata_bytes,
         )?;
         let length = chk_record_bound(bytes.as_ref().len())?;

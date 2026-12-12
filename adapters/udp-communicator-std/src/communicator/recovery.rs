@@ -431,7 +431,7 @@ impl<'id> Communicator<'id> {
         }
         // The loss ledger was completely populated without allocation before
         // any source metadata or packet was dropped.
-        self.send_results.retire(&mut self.io);
+        self.effect_buffers.retire(&mut self.io);
         self.publication_source.retire();
         self.retire_discovery_routes();
         self.transport_attached = false;

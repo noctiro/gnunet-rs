@@ -139,7 +139,7 @@ impl Configuration {
                     })?;
                 let directive = &value[1..end];
                 let args = profile.trim(&value[end + 1..]);
-                let (pattern, secret) = if self.case_equals(directive, b"INLINE-SECRET") {
+                let (pattern, secret) = if profile.equals(directive, b"INLINE-SECRET") {
                     let space = args.iter().position(|b| *b == b' ').ok_or_else(|| {
                         location.report_syntax(
                             self,
@@ -150,8 +150,8 @@ impl Configuration {
                         )
                     })?;
                     (profile.trim(&args[space + 1..]), Some(&args[..space]))
-                } else if self.case_equals(directive, b"INLINE")
-                    || self.case_equals(directive, b"INLINE-MATCHING")
+                } else if profile.equals(directive, b"INLINE")
+                    || profile.equals(directive, b"INLINE-MATCHING")
                 {
                     (args, None)
                 } else {
@@ -204,7 +204,7 @@ impl Configuration {
                 };
                 if let Some(secret) = secret {
                     self.inline_secret(secret, &path, source, location.number, load)?;
-                } else if self.case_equals(directive, b"INLINE-MATCHING") {
+                } else if profile.equals(directive, b"INLINE-MATCHING") {
                     self.note_to(
                         observer,
                         Site::configuration("config.inline.glob", b"handle_inline", 547),
@@ -227,7 +227,13 @@ impl Configuration {
                 continue;
             }
             if value.starts_with(b"[") && value.ends_with(b"]") {
-                section = Some(value[1..value.len() - 1].to_vec());
+                let name = &value[1..value.len() - 1];
+                let current = section.get_or_insert_default();
+                current.clear();
+                current
+                    .try_reserve_exact(name.len())
+                    .map_err(|_| Error::Capacity)?;
+                current.extend_from_slice(name);
                 continue;
             }
             let eq = value.iter().position(|b| *b == b'=').ok_or_else(|| {
@@ -263,15 +269,15 @@ impl Configuration {
             if self.diagnostics && self.definitions >= self.limits.max_definitions {
                 return Err(Error::Capacity);
             }
-            self.set_value_observed(section, key, Some(value), load.observer)?;
-            if self.diagnostics {
+            let diagnostics = self.diagnostics;
+            let entry = self.assign(section, key, Some(value), &profile, observer)?;
+            if diagnostics {
                 let definition = Definition {
                     value: value.to_vec(),
                     filename: source.map_or_else(|| PathBuf::from("<input>"), Path::to_path_buf),
                     line: location.number,
                 };
-                let (s, e) = self.entry_index(section, key).ok_or(Error::Missing)?;
-                self.sections[s].entries[e].sources.insert(0, definition);
+                entry.sources.insert(0, definition);
                 self.definitions += 1;
             }
         }

@@ -119,9 +119,6 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
     }
 
     pub(in crate::framing) fn recycle_body_frame(&mut self, frame: OwnedFrame) {
-        if !matches!(self.phase, Phase::Header(0)) {
-            return;
-        }
         let Ok(header) = MessageHeader::decode(frame.bytes()) else {
             return;
         };
@@ -134,7 +131,17 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         } else {
             Body::Cached
         };
-        self.backing.recycle(body, frame, limit);
+        self.recycle(body, frame);
+    }
+
+    pub(in crate::framing) fn recycle_payload(&mut self, payload: OwnedFrame) {
+        self.recycle(Body::Transferable, payload);
+    }
+
+    fn recycle(&mut self, body: Body, frame: OwnedFrame) {
+        if matches!(self.phase, Phase::Header(0)) {
+            self.backing.recycle(body, frame, self.frame_limit());
+        }
     }
 
     fn cached_frame_size(&self) -> Option<usize> {

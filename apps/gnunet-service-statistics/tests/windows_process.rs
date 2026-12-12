@@ -15,8 +15,8 @@ use std::{
     future::poll_fn,
     io,
     net::{Ipv4Addr, TcpListener},
-    path::PathBuf,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    path::{Path, PathBuf},
+    time::Duration,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -24,43 +24,35 @@ type Failure = Box<dyn Error>;
 type Result<T> = std::result::Result<T, Failure>;
 const PERSISTENT: &[u8] = b"\0\x14\0\xa8\0\0\0\x02\0\0\0\0\0\0\0\x09s\0p\0";
 
-struct Directory(PathBuf);
-impl Directory {
-    fn new() -> io::Result<Self> {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(io::Error::other)?
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("gn-stats-{}-{nonce:x}", std::process::id()));
-        fs::create_dir(&path)?;
-        fs::create_dir(path.join("config.d"))?;
-        fs::write(
-            path.join("service.conf"),
-            format!(
-                "[statistics]\nUNIXPATH = {}\nDATABASE = {}\nUNIX_MATCH_UID = NO\nUNIX_MATCH_GID = NO\n",
-                path.join("ipc").display(),
-                path.join("values").display(),
-            ),
-        )?;
-        Ok(Self(path))
-    }
-    fn environment(&self) -> Vec<(OsString, OsString)> {
-        let mut values: Vec<_> = std::env::vars_os()
-            .filter(|(key, _)| {
-                !key.to_str().is_some_and(|key| {
-                    let key = key.to_ascii_uppercase();
-                    key.starts_with("GNUNET_") || key.starts_with("LISTEN_")
-                })
-            })
-            .collect();
-        values.push(("GNUNET_BASE_CONFIG".into(), self.0.join("config.d").into()));
-        values
-    }
+fn service_directory() -> io::Result<gnunet_test_fixtures::PrivateDirectory> {
+    let directory = gnunet_test_fixtures::private_directory()?;
+    let path = directory.path();
+    fs::create_dir(path.join("config.d"))?;
+    fs::write(
+        path.join("service.conf"),
+        format!(
+            "[statistics]\nUNIXPATH = {}\nDATABASE = {}\nUNIX_MATCH_UID = NO\nUNIX_MATCH_GID = NO\n",
+            path.join("ipc").display(),
+            path.join("values").display(),
+        ),
+    )?;
+    Ok(directory)
 }
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _cleanup = fs::remove_dir_all(&self.0);
-    }
+
+fn environment(directory: &Path) -> Vec<(OsString, OsString)> {
+    let mut values: Vec<_> = std::env::vars_os()
+        .filter(|(key, _)| {
+            !key.to_str().is_some_and(|key| {
+                let key = key.to_ascii_uppercase();
+                key.starts_with("GNUNET_") || key.starts_with("LISTEN_")
+            })
+        })
+        .collect();
+    values.push((
+        "GNUNET_BASE_CONFIG".into(),
+        directory.join("config.d").into(),
+    ));
+    values
 }
 
 async fn exchange(
@@ -90,7 +82,7 @@ async fn exchange(
 }
 
 async fn restart(
-    directory: &Directory,
+    directory: &Path,
     registry: &mut ChildRegistry,
     original: &mut Option<OriginalChild>,
     startup: &mut Option<daemon::Parent>,
@@ -100,7 +92,7 @@ async fn restart(
     let arguments = vec![
         OsString::from("-d"),
         OsString::from("-c"),
-        directory.0.join("service.conf").into(),
+        directory.join("service.conf").into(),
     ];
     for attempt in 0..2 {
         let (activation, address) = if activated {
@@ -119,8 +111,8 @@ async fn restart(
                 executable: &executable,
                 argv0: OsStr::new("gnunet-service-statistics"),
                 arguments: &arguments,
-                environment: directory.environment(),
-                directory: &directory.0,
+                environment: environment(directory),
+                directory,
                 stderr: Stdio::Inherit,
                 activation,
             },
@@ -146,7 +138,7 @@ async fn restart(
             let mut stream = tokio::net::TcpStream::connect(address).await?;
             exchange(&mut stream, attempt != 0).await?;
         } else {
-            let mut stream = Stream::connect(&directory.0.join("ipc")).await?;
+            let mut stream = Stream::connect(&directory.join("ipc")).await?;
             exchange(&mut stream, attempt != 0).await?;
         }
         let mut control = parent
@@ -162,9 +154,9 @@ async fn restart(
         *original = None;
         drop(startup.take());
         assert_eq!(reaped.exit_code, 0, "normal service shutdown failed");
-        assert_eq!(fs::read(directory.0.join("values"))?, PERSISTENT);
+        assert_eq!(fs::read(directory.join("values"))?, PERSISTENT);
         assert!(
-            !gnunet_native::paths::exists(&directory.0.join("ipc"))?,
+            !gnunet_native::paths::exists(&directory.join("ipc"))?,
             "service retained its owned socket node"
         );
     }
@@ -172,7 +164,7 @@ async fn restart(
 }
 
 fn normal_restart(activated: bool) -> Result<()> {
-    let directory = Directory::new()?;
+    let directory = service_directory()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -183,7 +175,7 @@ fn normal_restart(activated: bool) -> Result<()> {
         tokio::time::timeout(
             Duration::from_secs(20),
             restart(
-                &directory,
+                directory.path(),
                 &mut registry,
                 &mut original,
                 &mut startup,
@@ -221,8 +213,8 @@ fn activated_loopback_service_persists_and_restarts() -> Result<()> {
 #[test]
 fn database_loading_refuses_an_actual_local_socket_node() -> Result<()> {
     use gnunet_statistics_store::{Limits, Stage, Store};
-    let directory = Directory::new()?;
-    let path = directory.0.join("ipc");
+    let directory = gnunet_test_fixtures::private_directory()?;
+    let path = directory.path().join("ipc");
     let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
     socket.bind(&SockAddr::unix(&path)?)?;
     let mut node = gnunet_native::local_path::LocalPath::capture(path.clone())?;

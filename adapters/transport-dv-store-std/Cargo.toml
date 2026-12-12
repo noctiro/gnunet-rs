@@ -15,3 +15,6 @@ tokio = { workspace = true, features = ["time"] }
 zeroize = { workspace = true, features = ["alloc"] }
 [lints]
 workspace = true
+
+[dev-dependencies]
+gnunet-test-fixtures.workspace = true

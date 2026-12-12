@@ -61,7 +61,8 @@ def generate(repository, output, toolchain):
     manifest = (ROOT/'templates/Cargo.toml.in').read_text()
     for token, relative in [('CLIENT', 'crates/gnunet-client'), ('TYPES', 'crates/gnunet-types'),
                             ('WIRE', 'crates/gnunet-wire'), ('CONFIG', 'adapters/config-std'), ('STATISTICS', 'adapters/statistics-std'),
-                            ('RUNTIME', 'adapters/service-runtime'), ('CLIENTHOST', 'adapters/client-std')]:
+                            ('RUNTIME', 'adapters/service-runtime'), ('CLIENTHOST', 'adapters/client-std'),
+                            ('FIXTURES', 'tests/native-fixtures')]:
         manifest = manifest.replace('@'+token+'@', json.dumps(str(repository/relative)))
     if re.search(r'@[A-Z_]+@', manifest):
         raise ValueError('unexpanded Cargo template token')
@@ -70,13 +71,16 @@ def generate(repository, output, toolchain):
     # this new package, but all registry package identities are checked below.
     shutil.copyfile(repository/'Cargo.lock', crate/'Cargo.lock')
     (crate/'rust-toolchain.toml').write_text('[toolchain]\nchannel = "'+toolchain+'"\nprofile = "minimal"\n')
-    for name in ['lib.rs', 'ports.rs', 'stream.rs', 'connection.rs']:
+    for name in ['lib.rs', 'framing.rs', 'stream.rs']:
         shutil.copyfile(ROOT/'templates'/str(name+'.in'), crate/'src'/name)
     shutil.copyfile(ROOT/'templates/clock.rs.in', crate/'tests/clock.rs')
     source = repository/'adapters/statistics-std/src/handle.rs'
     prefix = source.read_bytes()
     staged = crate/'src/staged_handle.rs'
     staged.write_bytes(prefix+b'\n'+(ROOT/'driver_tests.rs').read_bytes())
+    tests = staged.with_suffix('')/'tests.rs'
+    tests.parent.mkdir()
+    shutil.copyfile(source.with_suffix('')/'tests.rs', tests)
     docs = {}
     for relative in re.findall(r'include_str!\(\s*"([^"\n]+)"\s*\)', prefix.decode()):
         original = (source.parent/relative).resolve()
@@ -119,11 +123,11 @@ def main():
         record['staged_driver'] = {'original': str(source), 'path': str(staged), 'byte_count': len(prefix),
                                     'original_sha256': digest(source), 'staged_sha256': digest(staged),
                                     'unchanged_entire_source_prefix': True, 'copied_include_str_files': docs,
-                                    'only_replaced_capabilities': ['Connection finite OS-return provider in seven IO tests'],
+                                    'only_replaced_capabilities': ['FrameReader scripted write outcomes and pending input in seven IO tests'],
                                     'real_ports': ['gnunet-client-host EndpointSource/Endpoint/attempt', 'SharedResolution', 'LiveConfiguration', 'RuntimeClock/Deadline'],
-                                    'tool_aliases': ['gnunet_client_host aliases generated facade', 'gnunet_service_runtime aliases generated facade'],
-                                    'alias_scope': 'Only generated type bindings; native CLIENT, resolver, clocks and leases execute in real packages. No production source hook.',
-                                    'actual_dependencies': 'Unmodified gnunet-client core, gnunet-config, gnunet-types, gnunet-wire and IpcError from gnunet-statistics-host.'}
+                                    'tool_aliases': ['gnunet_service_runtime aliases generated facade'],
+                                    'alias_scope': 'Only test builds wrap FrameReader. Native framing, CLIENT, resolver, clocks and leases execute in real packages.',
+                                    'actual_dependencies': 'Unmodified gnunet-client core, gnunet-config, gnunet-types, gnunet-wire and IpcError and DriveError from gnunet-statistics-host.'}
         assert staged.read_bytes() == prefix+b'\n'+(ROOT/'driver_tests.rs').read_bytes()
         if not args.rust_only:
             command([sys.executable, str(ROOT/'component.py'), '--repository', str(repository), '--source', str(args.source.resolve()),
@@ -144,7 +148,10 @@ def main():
                       for module, body in zip(driver_modules[1::2], driver_modules[2::2])
                       for name in re.findall(r'#\[test\]\s+fn (\w+)', body)],
                     *re.findall(r'#\[test\]\s+fn (\w+)', (ROOT/'templates/clock.rs.in').read_text())]
-        assert len(required) == 17 and len(names) == len(required) and set(names) == set(required)
+        assert len(required) == 17
+        owner_tests = (source.with_suffix('')/'tests.rs').read_text()
+        required.extend('staged_handle::tests::'+name for name in re.findall(r'#\[test\]\s+fn (\w+)', owner_tests))
+        assert len(names) == len(required) and set(names) == set(required)
         record['actual_rust_tests'] = names
         if not args.rust_only:
             record['comparison'] = compare((output/'c/optimized.trace').read_text(), stdout)

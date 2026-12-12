@@ -10,6 +10,8 @@ pub mod identity;
 #[cfg(feature = "transport")]
 mod ipc;
 #[cfg(feature = "transport")]
+mod outgoing;
+#[cfg(feature = "transport")]
 mod plaintext;
 pub mod replay;
 pub mod socket;

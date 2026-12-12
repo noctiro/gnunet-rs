@@ -277,11 +277,11 @@ impl Rows {
             if removed != 0 {
                 first_changed.get_or_insert(index);
                 self.len -= removed;
-                if let Some(last) = page.data.last() {
-                    page.last_uid = last.meta.uid;
-                    page.remove_top_replicas(removed_top);
-                } else {
+                if page.data.is_empty() && self.len != 0 {
                     self.pages.remove(index);
+                } else {
+                    page.last_uid = page.data.last().map_or(0, |last| last.meta.uid);
+                    page.remove_top_replicas(removed_top);
                 }
             }
         }

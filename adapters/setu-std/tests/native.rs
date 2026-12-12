@@ -15,29 +15,14 @@ use gnunet_wire::official::cadet::{Request as CRequest, Response as CResponse};
 use std::{
     error::Error,
     future::{Future, poll_fn},
-    path::PathBuf,
     task::Poll,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::oneshot,
     time::Instant,
 };
-struct Directory(PathBuf);
-impl Directory {
-    fn new() -> Result<Self, Box<dyn Error>> {
-        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let path = std::env::temp_dir().join(format!("gsetu-{}-{nonce:x}", std::process::id()));
-        std::fs::create_dir(&path)?;
-        Ok(Self(path))
-    }
-}
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _cleanup = std::fs::remove_dir_all(&self.0);
-    }
-}
 async fn read(stream: &mut UnixStream) -> Result<Vec<u8>, Box<dyn Error>> {
     let mut h = [0; 4];
     stream.read_exact(&mut h).await?;
@@ -68,8 +53,8 @@ fn full_channel_table_drains_before_next_open() -> Result<(), Box<dyn Error>> {
         .enable_all()
         .build()?;
     runtime.block_on(async{
-        let directory=Directory::new()?;
-        let app_path=directory.0.join("a");let cadet_path=directory.0.join("c");
+        let directory=gnunet_test_fixtures::private_directory()?;
+        let app_path=directory.path().join("a");let cadet_path=directory.path().join("c");
         let app_listener=UnixListener::bind(&app_path)?;let cadet_listener=UnixListener::bind(&cadet_path)?;
         let mut instance=cadet::Instance::new();let mut ports=[cadet::PortSlot::new();2];let mut channels=[cadet::ChannelSlot::new();4];
         let abi=Abi::native();let core=Service::new(CoreLimits{clients:2,operations:4,..CoreLimits::default()},abi)?;

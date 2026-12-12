@@ -13,12 +13,11 @@ use gnunet_wire::official::{
 };
 use std::{
     future::{Future, poll_fn},
-    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 type Failure = Box<dyn std::error::Error>;
@@ -33,24 +32,6 @@ impl RuntimeClock for Clock {
     }
     fn subscribe(&self) -> Result<Box<dyn ClockSubscription>, Fault> {
         SystemClock.subscribe()
-    }
-}
-struct Directory(PathBuf);
-impl Directory {
-    fn new() -> Result<Self, Failure> {
-        let path = std::env::temp_dir().join(format!(
-            "gc-r-{}-{}",
-            std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-        ));
-        gnunet_native::filesystem::Directory::open(&std::env::temp_dir())?
-            .create_private_directory(path.file_name().ok_or("missing private directory name")?)?;
-        Ok(Self(path))
-    }
-}
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _cleanup = std::fs::remove_dir_all(&self.0);
     }
 }
 #[track_caller]
@@ -113,8 +94,8 @@ async fn incoming(
 }
 
 async fn rejection_lifecycle() -> Result<(), Failure> {
-    let directory = Directory::new()?;
-    let path = directory.0.join("s");
+    let directory = gnunet_test_fixtures::private_directory()?;
+    let path = directory.path().join("s");
     let socket = Listener::bind(&path)?;
     let now = SystemClock.sample()?.now.as_micros();
     let clock = Arc::new(Clock(AtomicU64::new(now)));

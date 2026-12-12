@@ -43,3 +43,6 @@ harness = false
 name = "windows_date_parser"
 path = "tests/windows_date_parser.rs"
 harness = false
+
+[target.'cfg(windows)'.dev-dependencies]
+tempfile.workspace = true

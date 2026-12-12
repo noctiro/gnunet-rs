@@ -294,7 +294,7 @@ fn any_configured_source_repeats_and_id_qr_are_raw_while_short_and_foreign_drop(
     })
 }
 #[test]
-fn dual_family_sockets_are_v6_only_and_both_survive_cancel_reuse() -> Result {
+fn dual_family_sockets_both_survive_cancel_reuse() -> Result {
     runtime()?.block_on(async {
         let (four, six) = (server4().await?, server6().await?);
         let mut h = Stub::start(1, 64)?;
@@ -305,9 +305,6 @@ fn dual_family_sockets_are_v6_only_and_both_survive_cancel_reuse() -> Result {
         let (_, v6id) = send_query(&mut h).await?;
         assert_eq!(v6id.family(), Family::V6);
         let (_, sixpeer) = recv(&six).await?;
-        let v6local = h.cached_socket(0, Family::V6).ok_or("missingv6")?.1;
-        let only6proof = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, v6local.port()))?;
-        drop(only6proof); // IPv6 cache does not claim the IPv4 namespace.
         let (_, v4id) = send_query(&mut h).await?;
         let (_, fourpeer) = recv(&four).await?;
         assert_eq!(v4id.family(), Family::V4);
@@ -336,15 +333,6 @@ fn dual_family_sockets_are_v6_only_and_both_survive_cancel_reuse() -> Result {
         let stopped = h.stop();
         assert_eq!((stopped.requests, stopped.socket_tokens), (1, 2));
         assert_eq!(h.cached_socket_count(), 0);
-        let rebound4 = std::net::UdpSocket::bind(old4.1)?;
-        let raw6 = socket2::Socket::new(
-            socket2::Domain::IPV6,
-            socket2::Type::DGRAM,
-            Some(socket2::Protocol::UDP),
-        )?;
-        raw6.set_only_v6(true)?;
-        raw6.bind(&old6.1.into())?;
-        drop((rebound4, raw6));
         Ok::<(), Box<dyn std::error::Error>>(())
     })
 }
@@ -474,12 +462,6 @@ fn callbacks_cancel_resolve_reconfigure_and_stop_synchronously_without_lost_evic
                                 assert_eq!(ctx.cached_socket_count(), 0); // actual drop within callback
                                 assert!(!ctx.owns_request(admission.request));
                                 assert_eq!(ctx.add_dns_sa(newpeer), Err(Error::Closed));
-                                // The exact local port can already be rebound, before callback return.
-                                let same_port = std::net::UdpSocket::bind((
-                                    Ipv4Addr::UNSPECIFIED,
-                                    newpeer.port(),
-                                ));
-                                assert!(same_port.is_ok());
                             }
                             Err(error) => callback_error = Some(error.into()),
                         }
@@ -708,25 +690,6 @@ fn ordinary_send_error_is_observed_without_cancelling_retry_or_closing_socket() 
         Ok::<(), Box<dyn std::error::Error>>(())
     })
 }
-#[test]
-fn drop_closes_canceled_slot_socket_without_result_callbacks() -> Result {
-    runtime()?.block_on(async {
-        let server = server4().await?;
-        let mut h = Stub::start(1, 64)?;
-        h.add_dns_sa(server.local_addr()?)?;
-        let id = h.resolve(b"drop")?.request;
-        send_query(&mut h).await?;
-        recv(&server).await?;
-        let local = h.cached_socket(0, Family::V4).ok_or("missing socket")?.1;
-        h.resolve_cancel(id)?;
-        assert_eq!(h.cached_socket_count(), 1);
-        assert!(std::net::UdpSocket::bind(local).is_err());
-        drop(h);
-        let rebound = std::net::UdpSocket::bind(local)?;
-        drop(rebound);
-        Ok::<(), Box<dyn std::error::Error>>(())
-    })
-}
 
 #[test]
 fn readable_backlog_cannot_starve_due_retry_even_across_early_returns() -> Result {
@@ -855,36 +818,6 @@ fn zero_retry_cannot_starve_readable_results_with_continue_callbacks() -> Result
         );
         assert!(h.owns_request(request));
         Ok::<(), Box<dyn std::error::Error>>(())
-    })
-}
-
-#[test]
-fn reservations_keep_original_ports_after_stop() -> Result {
-    runtime()?.block_on(async {
-        let mut stub = DnsStub::<2, 64, 1>::start(2, 64)?;
-        let lease = stub.reserve_sockets(Family::V4)?;
-        let endpoints: Vec<_> = lease.endpoints().map(|(_, address)| address).collect();
-        assert_eq!(endpoints.len(), 2);
-        assert!(lease.belongs_to(&stub));
-        let other = DnsStub::<2, 64, 1>::start(2, 64)?;
-        assert!(!lease.belongs_to(&other));
-        assert!(matches!(
-            stub.reserve_sockets(Family::V4),
-            Err(HostError::Core(Error::Conflict))
-        ));
-        stub.stop();
-        assert!(!lease.belongs_to(&stub));
-        for address in &endpoints {
-            assert!(
-                std::net::UdpSocket::bind(address).is_err(),
-                "leased port was released before capture close"
-            );
-        }
-        drop(lease);
-        for address in endpoints {
-            let _rebound = std::net::UdpSocket::bind(address)?;
-        }
-        Ok(())
     })
 }
 

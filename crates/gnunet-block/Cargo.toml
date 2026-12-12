@@ -46,3 +46,6 @@ required-features = ["alloc", "plugins"]
 [[test]]
 name = "plugins"
 required-features = ["plugins"]
+
+[dev-dependencies]
+tempfile.workspace = true

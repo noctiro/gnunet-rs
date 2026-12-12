@@ -46,6 +46,11 @@ default; discovery and clean shutdown flush immediately. With positive `WORKBITS
 a missing proof file starts the search at zero. Stored proofs are checked against
 the selected identity.
 
+The host uses its existing clock listener and one reusable native timer for
+both the selected alarm and the caller's wait deadline. A timer wake only
+requests a new poll. The host checks the absolute alarm against a fresh clock
+sample, so a rollback or a canceled wait cannot advance a proof round.
+
 ## Native proof storage
 
 The host uses the shared [proof store](../nse-proof-std/README.md), exposed

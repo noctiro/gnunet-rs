@@ -46,8 +46,11 @@ impl Backing {
         if self.cached.retained_bytes() > CACHE_REUSE_BYTES {
             self.cached = FrameBuffer::default();
         }
-        if self.transferable.retained_bytes() != 0 {
-            self.transferable = FrameBuffer::default();
+        let spare = mem::take(&mut self.transferable);
+        if spare.retained_bytes() <= CACHE_REUSE_BYTES
+            && spare.retained_bytes() > self.cached.retained_bytes()
+        {
+            self.cached = spare;
         }
     }
 

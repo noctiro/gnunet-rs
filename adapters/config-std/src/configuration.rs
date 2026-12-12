@@ -1,6 +1,8 @@
 //! Ordered official configuration state and filesystem loading.
 mod deserialize;
 mod edit;
+mod entry;
+mod filenames;
 mod staging;
 mod typed;
 use crate::diagnostic::{Argument as A, Diagnostic, Level, Site, Syscall};
@@ -8,7 +10,9 @@ use crate::{
     BinaryPathCache, CaseContext, CaseSnapshot, Environment, Error, Installation, PathKind,
     ProcessEnvironment, ProjectData, bytes_path, glob, io_error, path_bytes,
 };
+pub use entry::Entry;
 use std::{
+    borrow::Cow,
     collections::BTreeSet,
     fs,
     io::{Read, Write},
@@ -117,31 +121,6 @@ pub struct Definition {
     pub line: usize,
 }
 
-/// One ordered configuration key. A removed value leaves the original key slot.
-#[derive(Clone, Debug)]
-pub struct Entry {
-    key: Vec<u8>,
-    value: Option<Vec<u8>>,
-    sources: Vec<Definition>,
-}
-impl Entry {
-    /// First-inserted spelling of this case-insensitive key.
-    #[must_use]
-    pub fn key(&self) -> &[u8] {
-        &self.key
-    }
-    /// Current committed bytes; `None` is a removed-value tombstone.
-    #[must_use]
-    pub fn value(&self) -> Option<&[u8]> {
-        self.value.as_deref()
-    }
-    /// Every recorded physical definition, highest precedence first.
-    #[must_use]
-    pub fn definitions(&self) -> &[Definition] {
-        &self.sources
-    }
-}
-
 /// One section in newest-created-first official list order.
 #[derive(Clone, Debug)]
 pub struct Section {
@@ -188,6 +167,7 @@ pub struct FileSource {
 pub struct Configuration {
     pub(crate) limits: Limits,
     sections: Vec<Section>,
+    entry_count: usize,
     files: Vec<FileSource>,
     diagnostics: bool,
     definitions: usize,
@@ -195,11 +175,26 @@ pub struct Configuration {
     main_filename: Option<PathBuf>,
     project: Arc<ProjectData>,
     case_context: CaseContext,
-    installation: Installation,
-    native_installation: bool,
-    bootstrap: bool,
+    installation: InstallationPolicy,
     observer: Option<crate::diagnostic::Observer>,
     load_called: bool,
+}
+
+#[derive(Clone)]
+enum InstallationPolicy {
+    Empty,
+    Fixed(Arc<Installation>),
+    Native,
+}
+
+impl InstallationPolicy {
+    fn resolve(&self, project: &ProjectData) -> Result<Cow<'_, Installation>, Error> {
+        match self {
+            Self::Empty => Ok(Cow::Owned(Installation::empty())),
+            Self::Fixed(paths) => Ok(Cow::Borrowed(paths)),
+            Self::Native => Installation::discover(project, &ProcessEnvironment).map(Cow::Owned),
+        }
+    }
 }
 
 struct Load<'observer> {
@@ -241,19 +236,22 @@ impl Configuration {
     /// names/values in place; no keys are rehashed, merged or reordered.
     #[must_use]
     pub fn new_in(limits: Limits, case_context: CaseContext) -> Self {
+        Self::empty(Arc::new(ProjectData::default()), limits, case_context)
+    }
+
+    fn empty(project: Arc<ProjectData>, limits: Limits, case_context: CaseContext) -> Self {
         Self {
             limits,
             sections: Vec::new(),
+            entry_count: 0,
             files: Vec::new(),
             diagnostics: false,
             definitions: 0,
             dirty: Dirty::Clean,
             main_filename: None,
-            project: Arc::new(ProjectData::default()),
+            project,
             case_context,
-            installation: Installation::empty(),
-            native_installation: false,
-            bootstrap: false,
+            installation: InstallationPolicy::Empty,
             observer: None,
             load_called: false,
         }
@@ -270,9 +268,6 @@ impl Configuration {
     /// model one C caller's shared locale across all those live configurations.
     pub fn set_case_context(&mut self, context: CaseContext) {
         self.case_context = context;
-    }
-    pub(crate) fn case_equals(&self, first: &[u8], second: &[u8]) -> bool {
-        self.case_context.snapshot().equals(first, second)
     }
     /// Install/retire an explicit source-diagnostic observer. No diagnostic,
     /// filesystem access or logger side effect is synthesized by installation.
@@ -359,10 +354,12 @@ impl Configuration {
     /// Official configuration creation: retain project data and insert the
     /// eight available installation PATHS in the C API's insertion order.
     pub fn create(project: Arc<ProjectData>, limits: Limits) -> Result<Self, Error> {
-        let installation = Installation::discover(&project, &ProcessEnvironment)?;
-        let mut result = Self::with_installation(project, installation, limits)?;
-        result.native_installation = true;
-        Ok(result)
+        Self::bootstrap(
+            project,
+            InstallationPolicy::Native,
+            limits,
+            CaseContext::c(),
+        )
     }
     /// Create using an explicit, fully resolved installation context. This is
     /// useful to embedded hosts and deterministic isolated installations.
@@ -372,18 +369,36 @@ impl Configuration {
         limits: Limits,
     ) -> Result<Self, Error> {
         project.validate()?;
-        let mut result = Self {
+        Self::bootstrap(
             project,
-            installation,
-            bootstrap: true,
-            ..Self::new(limits)
-        };
-        for (kind, key) in PathKind::BOOTSTRAP {
-            if let Some(path) = result.installation.path(kind) {
-                let value = path_bytes(path)?.to_vec();
-                result.set_value(b"PATHS", key, Some(&value))?;
+            InstallationPolicy::Fixed(Arc::new(installation)),
+            limits,
+            CaseContext::c(),
+        )
+    }
+
+    fn bootstrap(
+        project: Arc<ProjectData>,
+        policy: InstallationPolicy,
+        limits: Limits,
+        context: CaseContext,
+    ) -> Result<Self, Error> {
+        let mut result = Self::empty(project, limits, context);
+        {
+            let installation = policy.resolve(&result.project)?;
+            for (kind, key) in PathKind::BOOTSTRAP {
+                if let Some(path) = installation.path(kind) {
+                    result.assign(
+                        b"PATHS",
+                        key,
+                        Some(path_bytes(path)?),
+                        &CaseSnapshot::C,
+                        None,
+                    )?;
+                }
             }
         }
+        result.installation = policy;
         Ok(result)
     }
     /// The immutable project data retained by this original configuration.
@@ -391,33 +406,19 @@ impl Configuration {
     pub fn project_data(&self) -> &ProjectData {
         &self.project
     }
-    fn installation_now(&self) -> Result<Installation, Error> {
-        if self.native_installation {
-            Installation::discover(&self.project, &ProcessEnvironment)
-        } else {
-            Ok(self.installation.clone())
-        }
+    fn installation_now(&self) -> Result<Cow<'_, Installation>, Error> {
+        self.installation.resolve(&self.project)
     }
     /// Create a configuration without copying loaded values. Retains the project
     /// identity, installation policy, limits, observer and case context.
     pub fn fresh(&self) -> Result<Self, Error> {
-        let mut result = if self.native_installation {
-            Self::create(Arc::clone(&self.project), self.limits)
-        } else if self.bootstrap {
-            Self::with_installation(
-                Arc::clone(&self.project),
-                self.installation.clone(),
-                self.limits,
-            )
-        } else {
-            Ok(Self {
-                project: Arc::clone(&self.project),
-                installation: self.installation.clone(),
-                ..Self::new(self.limits)
-            })
-        }?;
+        let mut result = Self::bootstrap(
+            Arc::clone(&self.project),
+            self.installation.clone(),
+            self.limits,
+            self.case_context(),
+        )?;
         result.observer = self.observer.clone();
-        result.case_context = self.case_context.clone();
         Ok(result)
     }
     /// Retain physical source definitions and successfully parsed file contents
@@ -445,9 +446,8 @@ impl Configuration {
         observer: Option<crate::diagnostic::BorrowedObserver<'a>>,
     ) -> impl Iterator<Item = (&'a [u8], &'a [u8], &'a [u8])> {
         let selected = self
-            .sections
-            .iter()
-            .find(|s| self.case_equals(&s.name, section));
+            .section_index(section, &self.case_context.snapshot())
+            .map(|index| &self.sections[index]);
         let mut entries = selected.map(|s| s.entries.iter());
         let mut finished = false;
         std::iter::from_fn(move || {
@@ -456,12 +456,8 @@ impl Configuration {
             }
             let selected = selected?;
             for entry in entries.as_mut()? {
-                if let Some(value) = &entry.value {
-                    return Some((
-                        selected.name.as_slice(),
-                        entry.key.as_slice(),
-                        value.as_slice(),
-                    ));
+                if let Some(value) = entry.value() {
+                    return Some((selected.name.as_slice(), entry.key(), value));
                 }
             }
             finished = true;
@@ -492,50 +488,20 @@ impl Configuration {
         self.sections.iter().flat_map(|section| {
             section.entries.iter().filter_map(move |entry| {
                 entry
-                    .value
-                    .as_deref()
-                    .map(|value| (section.name.as_slice(), entry.key.as_slice(), value))
+                    .value()
+                    .map(|value| (section.name.as_slice(), entry.key(), value))
             })
         })
     }
-    fn section_index(&self, name: &[u8]) -> Option<usize> {
+    fn section_index(&self, name: &[u8], profile: &CaseSnapshot) -> Option<usize> {
         self.sections
             .iter()
-            .position(|s| self.case_equals(&s.name, name))
-    }
-    fn entry_index(&self, section: &[u8], key: &[u8]) -> Option<(usize, usize)> {
-        let section = self.section_index(section)?;
-        Some((
-            section,
-            self.sections[section]
-                .entries
-                .iter()
-                .position(|entry| self.case_equals(&entry.key, key))?,
-        ))
+            .position(|section| profile.equals(&section.name, name))
     }
     /// Find an entry, including a removed-value tombstone and its provenance.
     #[must_use]
     pub fn entry(&self, section: &[u8], key: &[u8]) -> Option<&Entry> {
         self.entry_observed(section, key, None)
-    }
-    /// Lookup with immediate inaccessible-section diagnostics on the supplied
-    /// local route, without storing it or changing returned entry ownership.
-    #[must_use]
-    pub fn entry_observed(
-        &self,
-        section: &[u8],
-        key: &[u8],
-        observer: Option<crate::diagnostic::BorrowedObserver<'_>>,
-    ) -> Option<&Entry> {
-        let section_index = self.section_index(section)?;
-        let position = self.sections[section_index]
-            .entries
-            .iter()
-            .position(|v| self.case_equals(&v.key, key));
-        if position.is_none() && self.sections[section_index].inaccessible {
-            self.note_to(observer,Site::configuration("config.find-entry.inaccessible", b"find_entry", 738),Level::WARNING,b"Section '%s' is marked as inaccessible, because the configuration file that contains the section can't be read.  Attempts to use option '%s' will fail.\n",&[A::Bytes(section),A::Bytes(key)]);
-        }
-        position.map(|index| &self.sections[section_index].entries[index])
     }
     /// Read raw bytes without expansion; missing/deleted values return `None`.
     #[must_use]
@@ -550,9 +516,7 @@ impl Configuration {
         key: &[u8],
         observer: Option<crate::diagnostic::BorrowedObserver<'_>>,
     ) -> Option<&[u8]> {
-        self.entry_observed(section, key, observer)?
-            .value
-            .as_deref()
+        self.entry_observed(section, key, observer)?.value()
     }
     /// Whether a current value exists, including an empty string.
     #[must_use]
@@ -567,27 +531,6 @@ impl Configuration {
             return Err(Error::Capacity);
         }
         Ok(())
-    }
-    fn ensure_section(&mut self, section: &[u8]) -> Result<usize, Error> {
-        if let Some(index) = self.section_index(section) {
-            return Ok(index);
-        }
-        self.checked_string(section)?;
-        if self.sections.len() >= self.limits.max_sections {
-            return Err(Error::Capacity);
-        }
-        self.sections.insert(
-            0,
-            Section {
-                name: section.to_vec(),
-                entries: Vec::new(),
-                inaccessible: false,
-                secret_file: None,
-                secret_origin: None,
-                secret_stat: None,
-            },
-        );
-        Ok(0)
     }
     /// Set raw bytes or remove a value with `None`. Case-insensitive replacement
     /// preserves the first key/section spelling and list position. A new key is
@@ -609,40 +552,16 @@ impl Configuration {
         value: Option<&[u8]>,
         observer: Option<crate::diagnostic::BorrowedObserver<'_>>,
     ) -> Result<(), Error> {
-        self.checked_string(section)?;
-        self.checked_string(key)?;
-        if let Some(value) = value {
-            self.checked_string(value)?;
-        }
-        if let Some((s, e)) = self.entry_index(section, key) {
-            self.sections[s].entries[e].value = value.map(<[u8]>::to_vec);
-            return Ok(());
-        }
-        let _previous_entry = self.entry_observed(section, key, observer);
-        if self.sections.iter().map(|s| s.entries.len()).sum::<usize>() >= self.limits.max_entries {
-            return Err(Error::Capacity);
-        }
-        if self.section_index(section).is_none() && self.sections.len() >= self.limits.max_sections
-        {
-            return Err(Error::Capacity);
-        }
-        let section = self.ensure_section(section)?;
-        self.sections[section].entries.insert(
-            0,
-            Entry {
-                key: key.to_vec(),
-                value: value.map(<[u8]>::to_vec),
-                sources: Vec::new(),
-            },
-        );
-        Ok(())
+        self.assign(section, key, value, &self.case_context.snapshot(), observer)
+            .map(|_| ())
     }
     /// Remove a whole section, including inaccessible metadata and tombstones.
     pub fn remove_section(&mut self, name: &[u8]) -> bool {
-        let Some(index) = self.section_index(name) else {
+        let Some(index) = self.section_index(name, &self.case_context.snapshot()) else {
             return false;
         };
         let section = self.sections.remove(index);
+        self.entry_count -= section.entries.len();
         if !section.entries.is_empty() {
             self.dirty = Dirty::Modified;
         }
@@ -811,7 +730,8 @@ impl Configuration {
             );
             io_error(path, e)
         })?;
-        if !fs::metadata(path).map_err(|e| io_error(path, e))?.is_file() {
+        let metadata = fs::metadata(path).map_err(|error| io_error(path, error))?;
+        if !metadata.is_file() {
             self.note_to(
                 observer,
                 Site::configuration(
@@ -862,8 +782,11 @@ impl Configuration {
         let maximum = self
             .limits
             .max_input_bytes
+            .min(self.limits.max_loaded_bytes - load.bytes)
             .checked_add(1)
             .ok_or(Error::Capacity)?;
+        let hint = metadata.len().min(maximum as u64) as usize;
+        input.try_reserve_exact(hint).map_err(|_| Error::Capacity)?;
         file.take(maximum as u64)
             .read_to_end(&mut input)
             .map_err(|e| {
@@ -940,7 +863,13 @@ impl Configuration {
         if self.files.len() >= self.limits.max_files {
             return Err(Error::Capacity);
         }
-        let index = self.ensure_section(name)?;
+        let index = match self.section_index(name, &self.case_context.snapshot()) {
+            Some(index) => index,
+            None => {
+                self.checked_string(name)?;
+                self.insert_section(name, Vec::new())?
+            }
+        };
         if self.diagnostics {
             self.sections[index].secret_file = Some(path.to_path_buf());
             self.sections[index].secret_origin = Some((source.to_path_buf(), line));
@@ -966,8 +895,9 @@ impl Configuration {
             self.files[file_index].inaccessible = true;
             return result;
         }
-        if let Some(index) = other.section_index(name) {
-            for entry in &other.sections[index].entries {
+        let profile = self.case_context.snapshot();
+        if let Some(index) = other.section_index(name, &profile) {
+            for entry in other.sections.swap_remove(index).entries {
                 let additional = entry.sources.len();
                 if self
                     .definitions
@@ -976,11 +906,10 @@ impl Configuration {
                 {
                     return Err(Error::Capacity);
                 }
-                self.set_value_observed(name, &entry.key, entry.value.as_deref(), observer)?;
-                let (s, e) = self.entry_index(name, &entry.key).ok_or(Error::Missing)?;
-                let mut sources = entry.sources.clone();
-                sources.append(&mut self.sections[s].entries[e].sources);
-                self.sections[s].entries[e].sources = sources;
+                let target = self.assign(name, entry.key(), entry.value(), &profile, observer)?;
+                let mut sources = entry.sources;
+                sources.append(&mut target.sources);
+                target.sources = sources;
                 self.definitions += additional;
             }
         } else {
@@ -1083,10 +1012,10 @@ impl Configuration {
                 installation
                     .path(PathKind::Datadir)
                     .ok_or(Error::Missing)
-                    .map(Path::to_path_buf)
+                    .map(|directory| directory.join("config.d"))
             });
             match installation {
-                Ok(directory) => directory.join("config.d"),
+                Ok(directory) => directory,
                 Err(error) => {
                     self.report_break(
                         observer,
@@ -1303,25 +1232,18 @@ impl Configuration {
     /// the official parser does not decode that backslash escape on reload.
     pub fn serialize(&self) -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();
+        let limit = self.limits.max_expanded_bytes;
+        let profile = self.case_context.snapshot();
         for section in self.sections() {
-            out.push(b'[');
-            out.extend_from_slice(&section.name);
-            out.extend_from_slice(b"]\n");
+            text(&mut out, limit, &[b"[", &section.name, b"]\n"])?;
             for entry in &section.entries {
-                if skip(&section.name, &entry.key, &self.case_context.snapshot()) {
-                    continue;
-                }
-                if let Some(value) = &entry.value {
-                    out.extend_from_slice(&entry.key);
-                    out.extend_from_slice(b" = ");
-                    escape_newlines(value, &mut out);
-                    out.push(b'\n');
+                if let Some(value) = entry.value()
+                    && !skip(&section.name, entry.key(), &profile)
+                {
+                    write_assignment(&mut out, limit, entry.key(), value)?;
                 }
             }
-            out.push(b'\n');
-            if out.len() > self.limits.max_expanded_bytes {
-                return Err(Error::Capacity);
-            }
+            text(&mut out, limit, &[b"\n"])?;
         }
         Ok(out)
     }
@@ -1861,103 +1783,6 @@ impl Configuration {
         );
         Ok(())
     }
-    /// Return official filename-list tokens, unescaping only backslash-space
-    /// and backslash-backslash after the first byte of each token, as in C.
-    pub fn filenames(&self, section: &[u8], key: &[u8]) -> Vec<Vec<u8>> {
-        let Some(value) = self.get(section, key) else {
-            return Vec::new();
-        };
-        let mut value = value.to_vec();
-        let mut out = Vec::new();
-        let mut start = 0;
-        while start < value.len() {
-            while value.get(start) == Some(&b' ') {
-                start += 1;
-            }
-            if start == value.len() {
-                break;
-            }
-            let mut end = start + 1;
-            while end < value.len() && value[end] != b' ' {
-                if value[end] == b'\\'
-                    && value
-                        .get(end + 1)
-                        .is_some_and(|b| matches!(b, b'\\' | b' '))
-                {
-                    value.remove(end);
-                }
-                end += 1;
-            }
-            out.push(value[start..end].to_vec());
-            start = end + 1;
-        }
-        out
-    }
-    /// Append an escaped filename only if no existing decoded token equals it.
-    pub fn append_filename(
-        &mut self,
-        section: &[u8],
-        key: &[u8],
-        filename: &[u8],
-    ) -> Result<bool, Error> {
-        self.checked_string(filename)?;
-        if self.filenames(section, key).iter().any(|v| v == filename) {
-            return Ok(false);
-        }
-        let mut value = self.get(section, key).unwrap_or_default().to_vec();
-        if !value.is_empty() {
-            value.push(b' ');
-        }
-        escape_filename(filename, &mut value);
-        self.set_value(section, key, Some(&value))?;
-        Ok(true)
-    }
-    /// Remove the first encoded filename-list token equal to the escaped name.
-    pub fn remove_filename(
-        &mut self,
-        section: &[u8],
-        key: &[u8],
-        filename: &[u8],
-    ) -> Result<bool, Error> {
-        self.checked_string(filename)?;
-        let Some(value) = self.get(section, key) else {
-            return Ok(false);
-        };
-        let mut value = value.to_vec();
-        let mut escaped = Vec::new();
-        escape_filename(filename, &mut escaped);
-        let mut start = 0;
-        while start < value.len() {
-            while value.get(start) == Some(&b' ') {
-                start += 1;
-            }
-            if start == value.len() {
-                break;
-            }
-            let mut end = start + 1;
-            while end < value.len() && value[end] != b' ' {
-                if value[end] == b'\\'
-                    && value
-                        .get(end + 1)
-                        .is_some_and(|b| matches!(b, b'\\' | b' '))
-                {
-                    end += 1;
-                }
-                end += 1;
-            }
-            if value[start..end] == escaped {
-                if end < value.len() {
-                    value.drain(start..end + 1);
-                } else {
-                    value.truncate(start.saturating_sub(usize::from(start != 0)));
-                }
-                self.set_value(section, key, Some(&value))?;
-                return Ok(true);
-            }
-            start = end + 1;
-        }
-        Ok(false)
-    }
     /// Remove redundant physical assignments from a previously diagnostic-parsed
     /// file while preserving every effective setting and all other bytes. Reject
     /// if the file changed since parsing or before its atomic replacement.
@@ -2146,14 +1971,12 @@ impl Configuration {
                     .sources
                     .iter()
                     .find(|source| source.filename != path || !removed.contains(&source.line));
-                if survivor
-                    .is_some_and(|source| entry.value.as_deref() == Some(source.value.as_slice()))
-                {
+                if survivor.is_some_and(|source| entry.value() == Some(source.value.as_slice())) {
                     continue;
                 }
                 if let Some(source) = entry.sources.iter().find(|source| {
                     source.filename == path
-                        && entry.value.as_deref() == Some(source.value.as_slice())
+                        && entry.value() == Some(source.value.as_slice())
                         && removed.contains(&source.line)
                 }) {
                     removed.remove(&source.line);
@@ -2187,7 +2010,7 @@ impl Configuration {
                 .ok_or(Error::Changed)?;
             records.push(CleanRemoval {
                 section: section.name.clone(),
-                option: entry.key.clone(),
+                option: entry.key().to_vec(),
                 line,
             });
         }
@@ -2212,22 +2035,20 @@ fn skip(section: &[u8], key: &[u8], case: &CaseSnapshot) -> bool {
         .iter()
         .any(|name| case.equals(name, key))
 }
-fn escape_newlines(value: &[u8], output: &mut Vec<u8>) {
-    for b in value {
-        if *b == b'\n' {
-            output.extend_from_slice(b"\\n");
-        } else {
-            output.push(*b);
+fn write_assignment(
+    output: &mut Vec<u8>,
+    limit: usize,
+    key: &[u8],
+    value: &[u8],
+) -> Result<(), Error> {
+    text(output, limit, &[key, b" = "])?;
+    for (index, line) in value.split(|&byte| byte == b'\n').enumerate() {
+        if index != 0 {
+            text(output, limit, &[b"\\n"])?;
         }
+        text(output, limit, &[line])?;
     }
-}
-fn escape_filename(value: &[u8], output: &mut Vec<u8>) {
-    for b in value {
-        if matches!(b, b'\\' | b' ') {
-            output.push(b'\\');
-        }
-        output.push(*b);
-    }
+    text(output, limit, &[b"\n"])
 }
 
 fn open_regular(path: &Path) -> Result<fs::File, Error> {
@@ -2237,24 +2058,6 @@ fn open_regular(path: &Path) -> Result<fs::File, Error> {
 }
 
 impl Configuration {
-    /// Visit decoded filename tokens until a callback returns false, which maps
-    /// to the official SYSERR callback-abort result. Missing values yield zero.
-    pub fn iterate_value_filenames(
-        &self,
-        section: &[u8],
-        key: &[u8],
-        mut callback: impl FnMut(&[u8]) -> bool,
-    ) -> Result<usize, Error> {
-        let names = self.filenames(section, key);
-        let mut count = 0;
-        for name in names {
-            count += 1;
-            if !callback(&name) {
-                return Err(Error::IterationAborted);
-            }
-        }
-        Ok(count)
-    }
     /// Resolve helper paths with the process-global first-use caches present in
     /// the pinned C API. This resolves only; it never executes or changes modes.
     pub fn suid_binary_path(&self, program: &[u8]) -> Result<PathBuf, Error> {
@@ -2298,14 +2101,14 @@ impl Configuration {
         cache: &mut BinaryPathCache,
     ) -> Result<PathBuf, Error> {
         self.suid_binary_path_resolve(program, cache, || {
-            Installation::discover(project, &ProcessEnvironment)
+            Installation::discover(project, &ProcessEnvironment).map(Cow::Owned)
         })
     }
-    fn suid_binary_path_resolve(
+    fn suid_binary_path_resolve<'installation>(
         &self,
         program: &[u8],
         cache: &mut BinaryPathCache,
-        installation: impl FnOnce() -> Result<Installation, Error>,
+        installation: impl FnOnce() -> Result<Cow<'installation, Installation>, Error>,
     ) -> Result<PathBuf, Error> {
         self.checked_string(program)?;
         if let Some(path) = crate::explicit_program_path(program, &ProcessEnvironment)? {
@@ -2423,6 +2226,7 @@ impl Configuration {
             )?;
         }
         text(&mut out, limit, &[b"#\n\n"])?;
+        let profile = self.case_context.snapshot();
         for section in &self.sections {
             if let Some(path) = section.secret_file.as_deref() {
                 text(
@@ -2460,10 +2264,10 @@ impl Configuration {
                 continue;
             }
             for entry in &section.entries {
-                if skip(&section.name, &entry.key, &self.case_context.snapshot()) {
+                if skip(&section.name, entry.key(), &profile) {
                     continue;
                 }
-                if let Some(value) = entry.value.as_deref() {
+                if let Some(value) = entry.value() {
                     if let Some(source) = entry.sources.first() {
                         if verbose && entry.sources.len() > 1 {
                             text(
@@ -2507,9 +2311,7 @@ impl Configuration {
                             )?;
                         }
                     }
-                    let mut escaped = Vec::new();
-                    escape_newlines(value, &mut escaped);
-                    text(&mut out, limit, &[&entry.key, b" = ", &escaped, b"\n"])?;
+                    write_assignment(&mut out, limit, entry.key(), value)?;
                 }
                 text(&mut out, limit, &[b"\n"])?;
             }

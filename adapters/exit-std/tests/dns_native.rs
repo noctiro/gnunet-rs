@@ -24,7 +24,6 @@ use gnunet_wire::official::{
 use std::{
     error::Error,
     future::{Future, poll_fn},
-    path::PathBuf,
     sync::Arc,
     task::Poll,
     time::Duration,
@@ -34,22 +33,6 @@ use tokio::{
     net::UdpSocket,
 };
 type Failure = Box<dyn Error>;
-struct Directory(PathBuf);
-impl Directory {
-    fn new() -> Result<Self, Failure> {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("gexit-{}-{stamp}", std::process::id()));
-        std::fs::create_dir(&path)?;
-        Ok(Self(path))
-    }
-}
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _cleanup = std::fs::remove_dir_all(&self.0);
-    }
-}
 struct Random(u8);
 impl Entropy for Random {
     fn fill(&mut self, bytes: &mut [u8]) -> Result<(), Fault> {
@@ -101,8 +84,8 @@ fn actual_packed_dns_queries_complete_before_one_outer_ack_and_close() -> Result
         .build()?
         .block_on(async {
             tokio::time::timeout(Duration::from_secs(8), async {
-                let directory = Directory::new()?;
-                let path = directory.0.join("c");
+                let directory = gnunet_test_fixtures::private_directory()?;
+                let path = directory.path().join("c");
                 let listener = UnixListener::bind(&path)?;
                 let listeners = [Listener::Unix(&listener)];
                 let resolver = UdpSocket::bind("127.0.0.1:0").await?;

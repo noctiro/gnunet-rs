@@ -12,8 +12,8 @@ use gnunet_wire::official::{
 };
 
 pub(super) const STORAGE: ReceiveStorage = ReceiveStorage::TransferSelected(&[
-    ReceiveLayout::large(DATASTORE_PUT, 0),
-    ReceiveLayout::large(DATASTORE_REMOVE, 0),
+    ReceiveLayout::exact(DATASTORE_PUT),
+    ReceiveLayout::exact(DATASTORE_REMOVE),
 ]);
 
 type Key = [u8; 64];
@@ -92,6 +92,13 @@ pub(super) struct CheckedRequest {
 }
 
 impl CheckedRequest {
+    pub(super) fn into_value(self) -> Option<OwnedFrame> {
+        match self.operation {
+            Operation::Put { value, .. } | Operation::Remove { value, .. } => Some(value),
+            _ => None,
+        }
+    }
+
     pub(super) fn reply(&self) -> ReplyKind {
         self.reply
     }

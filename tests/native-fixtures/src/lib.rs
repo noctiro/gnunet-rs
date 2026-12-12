@@ -70,3 +70,44 @@ fn temporary_directory() -> io::Result<tempfile::TempDir> {
         tempfile::tempdir()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, thread};
+
+    #[test]
+    fn concurrent_owners_isolate_identical_names_and_clean_up_independently() -> io::Result<()> {
+        let workers: Vec<_> = (0..8)
+            .map(|index| {
+                thread::spawn(move || {
+                    let directory = private_directory()?;
+                    fs::write(directory.path().join("state"), [index])?;
+                    Ok::<_, io::Error>(directory)
+                })
+            })
+            .collect();
+        let directories = workers
+            .into_iter()
+            .map(|worker| {
+                worker
+                    .join()
+                    .map_err(|_| io::Error::other("fixture worker panicked"))?
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        for (index, directory) in directories.into_iter().enumerate() {
+            let path = directory.path().to_owned();
+            assert_eq!(fs::read(path.join("state"))?, [index as u8]);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o700);
+                assert_eq!(path.canonicalize()?, path);
+                let _listener = std::os::unix::net::UnixListener::bind(path.join("ipc"))?;
+            }
+            drop(directory);
+            assert!(!path.try_exists()?);
+        }
+        Ok(())
+    }
+}

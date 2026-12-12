@@ -153,7 +153,7 @@ impl InterfacePort {
             } else {
                 Some(gateway)
             },
-            loopback: row.Loopback,
+            loopback: row.Loopback != 0,
             metric: row.Metric,
             protocol: row.Protocol,
             origin: row.Origin,

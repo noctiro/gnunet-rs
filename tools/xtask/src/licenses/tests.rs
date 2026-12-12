@@ -1,13 +1,4 @@
 use super::*;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-struct Directory(PathBuf);
-
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _cleanup = fs::remove_dir_all(&self.0);
-    }
-}
 
 fn package(root: &Path, name: &str, manifest: &str) -> io::Result<PathBuf> {
     let path = root.join(name);
@@ -25,12 +16,9 @@ fn package(root: &Path, name: &str, manifest: &str) -> io::Result<PathBuf> {
 
 #[test]
 fn stage_unions_separate_feature_graphs_without_activating_their_combination() -> Result<()> {
-    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let temp = env::temp_dir().join(format!("gnunet-licenses-{}-{nonce}", std::process::id()));
-    fs::create_dir(&temp)?;
-    let temp = Directory(temp);
+    let temp = gnunet_test_fixtures::private_directory()?;
     let root = package(
-        &temp.0,
+        temp.path(),
         "product",
         r#"[workspace]
 [dependencies]
@@ -42,12 +30,12 @@ right = ['dep:second', 'first?/extra']
 "#,
     )?;
     package(
-        &temp.0,
+        temp.path(),
         "first",
         "[dependencies]\ncombined = { path = '../combined', optional = true }\n[features]\nextra = ['dep:combined']",
     )?;
-    package(&temp.0, "second", "")?;
-    package(&temp.0, "combined", "")?;
+    package(temp.path(), "second", "")?;
+    package(temp.path(), "combined", "")?;
     fs::write(root.join("NOTICE.md"), "Product notices\n")?;
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     cargo_output(
@@ -56,7 +44,7 @@ right = ['dep:second', 'first?/extra']
             .args(["generate-lockfile", "--offline"]),
     )?;
     let staged = |dir: &str, features: &[&str]| -> Result<String> {
-        let output = temp.0.join(dir);
+        let output = temp.path().join(dir);
         let selections: Vec<_> = features
             .iter()
             .map(|names| PackageSelection::new("product", Features::Only(names)))

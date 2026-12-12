@@ -1,29 +1,11 @@
 use super::{Result, SignedApp};
-use std::{
-    fs,
-    path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
-};
-
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _removed = fs::remove_dir_all(&self.0);
-    }
-}
+use std::fs;
 
 #[test]
 fn stage_signed_app_requires_matching_slice_and_native_signature() -> Result<()> {
-    let scratch = std::env::temp_dir().join(format!(
-        "gnunet-dns-package-{}-{}",
-        std::process::id(),
-        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-    ));
-    fs::create_dir(&scratch)?;
-    let scratch = Scratch(scratch);
-    let input = scratch.0.join("binary");
-    let output = scratch.0.join("GNUnet DNS.app");
+    let scratch = gnunet_test_fixtures::private_directory()?;
+    let input = scratch.path().join("binary");
+    let output = scratch.path().join("GNUnet DNS.app");
     let mut mach_header = [0u8; 32];
     mach_header[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
     mach_header[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes());

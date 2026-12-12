@@ -76,6 +76,54 @@ fn sender_initial_preserves_the_padded_wire_packet_in_both_families() -> Result<
     Ok(())
 }
 #[test]
+fn reused_initial_and_boxes_match_fresh_packets_through_credit_exhaustion() -> Result<(), Error> {
+    use gnunet_udp_communicator_core::send::DatagramBuffer;
+
+    let local = Identity::from_seed([3; 32]);
+    let remote = Identity::from_seed([5; 32]);
+    for layout in [DatagramLayout::IPV4, DatagramLayout::IPV6] {
+        let make_sender = || Sender::new(local.peer(), remote.peer(), layout, policy(), 100);
+        let mut fresh = make_sender()?;
+        let mut reused = make_sender()?;
+        let mut baseline = Random(1);
+        let mut random = Random(1);
+        let mut spare = DatagramBuffer::default();
+        let first = reused.initial_reusing(&local, &message(0), 1, 100, &mut random, &mut spare)?;
+        let reference = fresh.initial(&local, &message(0), 1, 100, &mut baseline)?;
+        assert_eq!(first.bytes(), reference.bytes());
+        let address = first.bytes().as_ptr();
+        let (ack, _) = inspect(&remote, first.bytes())?;
+        fresh.acknowledge(remote.peer(), ack, 100)?;
+        reused.acknowledge(remote.peer(), ack, 100)?;
+        spare = first.into_buffer();
+        for sequence in 1..=ack.allowed {
+            let payload = message(sequence);
+            let expected = fresh.boxed(&local, &payload, 101, &mut baseline)?;
+            let actual = reused.boxed_reusing(&local, &payload, 101, &mut random, &mut spare)?;
+            assert_eq!(actual.bytes().as_ptr(), address);
+            assert_eq!(spare.retained_bytes(), 0);
+            assert_eq!(actual.bytes(), expected.bytes());
+            assert_eq!(actual.mode(), expected.mode());
+            spare = actual.into_buffer();
+        }
+        assert!(matches!(
+            reused.boxed_reusing(&local, &message(0), 102, &mut random, &mut spare),
+            Err(Error::NotReady)
+        ));
+        assert_eq!(spare.retained_bytes(), layout.datagram_bytes());
+        let next = reused.initial_reusing(&local, &message(1), 2, 102, &mut random, &mut spare)?;
+        assert_eq!(next.bytes().as_ptr(), address);
+        assert_eq!(
+            next.bytes(),
+            fresh
+                .initial(&local, &message(1), 2, 102, &mut baseline)?
+                .bytes()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn actual_ack_limit_consumes_unique_sequences_and_packet_cancellation_burns_the_original_nonce()
 -> Result<(), Error> {
     let a = Identity::from_seed([3; 32]);
@@ -227,7 +275,8 @@ fn authenticated_rekey_selects_newest_confirmed_master_and_preserves_original_in
     let (ack, old_master) = inspect(&b, initial.bytes())?;
     sender.acknowledge(b.peer(), ack, 100)?;
     let old_packet = sender.boxed(&a, &message(2), 101, &mut random)?;
-    let rekey = sender.boxed(&a, &message(3), 102, &mut random)?;
+    let mut buffer = initial.into_buffer();
+    let rekey = sender.boxed_reusing(&a, &message(3), 102, &mut random, &mut buffer)?;
     assert_eq!(
         rekey.mode(),
         Mode::Box {
@@ -252,7 +301,8 @@ fn authenticated_rekey_selects_newest_confirmed_master_and_preserves_original_in
         },
         103,
     )?;
-    let packet = sender.boxed(&a, &message(4), 103, &mut random)?;
+    let mut buffer = rekey.into_buffer();
+    let packet = sender.boxed_reusing(&a, &message(4), 103, &mut random, &mut buffer)?;
     assert_eq!(
         packet.mode(),
         Mode::Box {
