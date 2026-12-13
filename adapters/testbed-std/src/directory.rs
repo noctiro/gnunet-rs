@@ -1,7 +1,7 @@
 //! Original marked root, lock/counter fencing and native publication ownership.
 use crate::*;
 use gnunet_native::filesystem::{
-    self, Directory as NativeDirectory, FileIdentity, FileInfo, PrivateFileSnapshot,
+    self, Directory as NativeDirectory, FileIdentity, PrivateFileSnapshot,
 };
 use std::{ffi::OsStr, fs::File, io::Read};
 mod publication;
@@ -38,19 +38,10 @@ fn read_small(
     let mut file = directory
         .open_file(OsStr::new(name))
         .map_err(|error| Failure::io("open metadata", path, error))?;
-    let result: Result<Vec<u8>, Failure> = (|| {
-        let (bytes, _) = read_original(&mut file, maximum, path)?;
-        if !directory
-            .same_file(OsStr::new(name), &file)
-            .map_err(|error| Failure::io("recheck metadata name", path, error))?
-        {
-            return Err(Cause::Changed.into());
-        }
-        Ok(bytes)
-    })();
+    let result = read_original(directory, name, &mut file, maximum, path);
     let close = filesystem::close(file);
     match (result, close) {
-        (Ok(bytes), Ok(())) => Ok(bytes),
+        (Ok((bytes, _)), Ok(())) => Ok(bytes),
         (Err(mut original), Err(error)) => {
             original.add(Cause::Io {
                 operation: "close metadata",
@@ -64,10 +55,12 @@ fn read_small(
     }
 }
 fn read_original(
+    directory: &NativeDirectory,
+    name: &str,
     file: &mut File,
     maximum: usize,
     path: &Path,
-) -> Result<(Vec<u8>, FileInfo), Failure> {
+) -> Result<(Vec<u8>, PrivateFileSnapshot), Failure> {
     let before = filesystem::private_data_file_info(file)
         .map_err(|error| Failure::io("qualify metadata", path, error))?;
     let mut bytes = Vec::new();
@@ -82,12 +75,20 @@ fn read_original(
     if bytes.len() > maximum {
         return Err(Fault::TooLarge.into());
     }
-    let after = filesystem::private_data_file_info(file)
-        .map_err(|error| Failure::io("recheck metadata", path, error))?;
-    if after != before || bytes.len() as u64 != before.bytes {
+    if bytes.len() as u64 != before.bytes {
         return Err(Cause::Changed.into());
     }
-    Ok((bytes, before))
+    let snapshot = PrivateFileSnapshot::new(before, &bytes)
+        .confirm_read_detailed(directory, OsStr::new(name), file)
+        .map_err(|error| metadata_failure(path, error))?;
+    Ok((bytes, snapshot))
+}
+fn metadata_failure(path: &Path, error: filesystem::PrivateSnapshotError) -> Failure {
+    if error.is_change() {
+        Cause::Changed.into()
+    } else {
+        Failure::io("confirm metadata read", path, error.into())
+    }
 }
 pub(crate) struct Directory {
     pub path: PathBuf,
@@ -172,8 +173,8 @@ impl Directory {
         let mut marker = original
             .open_file(OsStr::new(MARK))
             .map_err(|error| Failure::io("capture marker", &path, error))?;
-        let (marker_bytes, marker_info) =
-            read_original(&mut marker, MAGIC.len(), &path.join(MARK))?;
+        let (marker_bytes, marker_snapshot) =
+            read_original(&original, MARK, &mut marker, MAGIC.len(), &path.join(MARK))?;
         if marker_bytes != MAGIC {
             return Err(Cause::ForeignDirectory.into());
         }
@@ -194,7 +195,7 @@ impl Directory {
             name,
             original,
             marker,
-            marker_snapshot: PrivateFileSnapshot::new(marker_info, MAGIC),
+            marker_snapshot,
             lock,
             limits: options.limits,
             fenced: false,
@@ -303,4 +304,43 @@ impl Directory {
     pub fn locked(&self) -> bool {
         self.lock.metadata().is_ok()
     }
+}
+
+#[test]
+fn metadata_failure_preserves_namespace_changes_and_native_errors() {
+    use filesystem::{EntryInfo, FileInfo, FileTimes, PrivateSnapshotError};
+    let path = Path::new(COUNTER);
+    let held = FileInfo {
+        identity: FileIdentity::unix(1, 1),
+        bytes: 2,
+        times: FileTimes {
+            modified: 1,
+            changed: 1,
+        },
+    };
+    let failure = |observed| {
+        metadata_failure(
+            path,
+            PrivateSnapshotError::Name {
+                held,
+                observed: Box::new(observed),
+            },
+        )
+    };
+    assert!(matches!(
+        failure(Ok(EntryInfo::Other)).cause,
+        Cause::Changed
+    ));
+    assert!(
+        matches!(failure(Err(io::ErrorKind::PermissionDenied.into())).cause,
+        Cause::Io { error, .. } if error.kind() == io::ErrorKind::PermissionDenied)
+    );
+    assert!(matches!(
+        metadata_failure(
+            path,
+            PrivateSnapshotError::Readback(io::ErrorKind::InvalidData.into())
+        )
+        .cause,
+        Cause::Io { .. }
+    ));
 }

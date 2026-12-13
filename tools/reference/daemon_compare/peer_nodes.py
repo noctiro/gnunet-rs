@@ -80,7 +80,7 @@ def node_config(harness, root, config, family, port, *, rust, transport=Transpor
 
 
 def start_c(harness, root, output, family, reference, program, private, *, transport=Transport.TCP, label="c",
-            readiness_interval=.02, start_actor=None, trace_transport=False):
+            readiness_interval=.02, start_actor=None, trace_transport=False, peerstore_ready=None):
     # C can advertise the configured port instead of the port assigned by bind.
     # Select a nonzero loopback port and verify its owner before sharing a HELLO.
     port = reserve_port(family, transport)
@@ -105,7 +105,9 @@ def start_c(harness, root, output, family, reference, program, private, *, trans
         actor = launch(f"{label}-{name}", [program[name], "-c", config, "-L", "ERROR"], env=actor_env, **options)
         path = sockets.get(name)
         services[name] = actor, path
-        if path is not None:
+        if name == "peerstore" and peerstore_ready is not None:
+            peerstore_ready(actor, path)
+        elif path is not None:
             harness.ready_owned_unix(actor, path, capture=False, interval=readiness_interval)
     listener, _ = services["communicator"]
     return Node("c", transport, family, root, config, env, program["hello"], listener,

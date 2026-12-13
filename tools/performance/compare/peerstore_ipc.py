@@ -16,6 +16,8 @@ _STORE, _ITERATE_START, _RECORD, _ITERATE_END, _STORE_RESULT, _ITERATE_NEXT = (
 )
 _RECORD_FIELDS = Struct("!32sQII4H")
 _ITERATE_FIELDS = Struct("!32sI4H")
+_MONITOR_START, _MONITOR_SYNC = 824, 825
+_MONITOR_FIELDS = Struct("!32sI4H")
 _NEXT_FIELDS = Struct("!QI")
 _RESULT_FIELDS = Struct("!Ii")
 _REQUEST_ID = Struct("!I")
@@ -62,6 +64,17 @@ def verify_empty(peer: socket.socket, deadline: float) -> None:
     """Confirm the private workload namespace is empty before the startup write."""
     send(peer, _start(None, b""), deadline)
     _Reply().check_result(peer, _ITERATE_END, 0, "empty iteration", deadline)
+
+
+def monitor_empty(peer: socket.socket, deadline: float) -> None:
+    """Watch the unused benchmark namespace from initial iteration through service exit."""
+    selector = _MONITOR_FIELDS.pack(b"", 0, 0, 0, len(_SUBSYSTEM), 1)
+    request = HEADER.pack(HEADER.size + len(selector) + len(_SUBSYSTEM), _MONITOR_START)
+    send(peer, request + selector + _SUBSYSTEM, deadline)
+    reply = bytearray(HEADER.size)
+    read_exact(peer, memoryview(reply), deadline)
+    if HEADER.unpack(reply) != (HEADER.size, _MONITOR_SYNC):
+        raise ValueError("expected PEERSTORE MONITOR_SYNC for an empty namespace")
 
 
 class _Exchange:

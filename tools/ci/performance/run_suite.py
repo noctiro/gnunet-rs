@@ -11,6 +11,8 @@ import sys
 
 from commands import CI, COMPARE, run
 from matrix import RESOLVER_REPORTS, WORKLOADS
+from peer_cases import selected_cases
+from summary import collect, render_comparisons
 
 
 def build_actor(app, receipt, *options):
@@ -117,14 +119,21 @@ def run_and_summarize(args):
     args.output.mkdir(parents=True, exist_ok=True)
     summary_path = args.output / "summary.md"
     summary_path.unlink(missing_ok=True)
+    reports = args.job["reports"].split()
+    peer_plan = None
+    if args.job["suite"] == "peers":
+        peer_plan = {case.report(transport): case.expectation(transport)
+                     for transport, case in selected_cases(args.workload)}
+        if set(reports) != peer_plan.keys():
+            raise ValueError("peer matrix does not match the selected workload")
     record_host(args.output)
     passed = run_job(args)
-    results = [args.output / report / "result.json" for report in args.job["reports"].split()]
-    if not passed and not any(result.is_file() for result in results):
+    results = [args.output / report / "result.json" for report in reports]
+    if not passed and not peer_plan and not any(result.is_file() for result in results):
         return False
-    with summary_path.open("w", encoding="utf-8") as summary:
-        complete = run(COMPARE / "summary.py", "--require-primary-metrics", *results, stdout=summary)
-    return passed and complete
+    sections, footprints = collect(results, require_primary=True, peer_plan=peer_plan)
+    summary_path.write_text(render_comparisons(sections, footprints) + "\n", encoding="utf-8")
+    return passed and not any(section.problem for section in sections)
 
 
 def main():

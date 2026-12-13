@@ -34,6 +34,24 @@ pub enum PrivateSnapshotError {
     Readback(io::Error),
 }
 
+impl PrivateSnapshotError {
+    /// Whether observation proved a mismatch rather than failing to inspect the file.
+    #[must_use]
+    pub fn is_change(&self) -> bool {
+        match self {
+            Self::Metadata { .. } => true,
+            Self::Name { observed, .. } => observed.is_ok(),
+            #[cfg(target_os = "freebsd")]
+            Self::Readback(error) => error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<readback::Changed>()),
+            #[cfg(not(target_os = "freebsd"))]
+            Self::Readback(_) => false,
+            Self::Held(_) => false,
+        }
+    }
+}
+
 impl fmt::Display for PrivateSnapshotError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -129,11 +147,22 @@ impl PrivateFileSnapshot {
     /// The initial observation was taken before reading the bytes. FreeBSD may
     /// advance its ctime only after an independent, stable read of the same bytes.
     pub fn confirm_read(
-        mut self,
+        self,
         directory: &Directory,
         name: &OsStr,
         file: &File,
     ) -> io::Result<Self> {
+        self.confirm_read_detailed(directory, name, file)
+            .map_err(Into::into)
+    }
+
+    /// Confirm the original read, retaining the kind of observation that failed.
+    pub fn confirm_read_detailed(
+        mut self,
+        directory: &Directory,
+        name: &OsStr,
+        file: &File,
+    ) -> Result<Self, PrivateSnapshotError> {
         self.snapshot.info =
             self.snapshot
                 .observe(directory, name, file, private_data_file_info)?;

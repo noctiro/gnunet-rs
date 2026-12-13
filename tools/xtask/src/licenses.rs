@@ -276,26 +276,22 @@ fn collect(
         let directory = Path::new(field(row, "manifest_path")?)
             .parent()
             .ok_or("Cargo package directory missing")?;
-        let mut files = BTreeSet::new();
-        if let Some(file) = row["license_file"].as_str() {
-            files.insert(directory.join(file));
-        }
-        for file in fs::read_dir(directory)? {
-            let file = file?;
-            if file.file_type()?.is_file() && is_notice_name(&file.file_name()) {
-                files.insert(file.path());
-            }
-        }
-        if files.is_empty() {
-            files.insert(upstream_notice(root, &key, directory)?);
-        }
-        let expression = row["license"]
-            .as_str()
-            .unwrap_or("see the upstream license file");
+        let expression = row["license"].as_str();
+        let files = notice_files(directory, row["license_file"].as_str(), expression, || {
+            upstream_notice(root, &key, directory)
+        })
+        .map_err(|error| {
+            format!(
+                "{} {} ({}): {error}",
+                key.0,
+                key.1,
+                expression.unwrap_or("license-file")
+            )
+        })?;
         packages.insert(
             key,
             Package {
-                expression: expression.into(),
+                expression: expression.unwrap_or("see the upstream license file").into(),
                 files,
                 targets: BTreeSet::from([target.into()]),
             },
@@ -304,16 +300,140 @@ fn collect(
     Ok(())
 }
 
-fn is_notice_name(name: &OsStr) -> bool {
-    let Some(name) = name.to_str() else {
-        return false;
+fn notice_files(
+    directory: &Path,
+    explicit: Option<&str>,
+    expression: Option<&str>,
+    upstream: impl FnOnce() -> Result<PathBuf>,
+) -> Result<BTreeSet<PathBuf>> {
+    let mut files = BTreeSet::new();
+    let mut licenses = None;
+    let mut has_license = explicit.is_some();
+    if let Some(file) = explicit {
+        files.insert(directory.join(file));
+    }
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_file()
+            && let Some(notice) = notice_kind(&entry.file_name())
+        {
+            has_license |= matches!(notice, Notice::License);
+            files.insert(entry.path());
+        } else if entry.file_name() == "LICENSES" {
+            licenses = Some((entry.path(), kind));
+        }
+    }
+    if !has_license {
+        if let Some((directory, kind)) = licenses {
+            if !kind.is_dir() {
+                return Err(format!("expected license directory: {}", directory.display()).into());
+            }
+            let expression = expression.ok_or("missing license expression for LICENSES")?;
+            for id in declared_texts(expression)? {
+                files.insert(directory.join(format!("{id}.txt")));
+            }
+        } else {
+            files.insert(upstream()?);
+        }
+    }
+    for path in &files {
+        let metadata = fs::symlink_metadata(path).map_err(|error| {
+            io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+        })?;
+        if !metadata.is_file() || metadata.len() == 0 {
+            return Err(format!("expected nonempty license text: {}", path.display()).into());
+        }
+    }
+    Ok(files)
+}
+
+fn declared_texts(expression: &str) -> io::Result<BTreeSet<&str>> {
+    enum Expect {
+        License,
+        Exception,
+        AfterLicense,
+        AfterTerm,
+    }
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported LICENSES expression",
+        )
     };
-    let name = name.to_ascii_lowercase();
+    let mut rest = expression.trim_ascii_start();
+    let mut expect = Expect::License;
+    let mut depth = 0_usize;
+    let mut texts = BTreeSet::new();
+    while !rest.is_empty() {
+        let size = rest
+            .find(|character: char| {
+                character.is_ascii_whitespace() || matches!(character, '(' | ')' | '/')
+            })
+            .unwrap_or(rest.len())
+            .max(1);
+        let (token, tail) = rest.split_at(size);
+        rest = tail.trim_ascii_start();
+        expect = match token {
+            "(" if matches!(expect, Expect::License) => {
+                depth += 1;
+                Expect::License
+            }
+            "WITH" if matches!(expect, Expect::AfterLicense) => Expect::Exception,
+            ")" | "OR" | "AND" | "/"
+                if matches!(expect, Expect::AfterLicense | Expect::AfterTerm) =>
+            {
+                if token == ")" {
+                    depth = depth.checked_sub(1).ok_or_else(invalid)?;
+                    Expect::AfterTerm
+                } else {
+                    Expect::License
+                }
+            }
+            "WITH" | "AND" | "OR" => return Err(invalid()),
+            id if matches!(expect, Expect::License | Expect::Exception) => {
+                let license = matches!(expect, Expect::License);
+                let id = if license {
+                    id.strip_suffix('+').unwrap_or(id)
+                } else {
+                    id
+                };
+                if !id.starts_with(|character: char| character.is_ascii_alphanumeric())
+                    || !id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+                {
+                    return Err(invalid());
+                }
+                texts.insert(id);
+                if license {
+                    Expect::AfterLicense
+                } else {
+                    Expect::AfterTerm
+                }
+            }
+            _ => return Err(invalid()),
+        };
+    }
+    if depth != 0 || !matches!(expect, Expect::AfterLicense | Expect::AfterTerm) {
+        return Err(invalid());
+    }
+    Ok(texts)
+}
+
+enum Notice {
+    License,
+    Attribution,
+}
+
+fn notice_kind(name: &OsStr) -> Option<Notice> {
+    let name = name.to_str()?.to_ascii_lowercase();
     let stem = name.split(['-', '_', '.']).next().unwrap_or("");
-    matches!(
-        stem,
-        "license" | "licence" | "copying" | "copyright" | "notice" | "unlicense"
-    )
+    match stem {
+        "license" | "licence" | "copying" | "unlicense" => Some(Notice::License),
+        "copyright" | "notice" => Some(Notice::Attribution),
+        _ => None,
+    }
 }
 
 fn cargo_output(command: &mut Command) -> Result<Vec<u8>> {

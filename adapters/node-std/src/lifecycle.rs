@@ -1,5 +1,15 @@
 use crate::{Exit, Ready};
-use std::{cell::Cell, error::Error, fmt, future::Future, io, net::SocketAddr, pin::Pin};
+use gnunet_service_runtime::readiness::ReadySources;
+use std::{
+    cell::Cell,
+    error::Error,
+    fmt,
+    future::{Future, poll_fn},
+    io,
+    net::SocketAddr,
+    pin::Pin,
+    task::{Context, Poll},
+};
 use tokio::{
     sync::{mpsc, watch},
     time::Instant,
@@ -177,12 +187,41 @@ impl Stop<'_> {
     }
 }
 
+pub(crate) type Driver<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
+
+pub(crate) fn join_drivers<'a, const COUNT: usize>(
+    drivers: [Driver<'a>; COUNT],
+) -> io::Result<impl Future<Output = ()> + 'a> {
+    let mut sources = ReadySources::new(COUNT).map_err(io::Error::other)?;
+    for driver in drivers {
+        sources.insert(|_| Ok(driver)).map_err(io::Error::other)?;
+    }
+    Ok(poll_fn(move |context| {
+        sources.begin(context.waker());
+        while let Some((slot, waker)) = sources.next_ready() {
+            if let Some(driver) = sources.get_mut(slot)
+                && driver
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_ready()
+            {
+                drop(sources.remove(slot));
+            }
+        }
+        if sources.rows().is_empty() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }))
+}
+
 pub(crate) fn drive<'a>(
     service: Service,
     mut phase: watch::Receiver<Phase>,
     notices: mpsc::Sender<Notice>,
     run: impl AsyncFnOnce(Stop<'_>, Readiness) -> Result<(), Cause> + 'a,
-) -> Pin<Box<dyn Future<Output = ()> + 'a>> {
+) -> Driver<'a> {
     Box::pin(async move {
         let start = phase
             .wait_for(|phase| *phase >= Phase::Starting(service.stage()))

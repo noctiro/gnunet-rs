@@ -179,11 +179,11 @@ class LocalChannels:
             pair = next(pending)
             with ExitStack() as stack:
                 clients = _Clients(*(stack.enter_context(connect(path, deadline)) for _ in range(2)))
+                pair.prepare(clients, deadline)
                 yield clients
                 pair.retire(clients, deadline)
 
         result = _exercise(endpoint, make_exchange=lambda index: pairs[index].exchange,
-                           prepare=lambda peers, index, deadline: pairs[index].prepare(peers, deadline),
                            warmup=warmup, operations=operations, concurrency=concurrency, timeout=timeout,
                            measurement=measurement, connector=open_pair)
         payload_bytes = _SEQUENCE.size + len(self.tail)

@@ -2,7 +2,16 @@
 
 These files cover locked crates that omit the upstream license from their
 published archives. The release collector verifies the upstream revision
-recorded in the Cargo package before using a copy.
+recorded in the Cargo package before using a copy. `NOTICE` and `COPYRIGHT`
+are included for attribution but do not replace license text.
+
+For packages that supply license text only in `LICENSES/`, staging requires a
+nonempty regular `<identifier>.txt` for every declared license and exception,
+including both alternatives of `OR`. A missing text, symlink (including
+`LICENSES` itself), non-directory `LICENSES` or unsupported
+expression stops staging. Check the named package archive before changing
+the collection rule. Root license files and explicit `license-file` entries
+remain independent sources.
 
 | Source | File |
 | --- | --- |

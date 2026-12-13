@@ -9,7 +9,7 @@ from dht_cases import DHT_WORKLOADS, cases as dht_cases
 from fs_cases import FS_WORKLOADS, cases as fs_cases, reference_options as fs_reference_options
 from local_ipc import (HEAP_REPORTS, NAT_REPORTS, NAT_REFERENCE_OPTIONS, NATIVE_REPORTS,
                        REFERENCE_OPTIONS as IPC_REFERENCE_OPTIONS)
-from peer_cases import PEER_WORKLOADS, selected_cases as peer_cases
+from peer_cases import PEER_WORKLOADS, Mode, selected_cases as peer_cases
 
 
 GNS_WORKLOADS = ("gns-local", "gns-delegated")
@@ -129,7 +129,8 @@ def matrix(workload, desktop_matrix):
         transports = tuple(dict.fromkeys(transport for transport, _ in selected))
         add("peers", "peers", (case.report(transport) for transport, case in selected),
             (f"--with-peer-{transport}" for transport in transports),
-            native=any(not case.heap for _, case in selected), heap=any(case.heap for _, case in selected),
+            native=any(case.mode is not Mode.HEAP for _, case in selected),
+            heap=any(case.mode is Mode.HEAP for _, case in selected),
             timeout_minutes=90 * len(transports))
     if not jobs:
         raise ValueError(f"unknown performance workload: {workload}")

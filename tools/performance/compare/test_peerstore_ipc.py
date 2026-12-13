@@ -2,7 +2,7 @@ from pathlib import Path
 from struct import pack, unpack, unpack_from
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import peerstore_ipc as ipc
 
@@ -87,6 +87,18 @@ class Peer:
 
 
 class PeerstoreIpcTest(unittest.TestCase):
+    def test_support_monitor_requires_an_empty_initial_iteration_and_exact_sync(self):
+        for size, kind in ((4, 825), (4, 822), (8, 825)):
+            peer = Peer()
+            peer.pending = pack("!HH", size, kind)
+            peer.sendall = Mock()
+            if (size, kind) == (4, 825):
+                ipc.monitor_empty(peer, time.monotonic() + 2)
+            else:
+                with self.assertRaisesRegex(ValueError, "MONITOR_SYNC"):
+                    ipc.monitor_empty(peer, time.monotonic() + 2)
+            peer.sendall.assert_called_once_with(pack("!HH36x4H", 58, 824, 0, 0, 10, 1) + b"benchmark\0")
+
     def test_startup_checks_empty_namespace_and_leaves_one_verified_record(self):
         peer = Peer()
         deadline = time.monotonic() + 2

@@ -15,7 +15,7 @@ sys.path[:0] = [str(TOOLS / "reference"), str(TOOLS)]
 from cli import commands, exact_stdout, measure
 import datastore_ipc
 from dhat import METRICS as HEAP_METRICS, Profiler
-from daemon_compare.processes import Harness, private_environment
+from daemon_compare.processes import private_environment
 from daemon_compare.sqlite_witness import MAGIC as SQLITE_MAGIC, database_witness
 from execution import UpstreamBlocked, recording
 from group_resources import GroupSampler
@@ -23,7 +23,7 @@ from ipc_workload import MAX_OPERATIONS, MAX_TIMEOUT, STARTUP_RETRY_SECONDS, Rea
 from profiles import PROFILES, DeferredWorkload, Deployment, Preparation
 from reporting import (LOAD_METRICS, command_comparison, comparison, ipc_load_comparison, lifecycle_comparison,
                        order, retention_comparison)
-from retirement import MONITOR_BLOCKER, Retirement
+from retirement import MONITOR_BLOCKER, PerformanceHarness as Harness, Retirement
 import sqlite_footprint
 
 
@@ -119,7 +119,10 @@ def backend(harness, actors, args, profile, preparation, runtime, trial, impleme
             helper = support[role] = harness.start(
                 f"{trial}-{implementation}-{role}-support{suffix}", [str(programs[f"c_{role}"]), *options],
                 env=harness.env | c_env, cwd=root)
-            harness.ready(helper, dependency.endpoint, capture=False, interval=STARTUP_RETRY_SECONDS)
+            if role == "peerstore":
+                harness.ready_peerstore(helper, dependency.endpoint)
+            else:
+                harness.ready(helper, dependency.endpoint, capture=False, interval=STARTUP_RETRY_SECONDS)
         support_ns = time.monotonic_ns() - started
         active = (preparation.bind(Deployment(fixture, env))
                   if isinstance(preparation, DeferredWorkload) else preparation)

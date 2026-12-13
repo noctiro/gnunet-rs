@@ -5,18 +5,21 @@ import json
 import os
 from pathlib import Path
 import shlex
+import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import build_api_probe
+import build_core_traffic as traffic
 import build_dns_client as dns
 import build_dv_core_client as dv
 import build_fs_metadata_reader as fs
 import build_reference as builder
 import build_secretsharing_singleton_client as singleton
 from daemon_compare.inputs import ReferenceBuild, verify_digests
+from daemon_compare.peer_topology import Transport
 import fs_directory_scanner as scanner
 from reference.build_targets import (
     CORE_LIBRARY, DATACACHE_LIBRARY, DATASTORE_LIBRARY, DNS_LIBRARY, NAT_LIBRARY, PEERSTORE_LIBRARY,
@@ -25,6 +28,66 @@ from reference.build_targets import (
     TRANSPORT_MONITOR_LIBRARY, TRANSPORT_SERVICE, Executable,
 )
 from reference.layout import CONFIG_HEADER, FS_LIBRARY, PUBLIC_CONFIG_HEADER, UTIL_LIBRARY
+
+
+class CoreTrafficBuild(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name).resolve()
+        self.output = root / "driver"
+        self.receipt = self.output / "build-result.json"
+        self.probe = traffic.PROBES[Transport.TCP.profile]
+        settings = {name: str(root / name) for name in ("source", "build", "prefix")}
+        settings["build_environment"] = {"CC": shlex.quote(sys.executable)}
+        self.reference = Mock(profile=self.probe.profile, receipt=settings, digests={}, environment={})
+        self.reference.receipt_identity.return_value = "pinned"
+        header, _, libraries = self.probe._link_inputs(self.reference)
+        for path in (header, *libraries):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"reference")
+            self.reference.digests[path] = builder.sha256(path)
+        self.check = Mock(return_value=0)
+
+    def invoke(self, argv, *, env, stdout, timeout):
+        if "-o" in argv:
+            executable = Path(argv[-1])
+            executable.write_bytes(b"driver")
+            executable.chmod(0o700)
+        elif "--version" not in argv:
+            self.assertEqual(argv, [str(Path(stdout.name).with_name(self.probe.program)), "--check-pacing"])
+            self.assertIs(env, self.reference.environment)
+            self.assertEqual(timeout, 10)
+            return self.check()
+        return 0
+
+    def test_automatic_build_checks_once_and_reuse_requires_matching_success(self):
+        with patch.object(builder, "run_build_command", self.invoke):
+            driver = self.probe.build(self.reference, self.output)
+            self.assertEqual(self.probe.load_build(self.reference, self.receipt)[0], driver)
+        self.check.assert_called_once_with()
+        report = json.loads(self.receipt.read_bytes())
+        check = report["commands"].pop()
+        for altered in ([], [check | {"exit_code": 1}], [check | {"argv": [str(driver)]}]):
+            builder.save(self.receipt, report | {"commands": report["commands"] + altered})
+            with self.assertRaisesRegex(ValueError, "self-test"):
+                self.probe.load_build(self.reference, self.receipt)
+
+    def test_failed_or_interrupted_check_never_publishes_success(self):
+        self.check.side_effect = [1, subprocess.TimeoutExpired("self-test", 10)]
+        for error in (ValueError, subprocess.TimeoutExpired):
+            with self.subTest(error=error), patch.object(builder, "run_build_command", self.invoke):
+                output = self.output / error.__name__
+                receipt = output / "build-result.json"
+                with self.assertRaises(error):
+                    traffic.build(self.reference, output)
+                report = json.loads(receipt.read_bytes())
+                self.assertEqual(report["status"], "failed")
+                self.assertIn("failure", report)
+                self.assertNotIn("executable", report)
+                self.assertTrue((output / "self-test.log").is_file())
+                with self.assertRaises(ValueError):
+                    self.probe.load_build(self.reference, receipt)
 
 
 class CallerBuild(unittest.TestCase):

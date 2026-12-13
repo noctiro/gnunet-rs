@@ -2,7 +2,18 @@
 
 use super::{Directory, EntryInfo, FileInfo};
 use crate::filesystem::FileReader;
-use std::{ffi::OsStr, fs::File, io};
+use std::{ffi::OsStr, fmt, fs::File, io};
+
+#[derive(Debug)]
+pub(super) struct Changed(&'static str);
+
+impl fmt::Display for Changed {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Changed {}
 
 pub(super) fn same_data(expected: FileInfo, actual: FileInfo) -> bool {
     expected.identity == actual.identity
@@ -40,8 +51,12 @@ impl Readback {
         qualify: impl Fn(&File) -> io::Result<FileInfo>,
     ) -> io::Result<FileInfo> {
         const ATTEMPTS: usize = 3;
-        let invalid =
-            || io::Error::new(io::ErrorKind::InvalidData, "original file readback changed");
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                Changed("original file readback changed"),
+            )
+        };
         let reader = FileReader::from_file(file)?;
         for _ in 0..ATTEMPTS {
             let before = qualify(file)?;
@@ -73,18 +88,37 @@ pub(super) fn sha256(reader: &FileReader, bytes: u64) -> io::Result<[u8; 32]> {
     use sha2::{Digest, Sha256};
     let mut block = zeroize::Zeroizing::new([0; 8192]);
     let mut hash = Sha256::new();
+    let changed = |kind| io::Error::new(kind, Changed("original file readback changed length"));
     let mut at = 0;
     while at < bytes {
         let count = (bytes - at).min(block.len() as u64) as usize;
-        reader.read_exact_at(&mut block[..count], at)?;
+        reader.read_exact_at_or(&mut block[..count], at, || {
+            changed(io::ErrorKind::UnexpectedEof)
+        })?;
         hash.update(&block[..count]);
         at += count as u64;
     }
     if reader.read_at(&mut block[..1], at)? != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "original file readback changed length",
-        ));
+        return Err(changed(io::ErrorKind::InvalidData));
     }
     Ok(hash.finalize().into())
+}
+
+#[test]
+fn readback_detects_both_length_mismatches() -> io::Result<()> {
+    use super::PrivateSnapshotError;
+    let file = File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))?;
+    let bytes = file.metadata()?.len();
+    let reader = FileReader::from_file(&file)?;
+    sha256(&reader, bytes)?;
+    for (expected, kind) in [
+        (bytes + 1, io::ErrorKind::UnexpectedEof),
+        (bytes - 1, io::ErrorKind::InvalidData),
+    ] {
+        assert!(sha256(&reader, expected).is_err_and(|error| {
+            error.kind() == kind && PrivateSnapshotError::Readback(error).is_change()
+        }));
+        assert!(!PrivateSnapshotError::Readback(kind.into()).is_change());
+    }
+    Ok(())
 }

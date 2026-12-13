@@ -30,6 +30,12 @@ esac
 
 
 class MacBuildEnvironment(TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.bash = shutil.which("bash")
+        if cls.bash is None:
+            raise RuntimeError("Testing macos-build-environment.sh requires Bash on PATH")
+
     def setUp(self):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -52,7 +58,7 @@ class MacBuildEnvironment(TestCase):
 
     def prepare(self, release=False):
         env = {"ROOT": self.root, "PATH": self.root, "GITHUB_ENV": self.root / "env", "GITHUB_PATH": self.root / "path"}
-        return subprocess.run([shutil.which("bash"), SCRIPT, str(release).lower()], env=env,
+        return subprocess.run([self.bash, SCRIPT, str(release).lower()], env=env,
                               capture_output=True, text=True, timeout=10)
 
     def test_installed_libraries_are_reused_without_upgrades(self):

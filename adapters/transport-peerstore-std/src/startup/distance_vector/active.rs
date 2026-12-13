@@ -224,11 +224,37 @@ impl<'id, 'pils, 'owner> Session<'id, 'pils, 'owner> {
         }
         self.pass
             .retain_children(self.schedule.scan_pending() || actor.input_scan_pending());
-        if self.pass.pending() {
-            cx.waker().wake_by_ref();
-        }
+        schedule_continuation(cx, &control, &self.pass);
         Poll::Pending
     }
+}
+
+fn schedule_continuation(cx: &Context<'_>, control: &Poll<Result<Signal, Failure>>, pass: &Pass) {
+    if control.is_ready() || pass.pending() {
+        cx.waker().wake_by_ref();
+    }
+}
+
+#[test]
+fn control_activity_survives_a_complete_idle_lane_rotation() -> Result<(), Fault> {
+    use gnunet_service_runtime::readiness::ReadySources;
+    use std::{num::NonZeroUsize, task::Waker};
+
+    let mut sources = ReadySources::new(1)?;
+    sources.insert(|_| Ok(()))?;
+    sources.begin(Waker::noop());
+    let (_, wake) = sources.next_ready().ok_or(Fault::NotFound)?;
+    let context = Context::from_waker(&wake);
+    let mut pass = Pass::new(NonZeroUsize::MAX);
+    pass.begin();
+    pass.advanced();
+    while pass.take().is_some() {}
+    assert!(!pass.pending());
+    schedule_continuation(&context, &Poll::Pending, &pass);
+    assert!(!sources.has_ready());
+    schedule_continuation(&context, &Poll::Ready(Ok(Signal::Activity)), &pass);
+    assert!(sources.has_ready());
+    Ok(())
 }
 
 fn task_ports<'turn, 'a, 'id>(

@@ -11,6 +11,7 @@ from pathlib import Path
 from sys import float_info
 
 from executable_footprint import pairs as executable_pairs, render_pairs as render_footprint
+from peer_contract import FAMILIES, Mode, check_family, workload_mode
 from peer_pairings import RECEIVER_COMPARISON, SENDER_SECTIONS
 from sqlite_footprint import METRICS as SQLITE_METRICS
 
@@ -153,6 +154,8 @@ class Section:
     storage: str | None = None
     basis: str | None = None
     build: tuple[str, str, str] | None = None
+    category: str = "Incomplete"
+    details: tuple[str, ...] = ()
 
 
 def number(value, *, signed=False):
@@ -649,7 +652,38 @@ def artifact_name(path):
     return path.parent.name if path.name == "result.json" else path.stem
 
 
-def result_sections(name, report, *, require_primary=False):
+def outcome_section(name, report, *, blocked=False):
+    def brief(value):
+        text = " ".join(str(value).split())
+        return text if len(text) <= 240 else text[:239] + "…"
+
+    details = []
+    failures = set()
+    trials = report.get("trials")
+    for index, trial in enumerate(trials if isinstance(trials, list) else (), 1):
+        for side, backend in mapping(mapping(trial).get("backends")).items():
+            row = mapping(backend)
+            if "failure" not in row and "blocker" not in row:
+                continue
+            location = brief(row.get("path", f"trial {index}"))
+            phase = brief(row.get("pending_phase", "retirement" if "blocker" in row else "unknown phase"))
+            if "failure" in row:
+                reason = brief(row["failure"])
+                failures.add(reason)
+            else:
+                actors = names(row.get("blocked_actors"))
+                reason = f"Upstream blocker: {brief(row['blocker'])}" + (f" ({brief(actors)})" if actors else "")
+            details.append(f"{brief(side)} / {phase} [{location}]: {reason}")
+    for field in ("failure", "input_failure"):
+        if field in report and brief(report[field]) not in failures:
+            details.insert(0, f"{field}: {brief(report[field])}")
+    if blocked and not failures:
+        return Section(name, problem=f"Upstream blocker: {brief(report.get('blocker', 'unknown'))}",
+                       category="Blocked", details=tuple(details))
+    return Section(name, problem="Workload did not pass", category="Failed", details=tuple(details))
+
+
+def result_sections(name, report, *, require_primary=False, strict=False, expected=None):
     if not isinstance(report, dict) or type(report.get("schema")) is not int or report["schema"] not in (1, 2):
         yield Section(name, problem="Unsupported result schema")
         return
@@ -657,17 +691,21 @@ def result_sections(name, report, *, require_primary=False):
         name = report["profile"]
     verified = report.get("inputs_verified") is True and FAILURE_FIELDS.isdisjoint(report)
     if verified and report.get("status") == "blocked" and "families" not in report:
-        yield Section(name, problem=f"Upstream blocker: {report.get('blocker', 'unknown')}")
+        yield outcome_section(name, report, blocked=True)
         return
     passed = report.get("status") == "passed"
     partial = report.get("status") in ("failed", "blocked") and "families" in report
     if not verified or not (passed or partial):
-        yield Section(name, problem="Workload did not pass")
+        yield outcome_section(name, report)
+        return
+    if "families" not in report and (expected or (strict and (name.startswith("core-traffic-direct-")
+                                                             or report.get("check_only") is True))):
+        yield Section(name, problem="Missing peer trials")
         return
     if "families" in report:
         families, settings = report["families"], mapping(report.get("settings"))
         choice = settings.get("family")
-        chosen = ("ipv4", "ipv6") if choice == "both" else (f"ipv{choice}",) if choice in ("4", "6") else ()
+        chosen = FAMILIES.get(choice) if isinstance(choice, str) else None
         if not isinstance(families, dict) or not (chosen or families):
             yield Section(name, problem="No address family comparison")
             return
@@ -677,22 +715,47 @@ def result_sections(name, report, *, require_primary=False):
             rate, deadline = settings.get("offer_rate"), settings.get("ack_deadline_ms")
             pacing = f", {rate:,} offers/s, {deadline} ms deadline" if (
                 type(rate) is int and rate > 0 and type(deadline) is int and deadline > 0) else ""
-            case = f"{name} ({payload:,} B, window {window}{pacing})"
+            batch = settings.get("core_batch")
+            cork = f", cork group {batch}" if type(batch) is int and batch > 1 else ""
+            if pacing and settings.get("paced_completion") == "counted-flush-v1":
+                pacing += ", counted flush v1"
+            case = f"{name} ({payload:,} B, window {window}{cork}{pacing})"
         basis = report.get("comparison_basis")
         if basis not in (None, RECEIVER_COMPARISON):
             yield Section(name, problem="Unsupported peer comparison basis")
             return
+        mode = None
+        comparison = report.get("diagnostic") is not True and report.get("check_only") is not True
+        if strict and (expected or comparison) and any(mapping(row).get("status") == "passed" for row in families.values()):
+            try:
+                mode = workload_mode(report, expected)
+            except (KeyError, TypeError, ValueError, AttributeError) as error:
+                yield Section(name, problem=f"Invalid peer workload: {error}")
+                return
         family_problem = False
         for family in chosen or families:
             section = families.get(family)
             title = f"{case} / {family}"
+            if mode and mapping(section).get("status") == "passed":
+                try:
+                    check_family(family, section, settings, mode)
+                except (KeyError, TypeError, ValueError, AttributeError) as error:
+                    family_problem = True
+                    yield Section(title, problem=f"Invalid peer trials: {error}")
+                    continue
             if not isinstance(section, dict):
                 result = Section(title, problem="No address family result")
             elif section.get("status") == "blocked" and FAILURE_FIELDS.isdisjoint(section):
-                result = Section(title, problem=f"Upstream blocker: {section.get('blocker', 'unknown')}")
-            elif (section.get("status", "passed" if passed else None) != "passed"
+                result = outcome_section(title, section, blocked=True)
+            elif (section.get("status", "passed" if passed and not strict else None) != "passed"
                   or not FAILURE_FIELDS.isdisjoint(section)):
-                result = Section(title, problem="Workload did not pass")
+                result = outcome_section(title, section)
+            elif report.get("diagnostic") is True:
+                result = Section(title, problem="Diagnostic run, no performance comparison")
+            elif mode is Mode.UNCORKED:
+                result = Section(title, notes=(f"{title}: uncorked throughput check passed.",))
+            elif report.get("check_only") is True:
+                result = Section(title, problem="Functional check, no performance comparison")
             elif basis == RECEIVER_COMPARISON:
                 comparisons = mapping(section.get("comparison"))
                 for sender, key in SENDER_SECTIONS.items():
@@ -708,14 +771,15 @@ def result_sections(name, report, *, require_primary=False):
             family_problem |= result.problem is not None
             yield result
         if partial and not family_problem:
-            yield Section(name, problem="Aggregate workload did not pass")
+            yield Section(name, problem="Aggregate workload did not pass", category="Failed")
     else:
         yield measured_section(name, name, report, report.get("comparison"), require_primary=require_primary)
 
 
 def render_sections(sections):
     tables = {None: [], RECEIVER_COMPARISON: []}
-    builds, storage, problems, notes = {}, [], [], {}
+    builds, storage, notes = {}, [], {}
+    problems = {category: [] for category in ("Failed", "Blocked", "Incomplete")}
     for section in sections:
         tables[section.basis].extend((section.name, *row) for row in section.rows)
         if section.build is not None:
@@ -725,8 +789,15 @@ def render_sections(sections):
         for scope in section.notes:
             notes[scope] = None
         if section.problem is not None:
-            problems.append((section.name, section.problem))
+            problems[section.category].append(section)
     result = ["## GNUnet performance comparisons", ""]
+    for category, group in problems.items():
+        if group:
+            result.extend([f"### {category} ({len(group)})", ""])
+            for section in group:
+                result.append(f"- {cell(section.name)}: {cell(section.problem)}.")
+                result.extend(f"  - {cell(detail)}" for detail in section.details)
+            result.append("")
     if len(builds) == 1:
         host, official, native = next(iter(builds))
         result.extend([f"Host: {cell(host)} · Official C: {cell(official)} · Rust: {cell(native)}", ""])
@@ -756,14 +827,10 @@ def render_sections(sections):
     if notes:
         result.append("")
         result.extend(f"- {cell(note)}" for note in notes)
-    if problems:
-        if any(tables.values()):
-            result.append("")
-        result.extend(f"- {cell(name)}: {cell(status)}." for name, status in problems)
     return "\n".join(result)
 
 
-def collect(paths, *, require_primary=False):
+def collect(paths, *, require_primary=False, require_results=False, peer_plan=None):
     measured, footprints = [], set()
     for path in dict.fromkeys(map(result_path, paths)):
         name = artifact_name(path)
@@ -775,7 +842,10 @@ def collect(paths, *, require_primary=False):
         except (OSError, ValueError, RecursionError):
             measured.append((path, Section(name, problem="Unreadable result")))
         else:
-            measured.extend((path, section) for section in result_sections(name, report, require_primary=require_primary))
+            sections = result_sections(name, report, require_primary=require_primary,
+                                       strict=require_primary or require_results,
+                                       expected=peer_plan[name] if peer_plan is not None else None)
+            measured.extend((path, section) for section in sections)
             footprints.update(executable_pairs(report))
     names = Counter(section.name for _, section in measured)
     artifact_names = Counter((section.name, artifact_name(path)) for path, section in measured)
@@ -808,7 +878,8 @@ def main(argv=None):
     parser.add_argument("--require-primary-metrics", action="store_true",
                         help="require successful results with matched primary timing, CPU and memory or heap metrics")
     args = parser.parse_args(argv)
-    sections, footprints = collect(args.results, require_primary=args.require_primary_metrics)
+    sections, footprints = collect(args.results, require_primary=args.require_primary_metrics,
+                                   require_results=args.require_results)
     print(render_comparisons(sections, footprints))
     return int((args.require_results or args.require_primary_metrics) and
                any(section.problem is not None for section in sections))

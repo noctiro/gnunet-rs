@@ -56,6 +56,16 @@ does not establish the behavior of the other.
 
 ### TRANSPORT, TCP and UDP
 
+- **Uncorked windowed CORE traffic from C (upstream C).** In `v0.29.1`, a C sender
+  can stop soliciting application messages when its encrypted queue reaches
+  four entries during TCP flow control. In C-to-C loopback trials, TRANSPORT
+  returns `SEND_OK` credits and all handed-off DATA is acknowledged, but the
+  next request remains queued. Credit return does not call `GSC_SESSIONS_solicit`.
+  Resume qualification when C rechecks pending requests as the queue drains;
+  verify 512-byte DATA at window 8 and 8,192-byte DATA at window 16 through
+  warmup and load with `--cork off`. [Bounded corking](tools/performance/README.md#direct-peer-comparison)
+  does not qualify uncorked traffic. A deadline alone does not identify this condition.
+  [C session scheduling](https://git.gnunet.org/gnunet/gnunet/file/src/service/core/gnunet-service-core_sessions.c.html#l480)
 - **TRANSPORT HELLO address withdrawal (upstream C).** In `0.29.0` and
   `v0.29.1`, C TRANSPORT adds canonical address URIs to its HELLO builder
   but deletes the communicator's raw address string. Communicator disconnect
@@ -135,9 +145,9 @@ does not establish the behavior of the other.
 - **PEERSTORE monitor disconnect (upstream C).** The `v0.29.1` service can
   crash while releasing the last monitor. Rust-to-C reads after monitor
   closure, clean restart and mixed TCP/UDP shutdown in both dialing directions
-  require a fixed official C release. This also affects performance runs
-  with the shared C dependency for either local CADET backend and with C
-  senders or receivers in homogeneous and mixed TCP/UDP deployments. Rerun
+  require a fixed official C release. Service-led shutdown with a live
+  [performance monitor](tools/performance/README.md#read-the-results) does
+  not qualify client-led closure of the last monitor. Rerun
   the affected comparisons after pinning an official release with corrected
   monitor-list traversal; require normal shutdown on both sides.
   [C disconnect handling](https://git.gnunet.org/gnunet/gnunet/file/src/service/peerstore/gnunet-service-peerstore.c.html#l1208)

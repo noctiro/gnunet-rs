@@ -125,10 +125,16 @@ fn top_level_names_move_to_the_snapshot_with_one_charge() -> Result<(), Box<dyn 
     let scratch = Scratch::create("name-budget")?;
     let watched = scratch.0.join("watched");
     fs::create_dir(&watched)?;
-    let names = [b"first".as_slice(), b"second-\xff"];
-    for name in names {
-        fs::write(watched.join(OsStr::from_bytes(name)), b"test")?;
+    fs::write(watched.join("first"), b"test")?;
+    let mut second = b"second-\xff".as_slice();
+    if let Err(error) = fs::write(watched.join(OsStr::from_bytes(second)), b"test") {
+        if error.raw_os_error() != Some(nix::libc::EILSEQ) {
+            return Err(error.into());
+        }
+        second = "second-中".as_bytes();
+        fs::write(watched.join(OsStr::from_bytes(second)), b"test")?;
     }
+    let names = [b"first".as_slice(), second];
     let watch = Watch {
         root_id: FileIdentity::of(Directory::open(&watched)?.as_file())?,
         root: watched,

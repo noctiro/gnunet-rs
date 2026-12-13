@@ -15,7 +15,8 @@ import peer_workload
 
 class PeerRunTest(unittest.TestCase):
     def record(self, *, bad_family=4, error=None, verification_error=None, cleanup_error=False, transport="tcp",
-               heap=False, pairing="homogeneous", bad_pair="rust", trials=1, blocked=False):
+               heap=False, pairing="homogeneous", bad_pair="rust", trials=1, blocked=False, diagnose=False,
+               check_only=False, extra=()):
         attempts = []
 
         def trial(output, row, deployment, family, _args, _reference, _rust, _driver, valgrind):
@@ -46,6 +47,11 @@ class PeerRunTest(unittest.TestCase):
             cli = ["--reference", "reference", "--rust-node-build", "node", "--rust-hello-build", "hello",
                    "--c-driver-build", "driver.json",
                    "--output", str(output), "--trials", str(trials), "--transport", transport, "--pairing", pairing]
+            if diagnose:
+                cli.append("--diagnose")
+            if check_only:
+                cli.append("--check-rust-uncorked")
+            cli.extend(extra)
             if heap:
                 cli.extend(["--valgrind", sys.executable])
                 inputs.programs["valgrind"] = Path(sys.executable).resolve()
@@ -138,7 +144,7 @@ class PeerRunTest(unittest.TestCase):
             output = Path(directory) / "trial"
             row = {}
             reference = Mock(executables={}, statistics={"service": Path("statistics")})
-            args = SimpleNamespace(transport=peer.Transport.QUIC)
+            args = SimpleNamespace(transport=peer.Transport.QUIC, diagnose=False, mode=peer.Mode.MIXED)
 
             def start(*_args, **_kwargs):
                 self.assertEqual(tuple(row["tls_fixtures"]), peer.ROLES)
@@ -148,6 +154,40 @@ class PeerRunTest(unittest.TestCase):
                   patch.object(peer, "start_rust", side_effect=start), self.assertRaisesRegex(ValueError, "launch")):
                 peer.pair_trial(output, row, ("rust", "c"), 4, args, reference, {}, Path("driver"), None)
             self.assertEqual([call.args[3] for call in fixture.call_args_list], list(peer.ROLES))
+            self.assertEqual(row["pending_phase"], "startup")
+
+    def test_diagnostics_exercise_mixed_pairs_without_timing_or_ratios(self):
+        status, result, attempts = self.record(diagnose=True, pairing="mixed")
+        self.assertEqual(status, 0)
+        self.assertTrue(result["diagnostic"])
+        self.assertEqual(len(attempts), 8)
+        self.assertNotIn("network_counter_scope", result)
+        for family in result["families"].values():
+            self.assertNotIn("comparison", family)
+        status, result, _ = self.record(diagnose=True, error=TimeoutError("warmup"))
+        self.assertEqual(status, 1)
+        self.assertEqual(result["families"]["ipv4"]["status"], "failed")
+
+    def test_uncorked_check_runs_both_rust_pairs_without_comparison(self):
+        for error in (None, TimeoutError("warmup")):
+            status, result, attempts = self.record(check_only=True, error=error)
+            self.assertEqual(status, int(error is not None))
+            self.assertIs(result["check_only"], True)
+            self.assertEqual(result["profile"], "peer-tcp-rust-uncorked")
+            self.assertEqual(result["settings"]["core_batch"], 1)
+            self.assertEqual(attempts, [(4, "rust", "rust"), (6, "rust", "rust")])
+            self.assertNotIn("c", result["deployment"])
+            for family in result["families"].values():
+                self.assertNotIn("comparison", family)
+        for extra in (("--cork", "bounded"), ("--offer-rate", "500"), ("--family", "4"), ("--diagnose",)):
+            with self.subTest(extra=extra), self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                self.record(check_only=True, extra=extra)
+
+    def test_paced_completion_strategy_is_part_of_the_workload(self):
+        for cork, strategy in (("off", "after-acks"), ("bounded", "counted-flush-v1")):
+            status, result, _ = self.record(extra=("--cork", cork, "--offer-rate", "500"))
+            self.assertEqual(status, 0)
+            self.assertEqual(result["settings"]["paced_completion"], strategy)
 
     def test_heap_comparison_keeps_verified_families_but_excludes_native_ratios(self):
         status, result, _ = self.record(transport="udp", heap=True)
@@ -202,6 +242,16 @@ class PeerRunTest(unittest.TestCase):
         self.assertEqual(orders[2], orders[3][::-1])
         for place in zip(*orders, strict=True):
             self.assertEqual(set(place), {"c_to_c", "c_to_rust", "rust_to_c", "rust_to_rust"})
+
+    def test_corking_is_opt_in_and_bounded_by_window_and_transport(self):
+        base = ["--reference", "ref", "--rust-node-build", "node", "--rust-hello-build", "hello", "--output", "out"]
+        self.assertEqual(peer.arguments(base).batch, 1)
+        for transport, payload, window, batch in (("tcp", 8192, 16, 4), ("tcp", 64, 1, 1), ("tcp", 512, 3, 3),
+                                                   ("udp", 512, 8, 2), ("udp", 513, 8, 1), ("quic", 512, 8, 1)):
+            with self.subTest(transport=transport, payload=payload, window=window):
+                args = peer.arguments([*base, "--transport", transport, "--payload-bytes", str(payload),
+                                       "--window", str(window), "--cork", "bounded"])
+                self.assertEqual(args.batch, batch)
 
     def test_paced_arguments_protect_shared_comparison_contract(self):
         base = ["--reference", "ref", "--rust-node-build", "node", "--rust-hello-build", "hello", "--output", "out"]

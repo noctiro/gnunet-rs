@@ -154,8 +154,48 @@ fn file_snapshot_rechecks_bytes_if_only_ctime_changed() -> Result {
     observed.times.changed -= 1;
     assert!(
         PrivateFileSnapshot::new(observed, b"one")
-            .confirm_read(&directory, name, &file)
-            .is_err()
+            .confirm_read_detailed(&directory, name, &file)
+            .is_err_and(|error| error.is_change())
+    );
+    Ok(())
+}
+
+#[test]
+fn confirming_private_reads_distinguishes_changes_from_failed_observations() -> Result {
+    let scratch = Scratch::create()?;
+    let directory = Directory::open(&scratch.0)?;
+    let name = OsStr::new("original");
+    let other = OsStr::new("other");
+    let publish = |entry| {
+        publication::publish(
+            &directory,
+            entry,
+            b"one",
+            publication::Destination::Create,
+            || Ok(()),
+        )
+    };
+    let (file, _) = publish(name)?.into_parts();
+    drop(publish(other)?);
+    let info = private_data_file_info(&file)?;
+    let snapshot = || PrivateFileSnapshot::new(info, b"one");
+    assert!(
+        snapshot()
+            .confirm_read_detailed(&directory, other, &file)
+            .is_err_and(|error| error.is_change())
+    );
+    assert!(
+        snapshot()
+            .confirm_read_detailed(&directory, OsStr::new("absent"), &file)
+            .is_err_and(|error| !error.is_change()
+                && io::Error::from(error).kind() == io::ErrorKind::NotFound)
+    );
+    let mut changed = info;
+    changed.times.modified -= 1;
+    assert!(
+        PrivateFileSnapshot::new(changed, b"one")
+            .confirm_read_detailed(&directory, name, &file)
+            .is_err_and(|error| error.is_change())
     );
     Ok(())
 }

@@ -14,7 +14,7 @@ from reference.layout import UTIL_LIBRARY
 BUILDER = Path(__file__).resolve()
 PROBES = {transport.profile: ApiProbe(transport.profile, "core-traffic", BUILDER.with_name("core_traffic.c"),
                                       BUILDER, (CORE_LIBRARY, TRANSPORT_APPLICATION_LIBRARY, UTIL_LIBRARY),
-                                      cflags=("-O2",)) for transport in Transport}
+                                      cflags=("-O2",), self_test=("--check-pacing",)) for transport in Transport}
 
 
 def build(reference, output):

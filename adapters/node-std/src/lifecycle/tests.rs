@@ -1,6 +1,26 @@
 use super::*;
 
 #[tokio::test(flavor = "current_thread")]
+async fn active_driver_does_not_repoll_parked_services() -> io::Result<()> {
+    let (release, mut wait) = tokio::sync::oneshot::channel();
+    let polls = Cell::new(0);
+    let parked = poll_fn(|context| {
+        polls.set(polls.get() + 1);
+        Pin::new(&mut wait).poll(context).map(|_| ())
+    });
+    let active = async {
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(polls.get(), 1);
+        assert!(release.send(()).is_ok());
+    };
+    join_drivers([Box::pin(parked), Box::pin(active)])?.await;
+    assert_eq!(polls.get(), 2);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn queued_early_exit_prevents_publication() -> Result<(), Box<dyn Error>> {
     let (phase, _) = watch::channel(Phase::START);
     let (send, events) = mpsc::channel(EVENT_CAPACITY);

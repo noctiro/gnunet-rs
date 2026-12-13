@@ -25,6 +25,7 @@ class ApiProbe:
     builder: Path
     libraries: tuple[tuple[str, str], ...]
     cflags: tuple[str, ...] = ()
+    self_test: tuple[str, ...] = ()
 
     @property
     def kind(self):
@@ -62,6 +63,13 @@ class ApiProbe:
         if (not isinstance(executable, dict) or executable.get("path") != str(program)
                 or not isinstance(executable.get("sha256"), str)):
             raise ValueError(f"{self.program} build receipt does not name its executable: {receipt}")
+        if self.self_test:
+            commands = result.get("commands")
+            check = commands[-1] if isinstance(commands, list) and commands else None
+            if (not isinstance(check, dict) or check.get("name") != "self-test"
+                    or check.get("argv") != [str(program), *self.self_test]
+                    or type(check.get("exit_code")) is not int or check["exit_code"] != 0):
+                raise ValueError(f"{self.program} requires a successful self-test; rebuild {receipt}")
         digests = {path: digest for path, digest in inputs.items() if path not in reference.digests}
         return program, {**digests, program: executable["sha256"], receipt: hashlib.sha256(raw).hexdigest()}
 
@@ -106,22 +114,28 @@ class ApiProbe:
                     *shlex.split(settings.get("CPPFLAGS", "")), *self.cflags, str(self.source),
                     *shlex.split(settings.get("LDFLAGS", "")), *linker,
                     *map(str, libraries), "-o", str(program)]
-            env = dict(os.environ)
-            for name, args, timeout in (("compiler-version", [*command, "--version"], 30),
-                                        ("compile", argv, 120)):
+
+            def run(name, args, env, timeout):
                 row = run_logged(output, name, args, env, timeout=timeout)
                 report["commands"].append(row)
                 if row["exit_code"] != 0:
                     raise ValueError(f"{self.program} {name} failed; see {row['log']}")
-                if name == "compiler-version":
-                    report["compiler"]["version"] = Path(row["log"]).read_text(errors="replace").strip()
+                return row
 
+            env = dict(os.environ)
+            version = run("compiler-version", [*command, "--version"], env, 30)
+            report["compiler"]["version"] = Path(version["log"]).read_text(errors="replace").strip()
+            run("compile", argv, env, 120)
             if not program.is_file() or not os.access(program, os.X_OK):
                 raise ValueError(f"the compiler did not produce an executable {self.program}")
+            digest = sha256(program)
+            if self.self_test:
+                run("self-test", [str(program), *self.self_test], reference.environment, 10)
+                verify_digests({program: digest})
             if not (reference.receipt_unchanged() and reference.source_unchanged() and reference.artifacts_unchanged()):
                 raise ValueError(f"official reference inputs changed while building {self.program}")
             verify_digests({**probe_inputs, compiler_path: compiler_digest})
-            report.update(status="passed", executable={"path": str(program), "sha256": sha256(program)})
+            report.update(status="passed", executable={"path": str(program), "sha256": digest})
             return program
         except Exception as error:
             report["failure"] = f"{type(error).__name__}: {error}"

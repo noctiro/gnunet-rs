@@ -97,7 +97,18 @@ class LocalChannelsTests(unittest.TestCase):
                 for peer in for_server:
                     stack.enter_context(peer)
                 servers.append(pool.submit(self.serve, *for_server, count, payload_bytes))
-            with patch.object(ipc, "connect", side_effect=clients):
+            prepared = []
+            prepare = ipc._Pair.prepare
+
+            def admit(pair, peers, deadline):
+                prepare(pair, peers, deadline)
+                prepared.append(pair)
+
+            def connect(path, deadline):
+                self.assertEqual(len(prepared), (4 - len(clients)) // 2)
+                return clients.pop(0)
+
+            with patch.object(ipc, "connect", connect), patch.object(ipc._Pair, "prepare", admit):
                 result = workload.exercise(ENDPOINT, warmup=2, operations=5, concurrency=2, timeout=3)
             self.assertEqual(len({server.result() for server in servers}), 2)
         self.assertEqual(result["operations_completed"], 5)

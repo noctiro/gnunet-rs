@@ -166,7 +166,8 @@ class Workloads(unittest.TestCase):
                 [job] = matrix(f"{transport}-peers")["include"]
                 self.assertEqual((job["runner"], job["suite"]), (LINUX, "peers"))
                 self.assertEqual(job["reference_options"], f"--with-peer-{transport}")
-                self.assertEqual(job["reports"].split(), [f"peer-{transport}-latency", f"peer-{transport}-throughput"])
+                self.assertEqual(job["reports"].split(), [f"peer-{transport}-{case}"
+                                                         for case in ("latency", "throughput", "rust-uncorked")])
 
     def test_paced_traffic_reuses_each_transports_reference_build(self):
         for transport in TRANSPORTS:
@@ -255,5 +256,7 @@ class Workloads(unittest.TestCase):
                 self.assertEqual(job["reference_options"].split(), [f"--with-peer-{t}" for t in TRANSPORTS])
                 self.assertTrue(job["heap"])
                 self.assertEqual(job["native"], workload == "all")
+                for transport in TRANSPORTS:
+                    self.assertEqual(f"peer-{transport}-rust-uncorked" in job["reports"].split(), workload == "all")
                 if workload == "peer-allocations":
                     self.assertEqual(job["reports"].split(), [f"peer-{t}-allocations" for t in TRANSPORTS])

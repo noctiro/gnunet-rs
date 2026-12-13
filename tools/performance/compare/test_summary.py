@@ -1,6 +1,7 @@
 """Check the step summary against representative paired and incomplete results."""
 
 from contextlib import redirect_stdout
+from copy import deepcopy
 from io import StringIO
 import json
 from pathlib import Path
@@ -41,6 +42,36 @@ def ipc_comparison(concurrency, *, cpu=None):
 def peer_startup():
     return {"deployment_to_ready_ns": {"sender": matched(), "receiver": matched()},
             "connect_to_core_ns": matched()}
+
+
+def peer_comparison():
+    return idle_and_stop() | peer_startup() | {
+        "traffic": dict.fromkeys(("verified_payload_bytes_per_second", "sender_cpu_ns", "receiver_cpu_ns", "p95_ns"),
+                                 matched()),
+        "traffic_resources": {"cpu_total_seconds": matched(), "rss_sampled_peak_bytes": matched()},
+    }
+
+
+def peer_report(comparison, *, transport="tcp", family="4", suffix="", **settings):
+    sides = ("c", "rust")
+    backends = [f"{sender}_to_{receiver}" for sender in sides for receiver in sides] if suffix == "-mixed" else sides
+    report = {"profile": f"core-traffic-direct-{transport}{suffix}", "host": {"system": "Linux"},
+              "deployment": {side: {} for side in sides}, "families": {},
+              "settings": {"transport": transport, "family": family, "trials": 3, "window": 16,
+                           "payload_bytes": 1024, "core_batch": 1, **settings}}
+    if suffix == "-mixed":
+        report["comparison_basis"] = RECEIVER_COMPARISON
+    for version, host in (("4", "127.0.0.1"), ("6", "[::1]")):
+        if family not in (version, "both"):
+            continue
+        row = {"cleanup_errors": []}
+        if transport == "tcp":
+            row["circuit"] = {"source": f"{host}:1111", "destination": f"{host}:2222"}
+        else:
+            row["udp_bindings"] = {role: {"address": f"{host}:1111"} for role in ("sender", "receiver")}
+        trials = [{"backends": {key: deepcopy(row) for key in backends}} for _ in range(3)]
+        report["families"][f"ipv{version}"] = {"status": "passed", "comparison": comparison, "trials": trials}
+    return report
 
 
 def summarize(flag, *outputs):
@@ -464,23 +495,71 @@ class SummaryTests(unittest.TestCase):
                                       "largest_actor_peak_live_bytes": matched()}}
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            group = result(root, "group", host={"system": "Linux"}, settings={"family": "4"},
-                           families={"ipv4": {"status": "passed", "comparison": comparison}})
+            fields = peer_report(comparison, suffix="-allocations")
+            group = result(root, "group", **fields)
             self.assertEqual(summarize("--require-primary-metrics", group)[0], 0)
             comparison["allocations"].pop("allocation_count")
-            missing = result(root, "missing", host={"system": "Linux"}, settings={"family": "4"},
-                             families={"ipv4": {"status": "passed", "comparison": comparison}})
+            missing = result(root, "missing", **fields)
             code, text = summarize("--require-primary-metrics", missing)
             self.assertEqual(code, 1)
-            self.assertIn("missing / ipv4: Missing matched primary metrics: allocations.allocation_count", text)
+            self.assertIn("/ ipv4: Missing matched primary metrics: allocations.allocation_count", text)
+
+    def test_strict_peer_coverage_preserves_the_other_family(self):
+        for transport in ("tcp", "udp"):
+            with self.subTest(transport=transport), tempfile.TemporaryDirectory() as tmp:
+                fields = peer_report(peer_comparison(), transport=transport, family="both")
+                families = fields["families"]
+                valid = result(Path(tmp), "valid", **fields)
+                families["ipv6"] = families["ipv4"]
+                copied = result(Path(tmp), "copied", **fields)
+                del families["ipv6"]
+                missing = result(Path(tmp), "missing", **fields)
+                for flag in ("--require-results", "--require-primary-metrics"):
+                    self.assertEqual(summarize(flag, valid)[0], 0)
+                    for path, reason in ((copied, "Wrong address family"), (missing, "No address family result")):
+                        code, text = summarize(flag, path)
+                        self.assertEqual(code, 1)
+                        self.assertIn(reason, text)
+                        self.assertIn("/ ipv4 | Traffic · p95 latency", text)
+                        self.assertNotIn("/ ipv6 | Traffic · p95 latency", text)
+
+    def test_strict_peer_coverage_rejects_incomplete_or_unfinished_trials(self):
+        fields = peer_report(peer_comparison())
+        trials = fields["families"]["ipv4"]["trials"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for key, value in (("cleanup_errors", ["stop failed"]), ("failure", "timeout"),
+                               ("blocker", "monitor"), ("pending_phase", "retirement")):
+                changed = deepcopy(fields)
+                changed["families"]["ipv4"]["trials"][-1]["backends"]["c"][key] = value
+                path = result(root, key, **changed)
+                self.assertIn("Unfinished peer deployment", summarize("--require-results", path)[1])
+            del trials[-1]["backends"]["rust"]
+            path = result(root, "backend", **fields)
+            self.assertIn("Incomplete peer deployment", summarize("--require-results", path)[1])
+            trials.pop()
+            path = result(root, "trial", **fields)
+            self.assertIn("Incomplete peer trials", summarize("--require-results", path)[1])
+
+    def test_strict_peer_workload_rejects_inconsistent_modes_but_plain_render_keeps_old_rows(self):
+        for name, fields in (
+            ("transport", peer_report(peer_comparison()) | {"profile": "core-traffic-direct-udp"}),
+            ("mixed", peer_report(peer_comparison()) | {"comparison_basis": RECEIVER_COMPARISON}),
+            ("heap", peer_report(peer_comparison(), suffix="-allocations")),
+            ("paced", peer_report(peer_comparison(), core_batch=4, offer_rate=500, ack_deadline_ms=25,
+                                  drain_timeout_ms=10000, paced_completion="after-acks")),
+        ):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                path = result(Path(tmp), name, **fields)
+                self.assertEqual(summarize("--require-results", path)[0], 1)
+                if name == "paced":
+                    self.assertIn("Traffic · p95 latency", render([path]))
 
     def test_strict_native_peer_rejects_missing_receiver_probe_cpu(self):
-        comparison = idle_and_stop() | peer_startup() | {"traffic": {
-            "verified_payload_bytes_per_second": matched(), "p95_ns": matched(), "sender_cpu_ns": matched(),
-        }, "traffic_resources": {"cpu_total_seconds": matched(), "rss_sampled_peak_bytes": matched()}}
+        comparison = peer_comparison()
+        del comparison["traffic"]["receiver_cpu_ns"]
         with tempfile.TemporaryDirectory() as tmp:
-            output = result(Path(tmp), "peer", host={"system": "Linux"}, settings={"family": "6"},
-                            families={"ipv6": {"status": "passed", "comparison": comparison}})
+            output = result(Path(tmp), "peer", **peer_report(comparison, family="6"))
             code, text = summarize("--require-primary-metrics", output)
         self.assertEqual(code, 1)
         self.assertIn("Missing matched primary metrics: traffic.receiver_cpu_ns", text)
@@ -501,11 +580,10 @@ class SummaryTests(unittest.TestCase):
             "traffic_resources": {"cpu_total_seconds": matched(), "rss_sampled_peak_bytes": matched(),
                                   "rss_complete_sweeps": matched(10, 10, 1)},
         }
-        settings = {"family": "4", "payload_bytes": 1024, "window": 16, "offer_rate": 2000, "ack_deadline_ms": 25}
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            common = dict(host={"system": "Linux"}, settings=settings,
-                          families={"ipv4": {"status": "passed", "comparison": comparison}})
+            common = peer_report(comparison, offer_rate=2000, ack_deadline_ms=25, drain_timeout_ms=10000,
+                                 paced_completion="after-acks")
             output = result(root, "paced", **common)
             code, text = summarize("--require-primary-metrics", output)
             self.assertEqual(code, 0)
@@ -524,28 +602,22 @@ class SummaryTests(unittest.TestCase):
             self.assertIn("Missing matched primary metrics: traffic.scheduler_missed_operations", text)
 
     def test_mixed_peer_report_requires_both_fixed_senders_and_labels_the_receiver(self):
-        comparison = idle_and_stop() | peer_startup() | {
-            "traffic": dict.fromkeys(("verified_payload_bytes_per_second", "sender_cpu_ns", "receiver_cpu_ns", "p95_ns"),
-                                     matched()),
-            "traffic_resources": {"cpu_total_seconds": matched(), "rss_sampled_peak_bytes": matched()},
-        }
+        comparison = peer_comparison()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             fixed_senders = {"c_sender": comparison, "rust_sender": comparison}
-            fields = {"comparison_basis": RECEIVER_COMPARISON, "host": {"system": "Linux"},
-                      "settings": {"family": "4", "trials": 3},
-                      "families": {"ipv4": {"status": "passed", "comparison": fixed_senders}}}
+            fields = peer_report(fixed_senders, suffix="-mixed")
             complete = result(root, "mixed", **fields)
             code, text = summarize("--require-primary-metrics", complete)
             self.assertEqual(code, 0)
             self.assertIn("C receiver median | Rust receiver median", text)
-            self.assertIn("mixed / ipv4 / Official C sender | Traffic · p95 latency", text)
-            self.assertIn("mixed / ipv4 / Rust sender | Traffic · p95 latency", text)
+            self.assertIn("/ ipv4 / Official C sender | Traffic · p95 latency", text)
+            self.assertIn("/ ipv4 / Rust sender | Traffic · p95 latency", text)
             del fixed_senders["rust_sender"]
             incomplete = result(root, "incomplete", **fields)
             code, text = summarize("--require-primary-metrics", incomplete)
             self.assertEqual(code, 1)
-            self.assertIn("incomplete / ipv4 / Rust sender: No comparable measurements", text)
+            self.assertIn("/ ipv4 / Rust sender: No comparable measurements", text)
 
     def test_strict_fs_transfer_separates_command_and_service_resources(self):
         for profile in ("publication", "download"):
@@ -682,7 +754,7 @@ class SummaryTests(unittest.TestCase):
                             deployment={"c": {"process_roles_per_peer": ["statistics", "tcp"]},
                                         "rust": {"process_roles_per_peer": ["gnunet-node"],
                                                  "ipc_services_per_peer": ["statistics", "core"]}},
-                            settings={"family": "both", "payload_bytes": 8192, "window": 16}, families={
+                            settings={"family": "both", "payload_bytes": 8192, "window": 16, "core_batch": 4}, families={
                 "ipv4": {"comparison": {
                     "connect_to_core_ns": metric(1_000_000, 2_000_000, 2),
                     "deployment_to_ready_ns": {"sender": metric(1_000_000, 2_000_000, 2)},
@@ -690,9 +762,9 @@ class SummaryTests(unittest.TestCase):
                 "ipv6": {"comparison": {"traffic": {"verified_payload_bytes_per_second": metric(1 << 20, 2 << 20, 2)}}},
             })
             text = render([output])
-        self.assertIn("(8,192 B, window 16) / ipv4 | Connection request to both CORE events (ms) | 1 | 2 | 2×", text)
+        self.assertIn("(8,192 B, window 16, cork group 4) / ipv4 | Connection request to both CORE events (ms) | 1 | 2 | 2×", text)
         self.assertIn("Sender · Deployment preparation to verified readiness (ms)", text)
-        self.assertIn("(8,192 B, window 16) / ipv6 | Traffic · Verified payload rate (MiB/s) | 1 | 2 | 2×", text)
+        self.assertIn("(8,192 B, window 16, cork group 4) / ipv6 | Traffic · Verified payload rate (MiB/s) | 1 | 2 | 2×", text)
         self.assertIn("C: statistics, tcp; Rust: gnunet-node (IPC services: statistics, core)", text)
         self.assertEqual(text.count("Group lifecycle, CPU and memory reflect these deployed node configurations."), 1)
 
@@ -709,6 +781,53 @@ class SummaryTests(unittest.TestCase):
                 self.assertIn("Upstream blocker: peerstore-c-monitor-disconnect", text)
                 self.assertNotIn("p95 latency", text)
             self.assertIn("tcp / ipv6: Workload did not pass", text)
+
+    def test_failures_show_all_directions_and_phases_before_blockers_and_measurements(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            success = result(root, "good", comparison={"p95_ns": matched(1000, 2000)})
+            blocked = result(root, "cadet", status="blocked", blocker="monitor")
+            failed = result(root, "tcp", status="failed", families={"ipv4": {
+                "status": "failed", "failure": "timeout", "trials": [{"backends": {
+                    "c_to_c": {"pending_phase": "warmup", "path": "ipv4-1-c_to_c", "failure": "timeout"},
+                    "rust_to_c": {"pending_phase": "traffic", "path": "ipv4-1-rust_to_c",
+                                  "failure": "disconnect\n| <bad>" + "!" * 500},
+                    "c_to_rust": {"blocker": "monitor", "blocked_actors": ["sender-peerstore"]},
+                }}]}})
+            code, text = summarize("--require-results", success, blocked, failed, root / "missing")
+        self.assertEqual(code, 1)
+        self.assertLess(text.index("### Failed (1)"), text.index("### Blocked (1)"))
+        self.assertLess(text.index("### Incomplete (1)"), text.index("p95 latency"))
+        self.assertIn("c_to_c / warmup [ipv4-1-c_to_c]: timeout", text)
+        self.assertEqual(text.count("timeout"), 1)
+        self.assertIn(r"rust_to_c / traffic [ipv4-1-rust_to_c]: disconnect \| &lt;bad&gt;", text)
+        self.assertNotIn("!" * 240, text)
+        self.assertIn("c_to_rust / retirement [trial 1]: Upstream blocker: monitor (sender-peerstore)", text)
+
+    def test_uncorked_checks_never_supply_comparisons(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = result(Path(tmp), "check", check_only=True, families={"ipv4": {
+                "status": "passed", "comparison": {"p95_ns": matched(1000, 2000)}}})
+            code, text = summarize("--require-results", path)
+        self.assertEqual(code, 1)
+        self.assertIn("Functional check", text)
+        self.assertNotIn("p95 latency", text)
+
+    def test_counted_flush_is_distinguishable_from_historical_paced_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = result(Path(tmp), "tcp", settings={"payload_bytes": 512, "window": 16, "core_batch": 4,
+                          "offer_rate": 2000, "ack_deadline_ms": 25, "paced_completion": "counted-flush-v1"},
+                          families={"ipv4": {"comparison": {"p95_ns": matched(1000, 2000)}}})
+            self.assertIn("counted flush v1", render([path]))
+
+    def test_diagnostics_do_not_count_as_measurements(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = result(Path(tmp), "diag", diagnostic=True, families={"ipv4": {
+                "status": "passed", "comparison": {"p95_ns": matched(1000, 2000)}}})
+            code, text = summarize("--require-results", path)
+        self.assertEqual(code, 1)
+        self.assertIn("Diagnostic run", text)
+        self.assertNotIn("p95 latency", text)
 
     def test_partial_peer_report_requires_verified_inputs_and_explicit_family_success(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -727,6 +846,7 @@ class SummaryTests(unittest.TestCase):
         self.assertIn("partial / ipv6 | CPU per verified operation (µs) | 1 | 0.5 | 0.5× | 2/3", text)
         self.assertIn("partial / ipv4: Workload did not pass", text)
         self.assertIn("broken: Workload did not pass", text)
+        self.assertIn("input_failure: modified input", text)
         self.assertNotIn("broken / ipv6", text)
         self.assertIn("ambiguous / ipv4: Workload did not pass", text)
         self.assertIn("ambiguous / ipv6: Workload did not pass", text)
@@ -734,13 +854,12 @@ class SummaryTests(unittest.TestCase):
 
     def test_failed_peer_aggregate_preserves_family_rows_without_passing(self):
         with tempfile.TemporaryDirectory() as tmp:
-            output = result(Path(tmp), "partial", status="failed", settings={"family": "6"}, families={
-                "ipv6": {"status": "passed", "comparison": {"p95_ns": matched(1000, 2000, 2)}},
-            })
+            fields = peer_report({"p95_ns": matched(1000, 2000, 2)}, family="6")
+            output = result(Path(tmp), "partial", status="failed", **fields)
             code, text = summarize("--require-results", output)
         self.assertEqual(code, 1)
-        self.assertIn("partial / ipv6 | p95 latency (µs) | 1 | 2 | 2×", text)
-        self.assertIn("partial: Aggregate workload did not pass", text)
+        self.assertIn("/ ipv6 | p95 latency (µs) | 1 | 2 | 2×", text)
+        self.assertIn("core-traffic-direct-tcp: Aggregate workload did not pass", text)
 
     def test_rejects_apparently_passed_reports_without_verified_inputs(self):
         with tempfile.TemporaryDirectory() as tmp:

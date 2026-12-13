@@ -1,10 +1,70 @@
 """Retire measured deployments without crediting a crashed reference service."""
 from itertools import pairwise
+import os
 import re
+import socket
+import time
 
 from daemon_compare.peerstore_contract import MONITOR_BLOCKER, MONITOR_EXIT, affected_c_source
+from daemon_compare.processes import Harness
+from daemon_compare.unix_credentials import peer_credentials
+from ipc_workload import connect
+from peerstore_ipc import monitor_empty
 
 MAX_DHAT_DIAGNOSTIC = 64 * 1024
+
+
+class PerformanceHarness(Harness):
+    """Keep support-service monitors connected until their server retires them."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.monitors = {}
+
+    def __exit__(self, *exc):
+        try:
+            super().__exit__(*exc)
+        finally:
+            for stream in self.monitors.values():
+                stream.close()
+
+    def ready_peerstore(self, owner, path):
+        name = owner["row"]["name"]
+        process = owner["process"]
+
+        def check_alive():
+            if process.poll() is not None:
+                raise ValueError(f"{name} exited before PEERSTORE monitor readiness")
+
+        deadline = time.monotonic() + 10
+        stream = self.monitors[process] = connect(path, deadline, before_retry=check_alive)
+        pid, uid, _ = peer_credentials(stream)
+        self.check(name + "-owns-listener", pid == process.pid and uid == os.geteuid(), {"pid": pid, "uid": uid})
+        monitor_empty(stream, deadline)
+        check_alive()
+        self.check(name + "-monitor-synced", True)
+
+    def finish(self, owned, *args, **kwargs):
+        process = owned["process"]
+        stream = self.monitors.get(process)
+        if stream is not None:
+            name = owned["row"]["name"]
+            self.check(name + "-alive-before-stop", process.poll() is None)
+            timeout = stream.gettimeout()
+            try:
+                stream.setblocking(False)
+                data = stream.recv(1, socket.MSG_PEEK)
+            except BlockingIOError:
+                data = None
+            finally:
+                stream.settimeout(timeout)
+            self.check(name + "-monitor-open-before-stop", data is None,
+                       None if data is None else "unexpected data" if data else "early EOF")
+        code = super().finish(owned, *args, **kwargs)
+        if stream is not None:
+            with self.monitors.pop(process):
+                self.check(owned["row"]["name"] + "-monitor-eof", stream.recv(1) == b"")
+        return code
 
 
 def monitor_exit_evidence(owner):

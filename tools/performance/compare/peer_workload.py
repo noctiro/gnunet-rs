@@ -1,6 +1,5 @@
 """Drive verified CORE traffic between one private sender and receiver."""
 from contextlib import ExitStack
-from dataclasses import dataclass
 import re
 import time
 
@@ -12,25 +11,10 @@ from daemon_compare.processes import Harness
 from daemon_compare.udp_sockets import observe as observe_udp
 import loopback_counters
 from native_probe import Transcript, result
+from peer_contract import ProbeBudget, ROLES
 
 
-ROLES = ("sender", "receiver")
 ECHOED = re.compile(rb"ECHOED ([0-9]{1,6}) receiver_cpu_ns=([0-9]{1,20})\n")
-
-
-@dataclass(frozen=True)
-class ProbeBudget:
-    setup: int
-    warmup: int
-    traffic: int
-
-    @classmethod
-    def for_timeout(cls, timeout):
-        return cls(min(30, timeout), min(90, timeout), timeout)
-
-    @property
-    def watchdog(self):
-        return self.setup + self.warmup + self.traffic
 
 
 def receiver_cpu(line, expected):

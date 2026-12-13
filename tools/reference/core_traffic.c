@@ -75,6 +75,14 @@ struct Flight
   bool pending;
 };
 
+enum Marker
+{
+  NO_MARKER,
+  MARKER_SENT,
+  MARKER_RECEIVED,
+  MARKER_ACKED
+};
+
 struct Pace
 {
   struct GNUNET_SCHEDULER_Task *task;
@@ -86,7 +94,8 @@ struct Pace
   uint32_t backpressured;
   uint32_t missed;
   uint32_t late;
-  bool ending;
+  enum Marker marker;
+  uint32_t expected;
 };
 
 struct Probe
@@ -102,6 +111,7 @@ struct Probe
   struct GNUNET_PeerIdentity local;
   struct GNUNET_PeerIdentity remote;
   struct Flight flight[MAX_WINDOW];
+  uint32_t batch;
   struct Pace pace;
   uint8_t data[MAX_PAYLOAD_BYTES - sizeof(uint64_t)];
   uint64_t *samples;
@@ -114,6 +124,9 @@ struct Probe
   uint32_t floor;
   uint32_t next;
   uint32_t seen;
+  uint32_t submitted;
+  uint32_t handed_off;
+  bool diagnose;
   enum Phase phase;
   bool initiator;
   int result;
@@ -123,13 +136,26 @@ static void
 diagnose (const struct Probe *probe, const char *reason)
 {
   uint32_t pending = 0;
+  uint32_t verified = probe->initiator ? probe->next : probe->floor;
   for (uint32_t index = 0; index < MAX_WINDOW; ++index)
+  {
     if (probe->flight[index].pending)
+    {
       pending |= UINT32_C (1) << index;
+      --verified;
+    }
+    if (probe->seen & (UINT32_C (1) << index))
+      ++verified;
+  }
   fprintf (stderr, "core-traffic: %s; role=%s phase=%d floor=%" PRIu32 " next=%" PRIu32
                    " pending_slots=%08" PRIx32 " receive_mask=%08" PRIx32 " window=%" PRIu32 "\n",
            reason, probe->initiator ? "sender" : "receiver", (int) probe->phase,
            probe->floor, probe->next, pending, probe->seen, probe->window);
+  if (probe->diagnose)
+    fprintf (stderr, "core-traffic: submitted=%" PRIu32 " mq_handed_off=%" PRIu32
+                     " verified_%s=%" PRIu32 " marker_submitted=%d\n",
+             probe->submitted, probe->handed_off, probe->initiator ? "ack" : "data", verified,
+             MARKER_SENT == probe->pace.marker || MARKER_ACKED == probe->pace.marker);
 }
 
 static void
@@ -147,8 +173,8 @@ cleanup (void *cls)
 {
   struct Probe *probe = cls;
   const bool complete = COMPLETE == probe->phase;
-  if (! complete && FAILED != probe->phase)
-    diagnose (probe, "shutdown before supervisor completion");
+  if (FAILED != probe->phase && (! complete || probe->diagnose))
+    diagnose (probe, complete ? "complete" : "shutdown before supervisor completion");
   probe->phase = CLEANING;
   if (NULL != probe->deadline)
     GNUNET_SCHEDULER_cancel (probe->deadline);
@@ -195,9 +221,18 @@ clock_ns (struct Probe *probe, clockid_t clock, uint64_t *result)
 }
 
 static void
+handed_off (void *cls)
+{
+  struct Probe *probe = cls;
+  ++probe->handed_off;
+}
+
+static void
 report_echoed (void *cls)
 {
   struct Probe *probe = cls;
+  if (probe->diagnose)
+    handed_off (probe);
   uint64_t cpu_finished;
   if (ECHOING_FINAL_ACK != probe->phase || ! clock_ns (probe, CLOCK_PROCESS_CPUTIME_ID, &cpu_finished))
     return;
@@ -220,11 +255,19 @@ submit (struct Probe *probe, uint32_t sequence)
     memcpy (&message[1], probe->data, extra);
   /* Benchmark ordinary application traffic, which is eligible even when the
      official CORE session has not reported excess bandwidth. */
-  GNUNET_MQ_env_set_options (envelope, GNUNET_MQ_PRIO_BEST_EFFORT);
+  const uint32_t limit = sequence < probe->warmup ? probe->warmup : probe->warmup + probe->operations;
+  const uint32_t offset = sequence < probe->warmup ? sequence : sequence - probe->warmup;
+  const bool cork = NO_MARKER == probe->pace.marker && sequence + 1 < limit
+                    && probe->floor < limit && (offset + 1) % probe->batch != 0;
+  GNUNET_MQ_env_set_options (envelope, GNUNET_MQ_PRIO_BEST_EFFORT | (cork ? GNUNET_MQ_PREF_CORK_ALLOWED : 0));
   /* Close the receiver's CPU window at the local CORE handoff. The sender
      independently verifies delivery when it receives this ACK. */
   if (ECHOING_FINAL_ACK == probe->phase)
     GNUNET_MQ_notify_sent (envelope, &report_echoed, probe);
+  else if (probe->diagnose)
+    GNUNET_MQ_notify_sent (envelope, &handed_off, probe);
+  if (probe->diagnose)
+    ++probe->submitted;
   GNUNET_MQ_send (probe->peer_mq, envelope);
 }
 
@@ -315,21 +358,52 @@ slot_offset (uint32_t index, uint32_t rate)
 }
 
 static uint32_t
-end_marker (const struct Probe *probe)
+data_limit (const struct Probe *probe)
 {
   return probe->warmup + probe->operations;
+}
+
+static uint32_t
+marker_sequence (const struct Probe *probe, uint32_t end)
+{
+  return data_limit (probe) + (1 == probe->batch ? 0 : end - probe->warmup);
+}
+
+enum PaceAction
+{
+  WAIT_FOR_TRAFFIC,
+  SEND_MARKER,
+  REPORT_DONE
+};
+
+static enum PaceAction
+advance_sender (struct Probe *probe, uint64_t elapsed)
+{
+  if (MARKER_ACKED == probe->pace.marker && probe->floor == probe->next)
+    return REPORT_DONE;
+  if (NO_MARKER != probe->pace.marker || elapsed < probe->pace.offer_window_ns
+      || probe->pace.offered != probe->operations
+      || probe->next - probe->floor >= (1 == probe->batch ? 1 : probe->window))
+    return WAIT_FOR_TRAFFIC;
+  probe->pace.marker = MARKER_SENT;
+  return SEND_MARKER;
 }
 
 static void
 finish_offering (struct Probe *probe, uint64_t elapsed)
 {
-  if (! probe->pace.ending && elapsed >= probe->pace.offer_window_ns
-      && probe->pace.offered == probe->operations && probe->floor == probe->next)
+  switch (advance_sender (probe, elapsed))
   {
-    /* No DATA is outstanding. The receiver checks the marker and returns
-       its own independently verified DATA count on marker ACK handoff. */
-    probe->pace.ending = true;
-    submit (probe, end_marker (probe));
+  case WAIT_FOR_TRAFFIC:
+    return;
+  case SEND_MARKER:
+    submit (probe, marker_sequence (probe, probe->next));
+    return;
+  case REPORT_DONE:
+    if (NULL != probe->pace.task)
+      GNUNET_SCHEDULER_cancel (probe->pace.task);
+    probe->pace.task = NULL;
+    report_done (probe, elapsed);
   }
 }
 
@@ -391,92 +465,188 @@ pace_due (void *cls)
   pace->task = GNUNET_SCHEDULER_add_delayed (delay, &pace_due, probe);
 }
 
+static bool
+receive_ack (struct Probe *probe, uint32_t sequence)
+{
+  if (sequence < probe->floor || sequence >= probe->next
+      || ! probe->flight[sequence % probe->window].pending)
+    return false;
+  probe->flight[sequence % probe->window].pending = false;
+  while (probe->floor < probe->next && ! probe->flight[probe->floor % probe->window].pending)
+    ++probe->floor;
+  return true;
+}
+
 static void
 acknowledged (struct Probe *probe, uint32_t sequence)
 {
   uint64_t finish = 0;
-  if (sequence < probe->floor || sequence >= probe->next
-      || ! probe->flight[sequence % probe->window].pending)
+  if (MEASURING == probe->phase
+      && (! clock_ns (probe, CLOCK_MONOTONIC, &finish)
+          || (0 != probe->pace.rate && ! within_drain (probe, finish - probe->started_ns))))
+    return;
+  if (! receive_ack (probe, sequence))
   {
     reject (probe, "received an unexpected or duplicate ACK");
     return;
   }
-  struct Flight *slot = &probe->flight[sequence % probe->window];
   if (MEASURING == probe->phase)
   {
-    if (! clock_ns (probe, CLOCK_MONOTONIC, &finish))
-      return;
-    const uint64_t latency = finish - slot->started_ns;
-    if (0 != probe->pace.rate)
-    {
-      if (! within_drain (probe, finish - probe->started_ns))
-        return;
-      if (latency > probe->pace.ack_deadline_ns)
-        ++probe->pace.late;
-    }
+    const uint64_t latency = finish - probe->flight[sequence % probe->window].started_ns;
+    if (0 != probe->pace.rate && latency > probe->pace.ack_deadline_ns)
+      ++probe->pace.late;
     probe->samples[sequence - probe->warmup] = latency;
   }
-  slot->pending = false;
-  while (probe->floor < probe->next && ! probe->flight[probe->floor % probe->window].pending)
-    ++probe->floor;
   if (WARMING == probe->phase && probe->floor == probe->warmup)
     report_warmed (probe);
   else if (MEASURING == probe->phase && 0 != probe->pace.rate)
     finish_offering (probe, finish - probe->started_ns);
-  else if (MEASURING == probe->phase && probe->floor == end_marker (probe))
+  else if (MEASURING == probe->phase && probe->floor == data_limit (probe))
     report_done (probe, finish - probe->started_ns);
   else
     fill_window (probe);
 }
 
-static void
-reflect (struct Probe *probe, const struct Message *message, uint32_t sequence)
+static bool
+finish_receiver (struct Probe *probe)
+{
+  if (MARKER_RECEIVED != probe->pace.marker || probe->floor != probe->pace.expected)
+    return false;
+  probe->pace.marker = MARKER_ACKED;
+  probe->phase = ECHOING_FINAL_ACK;
+  return true;
+}
+
+static bool
+receive_data (struct Probe *probe, uint32_t sequence)
 {
   if (sequence < probe->floor || sequence - probe->floor >= probe->window
-      || 0 != memcmp (&message[1], probe->data, probe->payload_bytes - sizeof(message->sequence)))
-  {
-    reject (probe, "received invalid DATA or a sequence outside the receive window");
-    return;
-  }
+      || (MARKER_RECEIVED == probe->pace.marker && sequence >= probe->pace.expected))
+    return false;
   const uint32_t mask = UINT32_C (1) << (sequence - probe->floor);
   if (0 != (probe->seen & mask))
-  {
-    reject (probe, "received duplicate DATA");
-    return;
-  }
+    return false;
   probe->seen |= mask;
   while (0 != (probe->seen & 1))
   {
     probe->seen >>= 1;
     ++probe->floor;
   }
-  if (0 == probe->pace.rate && probe->floor == end_marker (probe))
-    probe->phase = ECHOING_FINAL_ACK;
-  submit (probe, sequence);
+  return true;
 }
 
 static void
-finish_paced (struct Probe *probe, const struct Message *message)
+reflect (struct Probe *probe, const struct Message *message, uint32_t sequence)
 {
-  if (ECHOING_MEASURED == probe->phase && 0 == probe->seen
-      && 0 == memcmp (&message[1], probe->data, probe->payload_bytes - sizeof(message->sequence)))
+  if (0 != memcmp (&message[1], probe->data, probe->payload_bytes - sizeof(message->sequence))
+      || ! receive_data (probe, sequence))
   {
-    probe->phase = ECHOING_FINAL_ACK;
-    submit (probe, end_marker (probe));
+    reject (probe, "received invalid, duplicate or out-of-window DATA");
     return;
   }
-  if (MEASURING == probe->phase && probe->pace.ending)
+  if (0 == probe->pace.rate && probe->floor == data_limit (probe))
+    probe->phase = ECHOING_FINAL_ACK;
+  submit (probe, sequence);
+  if (finish_receiver (probe))
+    submit (probe, marker_sequence (probe, probe->floor));
+}
+
+static bool
+receive_marker (struct Probe *probe, uint64_t sequence)
+{
+  const uint64_t count = sequence - data_limit (probe);
+  if (NO_MARKER != probe->pace.marker || count > probe->operations
+      || (1 == probe->batch && 0 != count))
+    return false;
+  const uint32_t end = 1 == probe->batch ? probe->floor : probe->warmup + (uint32_t) count;
+  if (end < probe->floor || end - probe->floor >= probe->window
+      || 0 != (probe->seen >> (end - probe->floor)))
+    return false;
+  probe->pace.expected = end;
+  probe->pace.marker = MARKER_RECEIVED;
+  return true;
+}
+
+static bool
+receive_marker_ack (struct Probe *probe, uint64_t sequence)
+{
+  if (MARKER_SENT != probe->pace.marker || sequence != marker_sequence (probe, probe->next))
+    return false;
+  probe->pace.marker = MARKER_ACKED;
+  return true;
+}
+
+static void
+finish_paced (struct Probe *probe, const struct Message *message, uint64_t sequence)
+{
+  if (ECHOING_MEASURED == probe->phase
+      && 0 == memcmp (&message[1], probe->data, probe->payload_bytes - sizeof(message->sequence))
+      && receive_marker (probe, sequence))
+  {
+    if (finish_receiver (probe))
+      submit (probe, sequence);
+    return;
+  }
+  if (MEASURING == probe->phase && receive_marker_ack (probe, sequence))
   {
     uint64_t now;
     if (! clock_ns (probe, CLOCK_MONOTONIC, &now) || ! within_drain (probe, now - probe->started_ns))
       return;
-    if (NULL != probe->pace.task)
-      GNUNET_SCHEDULER_cancel (probe->pace.task);
-    probe->pace.task = NULL;
-    report_done (probe, now - probe->started_ns);
+    finish_offering (probe, now - probe->started_ns);
     return;
   }
   reject (probe, "received unexpected paced completion marker");
+}
+
+static bool
+check_pacing (void)
+{
+  struct Probe sender = { .warmup = 3, .operations = 9, .window = 4, .batch = 2,
+                          .floor = 3, .next = 7, .pace = { .offer_window_ns = 10, .offered = 9 } };
+  struct Probe receiver = sender;
+  for (uint32_t slot = 0; slot < sender.window; ++slot)
+    sender.flight[slot].pending = true;
+  if (WAIT_FOR_TRAFFIC != advance_sender (&sender, 10)
+      || ! receive_data (&receiver, 3) || ! receive_ack (&sender, 3)
+      || WAIT_FOR_TRAFFIC != advance_sender (&sender, 9)
+      || SEND_MARKER != advance_sender (&sender, 10)
+      || WAIT_FOR_TRAFFIC != advance_sender (&sender, 10))
+    return false;
+  const uint32_t marker = marker_sequence (&sender, sender.next);
+  if (! receive_data (&receiver, 6) || receive_data (&receiver, 6)
+      || receive_marker (&receiver, marker - 1) || receive_marker (&receiver, marker + 1)
+      || receive_marker (&receiver, UINT64_MAX) || ! receive_marker (&receiver, marker)
+      || receive_marker (&receiver, marker) || finish_receiver (&receiver)
+      || receive_data (&receiver, 7) || ! receive_data (&receiver, 5) || finish_receiver (&receiver)
+      || ! receive_data (&receiver, 4) || ! finish_receiver (&receiver) || finish_receiver (&receiver)
+      || ECHOING_FINAL_ACK != receiver.phase || marker_sequence (&receiver, receiver.floor) != marker)
+    return false;
+  if (receive_marker_ack (&sender, marker - 1) || ! receive_marker_ack (&sender, marker)
+      || receive_marker_ack (&sender, marker) || WAIT_FOR_TRAFFIC != advance_sender (&sender, 11)
+      || ! receive_ack (&sender, 6) || receive_ack (&sender, 6) || ! receive_ack (&sender, 5)
+      || WAIT_FOR_TRAFFIC != advance_sender (&sender, 12) || ! receive_ack (&sender, 4)
+      || REPORT_DONE != advance_sender (&sender, 13))
+    return false;
+  for (uint32_t count = 0; count <= sender.operations; ++count)
+  {
+    sender.pace.marker = NO_MARKER;
+    sender.floor = sender.next = sender.warmup + count;
+    receiver = sender;
+    const uint32_t end = marker_sequence (&sender, sender.next);
+    if (SEND_MARKER != advance_sender (&sender, 10) || ! receive_marker (&receiver, end)
+        || ! finish_receiver (&receiver) || WAIT_FOR_TRAFFIC != advance_sender (&sender, 11)
+        || ! receive_marker_ack (&sender, end) || REPORT_DONE != advance_sender (&sender, 12))
+      return false;
+  }
+  sender.batch = 1;
+  sender.pace.marker = NO_MARKER;
+  receiver = sender;
+  --sender.floor;
+  sender.flight[sender.floor % sender.window].pending = true;
+  const uint32_t base = data_limit (&sender);
+  return WAIT_FOR_TRAFFIC == advance_sender (&sender, 10) && receive_ack (&sender, sender.floor)
+         && SEND_MARKER == advance_sender (&sender, 11) && marker_sequence (&sender, sender.next) == base
+         && ! receive_marker (&receiver, base + 1) && receive_marker (&receiver, base);
 }
 
 static int
@@ -509,12 +679,12 @@ handle_message (void *cls, const struct Message *message)
   uint64_t wire_sequence;
   memcpy (&wire_sequence, message->sequence, sizeof(wire_sequence));
   const uint64_t sequence = GNUNET_ntohll (wire_sequence);
-  if (0 != probe->pace.rate && sequence == end_marker (probe))
+  if (0 != probe->pace.rate && sequence >= data_limit (probe))
   {
-    finish_paced (probe, message);
+    finish_paced (probe, message, sequence);
     return;
   }
-  if (sequence >= end_marker (probe))
+  if (sequence >= data_limit (probe))
   {
     reject (probe, "received a sequence outside the configured traffic run");
     return;
@@ -776,6 +946,14 @@ run (void *cls, char *const *args, const char *filename,
     return;
   }
   probe->initiator = 'a' == args[2][0];
+  probe->batch = 1;
+  const char *batch = getenv ("GNUNET_CORE_TRAFFIC_BATCH");
+  if (NULL != batch && ! parse_range (batch, 1, probe->window, &probe->batch))
+  {
+    reject (probe, "invalid CORE batch size");
+    return;
+  }
+  probe->diagnose = NULL != getenv ("GNUNET_CORE_TRAFFIC_DIAGNOSE");
   if (! unix_endpoint (cfg, "core") || (probe->initiator && ! unix_endpoint (cfg, "transport")))
   {
     reject (probe, "CORE and dialer TRANSPORT must select existing Unix sockets with TCP disabled");
@@ -810,6 +988,8 @@ run (void *cls, char *const *args, const char *filename,
 int
 main (int argc, char **argv)
 {
+  if (2 == argc && 0 == strcmp (argv[1], "--check-pacing"))
+    return check_pacing () ? EXIT_SUCCESS : EXIT_FAILURE;
   const struct GNUNET_GETOPT_CommandLineOption options[] = { GNUNET_GETOPT_OPTION_END };
   struct Probe probe = { .phase = STARTING, .result = EXIT_FAILURE };
   if (argc < 12 || 0 != strcmp ("-c", argv[1]) || '\0' == argv[2][0])

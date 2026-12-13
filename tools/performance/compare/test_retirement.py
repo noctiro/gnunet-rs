@@ -1,18 +1,20 @@
 """Exercise the narrow upstream shutdown boundary with real harness checks."""
 
+import os
 from pathlib import Path
+import socket
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 TOOLS = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(TOOLS / "reference"), str(TOOLS)]
 
 from daemon_compare.peerstore_contract import MONITOR_BLOCKER, MONITOR_EXIT, MONITOR_REVISION
 from daemon_compare.processes import Harness
-from retirement import Retirement
+from retirement import PerformanceHarness, Retirement
 
 
 class RetirementTests(unittest.TestCase):
@@ -26,6 +28,65 @@ class RetirementTests(unittest.TestCase):
                       "process": Mock(poll=Mock(return_value=None)), "err_path": self.stderr}
         self.harness = Harness(Path("out"), {})
         self.harness.finish = Mock(return_value=MONITOR_EXIT)
+
+    def test_support_monitor_lives_until_service_exit_and_requires_eof(self):
+        for extra in (b"", b"unexpected"):
+            client, server = socket.socketpair()
+            with (self.subTest(extra=extra), server, PerformanceHarness(Path("out"), {}) as harness,
+                  patch("retirement.connect", return_value=client),
+                  patch("retirement.peer_credentials", return_value=(self.actor["process"].pid, os.geteuid(), 0))):
+                server.sendall(b"\x00\x04\x03\x39")
+                harness.ready_peerstore(self.actor, Path("private.sock"))
+                self.assertEqual(len(server.recv(58)), 58)
+
+                def finish(owner):
+                    self.assertIs(owner, self.actor)
+                    self.assertNotEqual(client.fileno(), -1)
+                    server.sendall(extra)
+                    server.close()
+                    return 0
+
+                with patch.object(Harness, "finish", side_effect=finish):
+                    if extra:
+                        with self.assertRaisesRegex(ValueError, "monitor-eof"):
+                            harness.finish(self.actor)
+                    else:
+                        self.assertEqual(harness.finish(self.actor), 0)
+                self.assertEqual(client.fileno(), -1)
+
+    def test_early_monitor_eof_and_unexpected_data_cannot_pass_retirement(self):
+        for message in (b"", b"unexpected"):
+            client, server = socket.socketpair()
+            with (self.subTest(message=message), server, PerformanceHarness(Path("out"), {}) as harness,
+                  patch.object(Harness, "finish") as finish):
+                client.settimeout(2)
+                harness.monitors[self.actor["process"]] = client
+                server.sendall(message)
+                server.close()
+                with self.assertRaisesRegex(ValueError, "monitor-open-before-stop"):
+                    harness.finish(self.actor)
+                finish.assert_not_called()
+                self.assertEqual(client.gettimeout(), 2)
+                self.assertEqual(client.recv(32), message)
+            self.assertEqual(client.fileno(), -1)
+
+    def test_monitor_error_preserves_cleanup_ownership(self):
+        with PerformanceHarness(Path("out"), {}) as harness, patch.object(Harness, "finish") as finish:
+            stream = Mock(recv=Mock(side_effect=ConnectionResetError))
+            harness.monitors[self.actor["process"]] = stream
+            with self.assertRaises(ConnectionResetError):
+                harness.finish(self.actor)
+            finish.assert_not_called()
+            stream.settimeout.assert_called_once_with(stream.gettimeout.return_value)
+        stream.close.assert_called_once_with()
+
+    def test_monitor_is_released_after_failed_startup(self):
+        client, server = socket.socketpair()
+        with (server, patch("retirement.connect", return_value=client),
+              patch("retirement.peer_credentials", return_value=(0, os.geteuid(), 0)),
+              self.assertRaisesRegex(ValueError, "owns-listener"), PerformanceHarness(Path("out"), {}) as harness):
+            harness.ready_peerstore(self.actor, Path("private.sock"))
+        self.assertEqual(client.fileno(), -1)
 
     def test_only_the_owned_reference_actor_can_be_blocked_during_shutdown(self):
         shutdown = Retirement(self.harness, self.reference, [self.actor])

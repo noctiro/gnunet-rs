@@ -71,7 +71,11 @@ runs:
               pkg install -y gnupg
             fi
           else
-            pkg install -y python311
+            set -- python311
+            if [ "$GNUNET_FREEBSD_WORKLOAD" = native ]; then
+              set -- "$@" bash
+            fi
+            pkg install -y "$@"
             ln -sf /usr/local/bin/python3.11 /usr/local/bin/python3
           fi
           kldload -n netlink

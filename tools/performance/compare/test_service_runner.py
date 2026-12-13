@@ -248,7 +248,9 @@ class CadetLocal(unittest.TestCase):
             for side, primary in (("c", "/c/service"), ("rust", "/rust/cadet")):
                 with self.subTest(side=side):
                     harness = Mock(output=root)
-                    harness.start.side_effect = [{"process": object()} for _ in (*roles, primary)]
+                    helpers = [{"process": Mock(poll=Mock(return_value=None)), "row": {"name": role}}
+                               for role in (*roles, primary)]
+                    harness.start.side_effect = helpers
                     report = {"settings": {}}
                     preparation = run.Preparation(harness, actors, root, report, args.timeout, args.payload_bytes)
                     with (patch.object(profiles, "read_peer", return_value=(b"peer", b"1a" * 32)),
@@ -260,6 +262,8 @@ class CadetLocal(unittest.TestCase):
 
                     driver.assert_called_once_with(bytes([0x1a]) * 32, 32768)
                     fixture = root / f"0-{side}"
+                    harness.ready_peerstore.assert_called_once_with(helpers[2], fixture / "peerstore.sock")
+                    self.assertNotIn(helpers[2], [call.args[0] for call in harness.ready.call_args_list])
                     self.assertTrue(all(call.kwargs["cwd"] == fixture for call in harness.start.call_args_list))
                     driver.return_value.ready.assert_called_once()
                     self.assertEqual([call.args[1][0] for call in harness.start.call_args_list],

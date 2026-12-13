@@ -36,15 +36,20 @@ impl FileReader {
     }
     /// Fill an exact range while preserving the caller's original file cursor.
     /// Unexpected EOF, offset overflow and native errors remain failures.
-    pub fn read_exact_at(&self, mut output: &mut [u8], mut offset: u64) -> io::Result<()> {
+    pub fn read_exact_at(&self, output: &mut [u8], offset: u64) -> io::Result<()> {
+        self.read_exact_at_or(output, offset, || {
+            io::Error::new(io::ErrorKind::UnexpectedEof, "short original file range")
+        })
+    }
+    pub(super) fn read_exact_at_or(
+        &self,
+        mut output: &mut [u8],
+        mut offset: u64,
+        on_eof: impl FnOnce() -> io::Error,
+    ) -> io::Result<()> {
         while !output.is_empty() {
             match self.read_at(output, offset) {
-                Ok(0) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "short original file range",
-                    ));
-                }
+                Ok(0) => return Err(on_eof()),
                 Ok(n) => {
                     offset = offset
                         .checked_add(u64::try_from(n).map_err(|_| io::ErrorKind::InvalidInput)?)

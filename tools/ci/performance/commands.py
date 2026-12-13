@@ -12,18 +12,18 @@ from tempfile import TemporaryDirectory
 CI = Path(__file__).resolve().parent
 TOOLS = CI.parents[1]
 COMPARE = TOOLS / "performance/compare"
+sys.path.insert(0, str(COMPARE))
 PRIVATE_NETWORK = CI.parent / "reference/with-private-network.sh"
 
 
-def run(script, *options, network=None, system_python=False, stdout=None):
+def run(script, *options, network=None, system_python=False):
     python = "/usr/bin/python3" if system_python else sys.executable
     command = [python, "-B", script, *options]
     if network:
         command = ["sh", PRIVATE_NETWORK, network, *command]
     print(f"Running: {shlex.join(map(str, command))}", flush=True)
     try:
-        redirect = {"stdout": stdout} if stdout is not None else {}
-        return subprocess.run(command, check=False, **redirect).returncode == 0
+        return subprocess.run(command, check=False).returncode == 0
     except OSError as error:
         print(f"{script.name}: {error}", file=sys.stderr)
         return False

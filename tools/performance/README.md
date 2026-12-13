@@ -50,7 +50,9 @@ The [CLI](../ci/performance/cli_cases.py), [IPC](../ci/performance/local_ipc.py)
 and [FS](../ci/performance/fs_cases.py) runners build the required Rust apps.
 The NAMECACHE, DHT and CORE suites each use one temporary C driver. CORE
 shares its driver across TCP and UDP. Standalone comparisons build their own
-driver when no `--c-driver-build` is supplied.
+driver when no `--c-driver-build` is supplied. CORE driver builds run
+`--check-pacing` before publishing a successful receipt. Rebuild the driver
+if its receipt lacks a passing self-test; inspect `self-test.log` on failure.
 Use `--reference-options` on the selected runner to print its C build switches.
 For an individual profile in [compare/](compare/), use its `--help` and
 [build_actor.py](compare/build_actor.py) to capture optimized Rust receipts.
@@ -65,6 +67,32 @@ network namespace. Build C with `--with-peer-tcp` or `--with-peer-udp` and
 provide optimized receipts for Rust `gnunet-node` and `gnunet-hello`. For a
 mixed profile, compare receivers within the same sender group. The resource
 figures include both peers.
+
+CI uses `--cork bounded` for windowed comparisons. Both drivers give CORE the
+same public `CORK_ALLOWED` preference for all but the last message in each
+sequence group: up to four for TCP, two for UDP payloads up to 512 bytes,
+and never more than the window. Larger UDP payloads, QUIC and single-message
+latency trials stay uncorked. Warmup and measured sequences start separate
+groups. Every DATA still requires its own verified ACK. The setting permits
+batching, not a particular packet count; paced latency includes any delay
+waiting for a batch. Compare only runs with the same `core_batch` and
+`paced_completion` settings.
+Direct `peer.py` runs default to `--cork off` to reproduce unbatched traffic.
+
+For paced batches, `counted-flush-v1` sends the uncorked completion marker as
+soon as the offer period ends and a window slot is free. Its sequence encodes
+the actual DATA count, excluding warmup, rather than assuming every offer
+was sent. The receiver acknowledges the marker only after verifying every
+DATA, even if the marker arrives first. The sender waits for both the marker
+ACK and every DATA ACK. Unbatched runs send the marker after all DATA ACKs.
+
+`tcp-peers`, `udp-peers` and `all` also require a separate Rust-to-Rust
+`--check-rust-uncorked` run. It uses the full throughput payload, window,
+operation count and timeout once on each IP family. The `peer-TRANSPORT-rust-uncorked`
+reports verify progress and shutdown, not performance ratios. The runner
+enforces phase deadlines and process shutdown. CI checks the selected
+workload and verified traffic counts on both families. Only a planned
+functional check can pass without comparison metrics.
 
 Goodput counts acknowledged payload bytes. Check on-time completions,
 backpressure and offers missed by the driver before interpreting paced
@@ -82,6 +110,17 @@ On failure, inspect the trial's `pending_phase` in `result.json` and both
 sequence (`floor`), next sequence and pending ring slots with the receiver's
 first missing sequence and receive mask. A deadline is not a completed sample.
 
+For a separate diagnostic trial, repeat the same `peer.py` arguments with
+`--diagnose --trials 1` and a fresh output directory. Each driver's stderr
+reports submissions, local MQ handoffs and verified incoming DATA or ACKs.
+Handoff means the message can no longer be canceled locally, not that the
+remote application received it. The first two counts include the paced end
+marker when `marker_submitted=1`; verified counts exclude it. Diagnostics
+omit resource sampling and comparisons and cannot satisfy a strict summary.
+For [C sender queue stalls](../../IMPLEMENTATION_STATUS.md#transport-tcp-and-udp),
+check whether local handoffs stop while every handed-off DATA already has an
+ACK. Do not infer this cause from a timeout or a particular sequence number.
+
 ## Read the results
 
 For a Rust change, compare the original and modified builds on the same
@@ -98,6 +137,12 @@ To render results outside CI:
 python3 -B tools/performance/compare/summary.py --require-primary-metrics \
   target/performance/ecc/ecc-1 target/performance/ecc/ecc-1024
 ```
+
+Use `--require-results` to require successful comparisons. For peer reports,
+both strict options check the declared IP families against the endpoints,
+trial and deployment coverage, and cleanup. `--require-primary-metrics`
+also requires matched primary metrics. A failed family does not hide results
+from a successful one. Omit both options to display historical reports.
 
 - Compare within one runner and use paired Rust/C ratios. Inspect trial coverage
   and spread before drawing conclusions; CPU ratios may be unavailable below
@@ -120,13 +165,21 @@ python3 -B tools/performance/compare/summary.py --require-primary-metrics \
 - DHAT measures allocations and live heap under instrumentation. Use native
   trials for timing and compare heap peaks per process.
 
-The [v0.29.1 PEERSTORE blocker](../../IMPLEMENTATION_STATUS.md#pils-hello-and-peerstore) can affect
-local CADET support services and C peers in TCP/UDP trials. `blocked` requires
+Local CADET and C TCP/UDP peers check the supporting PEERSTORE by monitoring
+an unused namespace. The harness verifies the listener owner and initial sync,
+rejects an early EOF or unexpected data immediately before requesting the
+service stop, then requires EOF after the service exits.
+This exercises service-led shutdown, not the [v0.29.1 last-client disconnect
+case](../../IMPLEMENTATION_STATUS.md#pils-hello-and-peerstore). `blocked` requires
 verified inputs, a live reference service at retirement and a shutdown SIGSEGV
 without another native diagnostic. DHAT must identify `client_disconnect_cb`
 as the top frame. Other failures take precedence. A blocked deployment earns
 no shutdown time or paired comparison; independent cases still run.
 
+Read the failed, blocked and incomplete sections before the measurement
+tables. For peer failures, use the pairing, phase and trial directory to
+locate both drivers' logs. A failure takes precedence over a blocker in the
+same family; a verified successful sibling family retains its measurements.
 Both the runner and strict summary return nonzero for blocked or failed
 workloads. CI checks every planned report when any results are available.
 Strict summaries require matched primary metrics without setting a regression

@@ -441,13 +441,31 @@ impl Node {
             notices.clone(),
         );
         let supervise = lifecycle::supervise(phase, events, deadline, optional, stop, on_ready);
-        let communicators = async {
+        let services = lifecycle::join_drivers([
+            resolve,
+            cache,
+            sign,
+            transport,
+            nat,
+            core,
+            nse,
+            topology,
+            dht,
+            cadet,
+            setu,
+            Box::pin(discover),
+            Box::pin(vpn),
+            revocations,
+            resolve_names,
+            Box::pin(tcp),
+            Box::pin(udp),
+            Box::pin(raw_quic),
+            Box::pin(http3),
             #[cfg(unix)]
-            tokio::join!(biased; tcp, udp, raw_quic, http3, unix);
-            #[cfg(not(unix))]
-            tokio::join!(biased; tcp, udp, raw_quic, http3);
-        };
-        let (result, ..) = tokio::join!(biased; supervise, resolve, cache, sign, transport, nat, core, nse, topology, dht, cadet, setu, discover, vpn, revocations, resolve_names, communicators);
+            Box::pin(unix),
+        ])
+        .map_err(FailureCause::Runtime)?;
+        let (result, ()) = tokio::join!(biased; supervise, services);
         result
     }
 }
