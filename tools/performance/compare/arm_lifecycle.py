@@ -297,9 +297,9 @@ def main(argv):
         return run(arguments(argv))
     parser = argparse.ArgumentParser(description="Build optimized Rust ARM actors and record their provenance.")
     parser.add_argument("--output", type=Path, required=True, help="directory for actor build receipts")
-    parser.add_argument("--jobs", type=int, default=1)
+    parser.add_argument("--jobs", type=int)
     args = parser.parse_args(argv[1:])
-    if args.jobs < 1:
+    if args.jobs is not None and args.jobs < 1:
         parser.error("--jobs must be positive")
     try:
         build_actors(args.output, args.jobs)

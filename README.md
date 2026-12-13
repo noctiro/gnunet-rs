@@ -32,6 +32,10 @@ For platform SDKs, see [Android](platform/android/README.md),
 
 ## Development
 
+With [just](tools/README.md#task-runner) installed, run `just` to browse tasks
+or `just dev` to start a temporary loopback node. Try `just check` for source
+policies and `just test gnunet-block` for a single package.
+
 - [Architecture](ARCHITECTURE.md): ownership across [core libraries](crates/README.md) and [native adapters](adapters/README.md).
 - [Protocol contracts](spec/gnunet/README.md): compatibility policy and subsystem inventories.
 - [Testing](tests/README.md#verification-commands): local checks and [C comparisons](tests/README.md#official-c-comparisons).

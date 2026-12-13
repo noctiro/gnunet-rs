@@ -2,7 +2,7 @@
 import unittest
 
 from local_ipc import NAT_REPORTS, NATIVE_REPORTS
-from matrix import ARM_WORKLOADS, GNS_WORKLOADS, WORKLOADS, freebsd_matrix, matrix as host_matrix, portable_suites
+from matrix import ARM_WORKLOADS, GNS_WORKLOADS, WORKLOADS, freebsd_matrix, host_jobs, matrix as host_matrix, portable_suites
 from peer_cases import TRANSPORTS
 
 
@@ -30,6 +30,29 @@ def selections(workload):
 
 
 class Workloads(unittest.TestCase):
+    def test_local_jobs_are_the_host_subset_of_each_ci_selection(self):
+        for workload in WORKLOADS:
+            jobs = matrix(workload)["include"]
+            for host in NATIVE_HOSTS:
+                target = host["target"]
+                with self.subTest(workload=workload, target=target):
+                    selected = [job for job in jobs if job["target"] == target]
+                    if selected:
+                        self.assertEqual(host_jobs(workload, DESKTOP, target), selected)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "not supported"):
+                            host_jobs(workload, DESKTOP, target)
+
+    def test_freebsd_local_selection_does_not_repeat_suites_per_guest_release(self):
+        target = "x86_64-unknown-freebsd"
+        hosts = [{"system": "FreeBSD", "target": target, "release": release} for release in ("14.5", "15.1")]
+        desktop = {"include": [*NATIVE_HOSTS, *hosts]}
+        jobs = host_jobs("all", desktop, target)
+        self.assertEqual([job["suite"] for job in jobs], ["ipc", "fs", "cli"])
+        self.assertEqual([job["psutil"] for job in jobs], [True, True, False])
+        with self.assertRaisesRegex(ValueError, "not supported"):
+            host_jobs("tcp-paced", desktop, target)
+
     def test_darwin_build_and_ipc_budgets_do_not_extend_other_jobs(self):
         for job in matrix("all")["include"]:
             self.assertEqual(job["timeout_minutes"] - job["suite_minutes"], 15)

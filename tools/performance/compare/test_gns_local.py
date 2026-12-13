@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from gns_local import (
-    ACTORS, DELEGATED, LOCAL, RUST_TARGETS, TOOLS, arguments, build_actors, delegated_plan, labels, local_plan,
+    ACTORS, DELEGATED, LOCAL, RUST_TARGETS, TOOLS, arguments, delegated_plan, labels, local_plan, main,
     measure_clients,
 )
 
@@ -17,12 +17,14 @@ class GnsLocalTests(unittest.TestCase):
         for with_cli in (False, True):
             with (self.subTest(with_cli=with_cli), tempfile.TemporaryDirectory() as temporary,
                   patch("gns_local.build") as build):
-                build_actors(Path(temporary), 1, with_cli=with_cli)
+                flags = ["--with-cli", "--jobs", "2"] if with_cli else []
+                self.assertEqual(main(["build-actors", "--output", temporary, *flags]), 0)
                 calls = {entry.args[0].output.stem: (entry.args[0], entry.kwargs["manifest"])
                          for entry in build.call_args_list}
                 self.assertEqual(set(calls) - {"rust_client"}, set(ACTORS))
                 self.assertEqual("rust_client" in calls, with_cli)
                 for role, (options, manifest) in calls.items():
+                    self.assertEqual(options.jobs, 2 if with_cli else None)
                     self.assertTrue((TOOLS.parent / manifest).is_file())
                     self.assertEqual(options.bin, RUST_TARGETS[role].program)
                 self.assertIn("adapters/", calls["rust_helper"][1])

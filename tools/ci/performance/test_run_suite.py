@@ -1,8 +1,9 @@
 """Check that a failed measurement does not suppress independent comparisons."""
 
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
+import os
 from pathlib import Path
 from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
@@ -13,7 +14,7 @@ from unittest.mock import patch
 from dht_cases import compare as compare_dht
 from matrix import matrix
 from peer_cases import UNCORKED
-from run_suite import run_and_summarize, run_job
+from run_suite import main, run_and_summarize, run_job
 
 
 LINUX = {"system": "Linux", "machine": "x86_64", "name": "linux", "runner": "linux",
@@ -23,10 +24,103 @@ LINUX = {"system": "Linux", "machine": "x86_64", "name": "linux", "runner": "lin
 def arguments(workload, suite, *, hyperfine="/test/hyperfine"):
     [job] = [job for job in matrix(workload, {"include": [LINUX]})["include"] if job["suite"] == suite]
     return SimpleNamespace(job=job, workload=workload, output=Path("out"), reference=Path("c-build.json"),
-                           hyperfine=hyperfine, valgrind=None, jobs="2")
+                           hyperfine=hyperfine, valgrind=None, jobs=2)
+
+
+class WorkloadEntry(unittest.TestCase):
+    def test_invalid_jobs_rejected_before_planning_or_creating_output(self):
+        with TemporaryDirectory() as scratch, patch("run_suite.local_jobs") as plan:
+            output = Path(scratch) / "results"
+            for value in ("0", "-1", "bad"):
+                with self.subTest(value=value), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as error:
+                    main(["base32", "--jobs", value, "--reference", __file__, "--output", str(output)])
+                self.assertEqual(error.exception.code, 2)
+            plan.assert_not_called()
+            self.assertFalse(output.exists())
+
+    def test_no_jobs_override_leaves_cargo_settings_untouched(self):
+        job = arguments("base32", "cli").job
+        for inherited in (None, "4"):
+            with (self.subTest(inherited=inherited), TemporaryDirectory() as scratch, patch.dict(os.environ),
+                  patch("run_suite.local_jobs", return_value=[job]), patch("run_suite.record_host"),
+                  patch("commands.subprocess.run", return_value=CompletedProcess([], 1)) as run,
+                  redirect_stdout(StringIO())):
+                if inherited is None:
+                    os.environ.pop("CARGO_BUILD_JOBS", None)
+                else:
+                    os.environ["CARGO_BUILD_JOBS"] = inherited
+                self.assertEqual(main(["base32", "--reference", __file__, "--hyperfine", "timer",
+                                       "--output", str(Path(scratch) / "results")]), 1)
+                self.assertIsNone(run.call_args.kwargs.get("env"))
+                self.assertEqual(os.environ.get("CARGO_BUILD_JOBS"), inherited)
+
+    def test_plan_needs_no_receipt_and_creates_no_output(self):
+        job = arguments("tcp-paced", "peers").job
+        with (TemporaryDirectory() as scratch, patch("run_suite.local_jobs", return_value=[job]),
+              redirect_stdout(StringIO()) as text):
+            output = Path(scratch) / "unused"
+            self.assertEqual(main(["tcp-paced", "--plan", "--output", str(output)]), 0)
+            self.assertFalse(output.exists())
+            self.assertIn("--with-peer-tcp", text.getvalue())
+            self.assertIn(job["reports"], text.getvalue())
+
+    def test_local_all_isolates_results_and_continues_after_failure(self):
+        jobs = [arguments("all", name).job for name in ("cli", "peers")]
+        with (TemporaryDirectory() as scratch, patch("run_suite.local_jobs", return_value=jobs),
+              patch("run_suite.run_and_summarize", side_effect=[False, True]) as run,
+              patch.dict(os.environ, GNUNET_REFERENCE_BUILD=__file__), redirect_stdout(StringIO())):
+            output = Path(scratch) / "new results"
+            options = ["all", "--output", str(output), "--jobs", "3", "--hyperfine", "timer", "--valgrind", "heap"]
+            self.assertEqual(main(options), 1)
+            cli, peers = [call.args[0] for call in run.call_args_list]
+            self.assertEqual((cli.output, peers.output), (output / "cli", output / "peers"))
+            self.assertEqual((cli.jobs, peers.jobs), (3, 3))
+            self.assertEqual(cli.reference, Path(__file__))
+            self.assertEqual((cli.hyperfine, cli.valgrind), ("timer", None))
+            self.assertEqual((peers.hyperfine, peers.valgrind), (None, "heap"))
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                main(options)
+
+    def test_missing_reference_stops_before_build(self):
+        with (patch("run_suite.local_jobs", return_value=[arguments("base32", "cli").job]),
+              patch.dict(os.environ, GNUNET_REFERENCE_BUILD=""), redirect_stderr(StringIO()) as error,
+              self.assertRaises(SystemExit)):
+            main(["base32"])
+        self.assertIn("--reference", error.getvalue())
+
+    def test_explicit_ci_job_keeps_empty_tools_and_original_output(self):
+        job = arguments("ecc", "cli").job
+        with patch("run_suite.run_and_summarize", return_value=True) as run:
+            self.assertEqual(main(["--job", json.dumps(job), "--workload", "ecc", "--jobs", "2",
+                                   "--reference", "receipt", "--output", "ci results",
+                                   "--hyperfine", "", "--valgrind", ""]), 0)
+        args = run.call_args.args[0]
+        self.assertEqual((args.job, args.workload, args.output), (job, "ecc", Path("ci results")))
+        self.assertEqual(args.jobs, 2)
+        self.assertEqual((args.hyperfine, args.valgrind), ("", ""))
 
 
 class SuiteExecution(unittest.TestCase):
+    def test_job_limit_reaches_every_rust_builder_without_changing_parent(self):
+        builders = {
+            "cli": ["cli_cases.py"], "ipc": ["local_ipc.py", "build_actor.py"], "fs": ["fs_cases.py"],
+            "arm": ["arm_lifecycle.py"], "gns": ["gns_local.py"],
+            "dht": ["build_actor.py", "build_actor.py"], "peers": ["build_actor.py", "build_actor.py"],
+        }
+        for suite, expected in builders.items():
+            with (self.subTest(suite=suite), patch.dict(os.environ, CARGO_BUILD_JOBS="4"),
+                  patch("commands.shutil.which", return_value="/usr/bin/python3"), redirect_stdout(StringIO()),
+                  patch("commands.subprocess.run", return_value=CompletedProcess([], 0)) as run):
+                self.assertTrue(run_job(arguments("all", suite)))
+                self.assertEqual(os.environ["CARGO_BUILD_JOBS"], "4")
+                builds = []
+                for call in run.call_args_list:
+                    if (env := call.kwargs.get("env")) is not None:
+                        self.assertEqual(env["CARGO_BUILD_JOBS"], "2")
+                        self.assertNotIn("--jobs", call.args[0])
+                        builds.append(call.args[0][2].name)
+                self.assertEqual(builds, expected)
+
     def test_dht_cases_share_one_driver_and_continue_after_a_failed_case(self):
         codes = iter((0, 1, 0, 0, 0))
 

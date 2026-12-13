@@ -75,7 +75,8 @@ nix-build --no-out-link platform/linux/nixos/test.nix
 ```
 
 With an older Nixpkgs compiler, run `platform/linux/nixos/ci.nix` instead and
-pass `-I rust-overlay=/path/to/rust-overlay`. The
+pass `-I rust-overlay=/path/to/rust-overlay`. To reproduce CI from the checkout,
+run `just nixos` with Nix and `jq` on `PATH`. The
 [NixOS workflow](../../../.github/workflows/nixos.yml) uses the [pinned inputs](ci-inputs.json) and
 tests boot readiness, private Resolver IPC, directory permissions, process
 and socket cleanup, and identity across a service restart. The isolated VM

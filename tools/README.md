@@ -2,6 +2,38 @@
 
 Run these commands from the repository root.
 
+## Task runner
+
+Install `just` 1.52 or newer and a POSIX `sh` (Git Bash on Windows). Run `just`
+from any checkout directory for the menu. Paths are relative to the repository
+root. The optional runner uses the same Cargo, Python and platform commands as
+the component guides. CI uses these tasks after preparing the host tools.
+
+```sh
+just build                         # CLI and foreground node
+just release gnunet-node           # one optimized package
+just cli --help
+just run gnunet-hello-cli --help
+just test gnunet-block -- --list
+just verify runtime --log-dir target/ci/runtime
+```
+
+Use `just ref`, `just sdk` and `just ci` for grouped menus. Run
+`just desktop --help` for package qualification and `just perf --help` for
+[performance comparisons](performance/README.md#run-a-comparison).
+`just xtask` accepts any workspace task and its arguments. Set Cargo environment
+variables such as `CARGO_BUILD_JOBS=1` in the calling shell; recipes do not load
+`.env` files. `just clean` runs `cargo clean` after confirmation, including any
+saved reports in the Cargo target directory.
+
+`just dev` needs Python 3.11+ and, on Windows, PowerShell 7 (`pwsh`). It runs
+the debug node with private temporary state and IPC directories, ephemeral TCP
+and UDP ports on `127.0.0.1`, and no upstream DNS. Use the printed IPC directory
+while the node runs. Ctrl+C stops the node and removes its identity and data.
+On Unix, a terminal hangup (`SIGHUP`) or `SIGTERM` triggers the same cleanup.
+For persistent state or custom listeners, pass the
+[foreground node options](../apps/gnunet-node/README.md#run) to `just node`.
+
 ## Checks and tests
 
 Use the [test guide](../tests/README.md#verification-commands) to choose a verification profile.

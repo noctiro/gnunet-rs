@@ -55,11 +55,12 @@ jobs:
       artifact: ${{ steps.distribution.outputs.artifact-id }}
     steps:
       - *checkout
+      - uses: ./.github/actions/setup-just
       - name: Read the Apple SDK Rust targets
         id: targets
         shell: bash
         run: |
-          targets=$(sh platform/apple/build-sdk.sh --all-platforms --rust-targets)
+          targets=$(just sdk apple --all-platforms --rust-targets)
           printf 'targets=%s\n' "$(paste -sd, - <<< "$targets")" >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/setup-rust
         with:
@@ -70,7 +71,7 @@ jobs:
         env:
           ARCHIVE_NAME: ${{ needs.profiles.outputs.node-archive }}
         run: |
-          archive=$(sh platform/apple/build-sdk.sh --all-platforms --archive)
+          archive=$(just sdk apple --all-platforms --archive)
           test -s "$archive"
           test "${archive##*/}" = "$ARCHIVE_NAME"
           printf 'path=%s\n' "$archive" >> "$GITHUB_OUTPUT"
@@ -98,6 +99,7 @@ jobs:
       XCODE_SELECTION: ${{ matrix.xcode }}
     steps:
       - *checkout
+      - uses: ./.github/actions/setup-just
       - &select-xcode
         name: Select the Xcode toolchain
         shell: bash
@@ -125,7 +127,7 @@ jobs:
         run: |
           options=(--ci-profile "$CONSUMER_PROFILE" --output target/apple/consumer-ci)
           if [[ $RETAIN_REPLAY == true ]]; then options+=(--retain-replay); fi
-          bash tools/ci/sdk-consumers/apple/verify.sh "$SDK_ARCHIVE" "${options[@]}"
+          just sdk apple-consumer "$SDK_ARCHIVE" "${options[@]}"
       - &receipt-digest
         name: Record the consumer receipt digest
         if: inputs.retain-replay
@@ -177,12 +179,13 @@ jobs:
       GNS_PACKAGE: target/apple/consumer-ci/GNUnetGNSClient
     steps:
       - *checkout
+      - uses: ./.github/actions/setup-just
       - *select-xcode
       - *consumer-python
       - name: Package the standalone Swift GNS client
         shell: bash
         run: |
-          archive=$(sh platform/apple/build-sdk.sh --gns-client --archive)
+          archive=$(just sdk apple --gns-client --archive)
           test -s "$archive"
           test "${archive##*/}" = "$ARCHIVE_NAME"
           printf 'SDK_ARCHIVE=%s\n' "$archive" >> "$GITHUB_ENV"

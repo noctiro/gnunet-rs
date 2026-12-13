@@ -11,13 +11,11 @@ from pathlib import Path
 import platform
 import re
 import shlex
-import signal
 import socket
 import ssl
 import struct
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
 import time
 
 import foreground_evidence
@@ -26,13 +24,11 @@ import fs_publish_evidence
 import fs_tree_evidence
 import package_layout
 import resolver_evidence
+from node_process import PROCESS_FLAGS, WINDOWS, node_directory, private_directories, stop_foreground
 
 
-WINDOWS = os.name == "nt"
 EXE = ".exe" if WINDOWS else ""
 PROBE_CONFIG = Path(__file__).with_name("probe.conf")
-PROCESS_FLAGS = subprocess.CREATE_NEW_PROCESS_GROUP if WINDOWS else 0
-STOP_SIGNAL = signal.CTRL_BREAK_EVENT if WINDOWS else signal.SIGTERM
 LIBEXEC = Path(package_layout.LIBEXEC)
 STATISTIC = ("-s", "desktop-package", "-n", "restart", "-q")
 VALUE = "42"
@@ -43,30 +39,6 @@ RESOLVER_REQUEST = struct.Struct("!HHii4s")
 RESOLVER_RESPONSE = struct.Struct("!HH4s")
 RESOLVER_MAX_ANSWERS = 32
 RESOLVER_MAX_NAME = 253
-
-
-def private_directories(state, ipc):
-    for directory in (state, ipc):
-        directory.mkdir(mode=0o700)
-    if WINDOWS:
-        # Use the actual token SID: OWNER RIGHTS is not a qualified file owner.
-        env = {**os.environ, "GNUNET_PROBE_STATE": str(state), "GNUNET_PROBE_IPC": str(ipc)}
-        subprocess.run(
-            ["pwsh", "-NoProfile", "-NonInteractive", "-Command", """
-                $ErrorActionPreference = 'Stop'
-                $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
-                foreach ($path in $env:GNUNET_PROBE_STATE, $env:GNUNET_PROBE_IPC) {
-                    $acl = [Security.AccessControl.DirectorySecurity]::new()
-                    $acl.SetOwner($user)
-                    $acl.SetAccessRuleProtection($true, $false)
-                    $rule = [Security.AccessControl.FileSystemAccessRule]::new(
-                        $user, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')
-                    $acl.AddAccessRule($rule)
-                    Set-Acl -LiteralPath $path -AclObject $acl
-                }
-            """],
-            env=env, stdin=subprocess.DEVNULL, check=True, timeout=15,
-        )
 
 
 def ready_line(process, output):
@@ -383,18 +355,6 @@ def wait_for_arm(process, ipc):
             return
         time.sleep(0.05)
     raise RuntimeError("ARM did not bind its control and STATISTICS activation endpoints")
-
-
-def stop_foreground(process):
-    if process.poll() is not None:
-        return
-    try:
-        process.send_signal(STOP_SIGNAL)
-        process.wait(timeout=20)
-    finally:
-        if process.poll() is None:
-            process.kill()
-            process.wait(timeout=10)
 
 
 def verify_gns_uri(prefix, env, trace):
@@ -878,9 +838,7 @@ def exercise(prefix, logs):
             raise RuntimeError(f"missing staged file: {path}")
     with (logs / "gns-defaults.log").open("x", encoding="utf-8") as trace:
         verify_gns_defaults(prefix, trace)
-    # Unix socket paths must be short. macOS /tmp aliases the physical path.
-    temp_root = None if WINDOWS else ("/private/tmp" if sys.platform == "darwin" else "/tmp")
-    with TemporaryDirectory(prefix="gn-node-", dir=temp_root) as scratch:
+    with node_directory() as scratch:
         directory = Path(scratch).resolve(strict=True)
         observe_fs_publish_helper(fs_publish_helper, directory, logs / fs_publish_evidence.LOG,
                                   packaged_environment(prefix))

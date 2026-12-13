@@ -5,6 +5,12 @@
 Run from the repository root with the pinned toolchain. Choose the affected
 package or the smallest applicable verification group.
 
+With the [task runner](../tools/README.md#task-runner), use `just test PACKAGE`
+for one package and `just verify GROUP` for any group below. `just check` runs
+`source`, `just lint` runs `lint`, and `just test` without a package runs the
+full `test` group. `just fmt` formats the main workspace; `just verify format`
+checks all tracked workspaces without editing them.
+
 | Command | Scope |
 | --- | --- |
 | `cargo test -p PACKAGE --locked` | One package |

@@ -38,6 +38,7 @@ jobs:
         id: checkout
         with:
           persist-credentials: false
+      - uses: ./.github/actions/setup-just
       - name: Check workflow syntax and expressions
         timeout-minutes: 5
         run: |
@@ -53,7 +54,7 @@ jobs:
       - name: Check workspace lockfiles and prepare offline policy inputs
         id: lockfiles
         if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
-        run: sh tools/ci/cargo-locks.sh fetch
+        run: just locks fetch
       - name: Save Cargo inputs for Linux x64
         if: ${{ !cancelled() && steps.lockfiles.outcome == 'success' && steps.rust.outputs.cache-save-key != '' }}
         continue-on-error: true
@@ -63,7 +64,7 @@ jobs:
           key: ${{ steps.rust.outputs.cache-save-key }}
       - name: Check repository source policies
         if: ${{ !cancelled() && steps.lockfiles.outcome == 'success' }}
-        run: cargo xtask verify source --log-dir target/ci/source
+        run: just check --log-dir target/ci/source
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
@@ -89,12 +90,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/setup-just
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
       - name: Set up the pinned Cargo for manifest comparison
         run: sh tools/ci/setup-rust.sh
-      - run: env -u PYTHONOPTIMIZE python3 -B tools/check_tools.py
+      - run: env -u PYTHONOPTIMIZE just tools
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
@@ -118,6 +120,8 @@ jobs:
         id: checkout
         with:
           persist-credentials: false
+      - uses: ./.github/actions/setup-just
+        if: matrix.system != 'FreeBSD'
       - uses: ./.github/actions/setup-rust
         if: matrix.system != 'FreeBSD'
         id: rust
@@ -155,11 +159,12 @@ jobs:
       - name: Check Windows desktop packaging and Cargo tools
         if: matrix.system == 'Windows'
         timeout-minutes: 5
-        run: python -B tools/check_tools.py --group desktop
+        shell: bash
+        run: just tools --group desktop
       - name: Check Apple DNS Proxy routes and configuration
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && matrix.system == 'Darwin' }}
         timeout-minutes: 5
-        run: sh tests/native-fixtures/apple-dns/check.sh
+        run: just ci apple-dns
       - name: Check native feature profiles, Clippy and rustdoc
         id: native-checks
         if: ${{ !cancelled() && steps.native-settings.outcome == 'success' }}
@@ -167,14 +172,15 @@ jobs:
         shell: bash
         run: |
           status=0
-          cargo xtask verify native-checks --log-dir target/ci/native || status=$?
+          just verify native-checks --log-dir target/ci/native || status=$?
           echo 'finished=true' >> "$GITHUB_OUTPUT"
           exit "$status"
       - name: Run native workspace tests
         id: native-tests
         if: ${{ !cancelled() && steps.native-checks.outputs.finished == 'true' }}
         timeout-minutes: 80
-        run: cargo xtask verify test --log-dir target/ci/native
+        shell: bash
+        run: just verify test --log-dir target/ci/native
       - name: Save Cargo inputs outside the Linux x64 source job
         if: >-
           ${{ !cancelled() && steps.rust.outputs.cache-save-key != ''
@@ -212,12 +218,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/setup-just
       - uses: ./.github/actions/setup-rust
         with:
           verification: 'true'
       - name: Install the embedded verification targets
         run: xargs rustup target add -- < tests/embedded/targets.txt
-      - run: cargo xtask verify embedded --log-dir target/ci/embedded
+      - run: just verify embedded --log-dir target/ci/embedded
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
@@ -249,12 +256,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/setup-just
       - uses: ./.github/actions/setup-rust
       - name: Exercise storage and transaction settlement
         timeout-minutes: 20
         env:
           GNUNET_TEST_POSTGRES_DSN: postgres://gnunet_test:gnunet-test@127.0.0.1:${{ job.services.store.ports['5432'] }}/gnunet_storage_test?sslmode=disable
-        run: cargo xtask verify postgres --log-dir target/ci/postgres
+        run: just verify postgres --log-dir target/ci/postgres
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:

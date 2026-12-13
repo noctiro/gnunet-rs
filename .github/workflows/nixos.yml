@@ -26,23 +26,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/setup-just
       - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
         with:
           set_as_trusted_user: false
       - name: Build the installed package and run its service test
         shell: bash
         timeout-minutes: 135
-        run: |
-          nixpkgs=$(jq -er '.nixpkgs | select(test("^[0-9a-f]{40}$"))' platform/linux/nixos/ci-inputs.json)
-          overlay=$(jq -er '."rust-overlay" | select(test("^[0-9a-f]{40}$"))' platform/linux/nixos/ci-inputs.json)
-          actual_system=$(nix-instantiate --eval --json --expr builtins.currentSystem | jq -er .)
-          if [[ $actual_system != "$NIXOS_SYSTEM" ]]; then
-            printf 'Expected native Nix system %s, got %s\n' "$NIXOS_SYSTEM" "$actual_system" >&2
-            exit 1
-          fi
-          printf 'nixpkgs=%s\nrust-overlay=%s\n' "$nixpkgs" "$overlay"
-          nix --version
-          nix-build --no-out-link --max-jobs 1 --cores 2 \
-            -I "nixpkgs=https://github.com/NixOS/nixpkgs/archive/$nixpkgs.tar.gz" \
-            -I "rust-overlay=https://github.com/oxalica/rust-overlay/archive/$overlay.tar.gz" \
-            platform/linux/nixos/ci.nix
+        run: just nixos

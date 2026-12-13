@@ -60,7 +60,7 @@ runs:
           GNUNET_FREEBSD_PERFORMANCE_PSUTIL GNUNET_FREEBSD_COMPARE_PUBLISHED
         prepare: |
           set -eu
-          pkg install -y ca_root_nss git rustup-init
+          pkg install -y ca_root_nss git just rustup-init
           if [ "$GNUNET_FREEBSD_WORKLOAD" = performance ] || [ "$GNUNET_FREEBSD_WORKLOAD" = native-reference ]; then
             pkg install -y python3 curl gettext-tools gmake gmp gnutls libgcrypt libidn2 libltdl libunistring meson ninja pkgconf sqlite3
             if [ "${GNUNET_FREEBSD_PERFORMANCE_PSUTIL:-}" = true ]; then

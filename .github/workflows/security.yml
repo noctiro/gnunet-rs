@@ -38,6 +38,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/setup-just
       - name: Prepare the fixed RustSec scanner
         run: |
           asset="cargo-audit-x86_64-unknown-linux-gnu-v$CARGO_AUDIT_VERSION"
@@ -51,4 +52,4 @@ jobs:
         run: |
           database="$RUNNER_TEMP/advisory-db"
           git clone --depth 1 https://github.com/RustSec/advisory-db "$database"
-          sh tools/ci/cargo-locks.sh audit "$database"
+          just locks audit "$database"

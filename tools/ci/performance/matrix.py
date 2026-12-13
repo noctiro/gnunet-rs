@@ -137,6 +137,16 @@ def matrix(workload, desktop_matrix):
     return {"include": jobs}
 
 
+def host_jobs(workload, desktop, target):
+    if any(host["system"] == "FreeBSD" and host["target"] == target for host in desktop["include"]):
+        jobs = [plan.job() | {"psutil": "psutil" in plan.tools} for plan in portable_suites(workload)]
+    else:
+        jobs = [job for job in matrix(workload, desktop)["include"] if job["target"] == target]
+    if not jobs:
+        raise ValueError(f"{workload} is not supported on {target}")
+    return jobs
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("workload", choices=WORKLOADS)

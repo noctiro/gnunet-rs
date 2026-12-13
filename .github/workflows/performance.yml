@@ -114,6 +114,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/setup-just
       - uses: ./.github/actions/setup-rust
         with:
           host: ${{ matrix.target }}
@@ -137,7 +138,7 @@ jobs:
           output: ${{ runner.temp }}/reference-deps
           jobs: ${{ env.CARGO_BUILD_JOBS }}
       - name: Fetch the pinned official source
-        run: python3 -B tools/reference/checkout.py --submodules "$RUNNER_TEMP/gnunet-c"
+        run: just ref checkout --submodules "$RUNNER_TEMP/gnunet-c"
       - name: Build the official C baseline
         id: reference
         uses: ./.github/actions/build-daemon-reference
@@ -168,7 +169,7 @@ jobs:
           HYPERFINE: ${{ steps.hyperfine.outcome == 'success' && format('{0}/hyperfine/bin/hyperfine', runner.temp) || '' }}
           VALGRIND: ${{ steps.valgrind.outcome == 'success' && '/usr/bin/valgrind' || '' }}
         run: |
-          python3 -B tools/ci/performance/run_suite.py --job "$PERFORMANCE_JOB" --workload "$WORKLOAD" \
+          just perf --job "$PERFORMANCE_JOB" --workload "$WORKLOAD" \
             --reference "$C_REFERENCE_RECEIPT" --output target/performance --jobs "$CARGO_BUILD_JOBS" \
             --hyperfine "$HYPERFINE" --valgrind "$VALGRIND"
       - name: Summarize measurements

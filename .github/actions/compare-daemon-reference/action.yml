@@ -44,7 +44,7 @@ runs:
         if [[ -n $RUST_STATISTICS_WATCH_BUILD ]]; then
           options+=(--rust-statistics-watch-build "$RUST_STATISTICS_WATCH_BUILD")
         fi
-        python3 -B tools/ci/reference/daemon_suite.py compare --campaign --origin "$REFERENCE_ORIGIN" \
+        just ref suite compare --campaign --origin "$REFERENCE_ORIGIN" \
           --reference "$REFERENCE_BUILD" --build-logs "$BUILD_LOGS" \
           --rust-statistics "$RUST_STATISTICS" --rust-statistics-client "$RUST_STATISTICS_CLIENT" \
           --output "$COMPARISONS" "${options[@]}"

@@ -28,11 +28,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/setup-just
       - name: Read the OpenHarmony Rust targets
         id: targets
         shell: bash
         run: |
-          targets=$(sh platform/openharmony/build-sdk.sh --rust-targets)
+          targets=$(just sdk openharmony --rust-targets)
           printf 'targets=%s\n' "$(paste -sd, - <<< "$targets")" >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/setup-rust
         with:
@@ -48,7 +49,7 @@ jobs:
         env:
           OHOS_NATIVE: ${{ steps.release.outputs.home }}/${{ steps.release.outputs.api }}/native
         run: |
-          package=$(sh platform/openharmony/build-sdk.sh --check-image-products)
+          package=$(just sdk openharmony --check-image-products)
           # The app needs the packaged shared libraries, not the Rust build cache.
           rm -rf -- target/openharmony/build
           printf 'path=%s\n' "$package" >> "$GITHUB_OUTPUT"
@@ -65,7 +66,7 @@ jobs:
         run: |
           qualify=()
           if [[ $RETAIN_REPLAY == true ]]; then qualify=(--qualify); fi
-          hap=$(python3 -B tools/ci/sdk-consumers/openharmony/verify_consumer.py \
+          hap=$(just sdk openharmony-consumer \
             "$SOURCE_HAR" --sdk-home "$OHOS_BASE_SDK_HOME" "${qualify[@]}")
           if [[ $RETAIN_REPLAY != true ]]; then exit 0; fi
           directory=${hap%/*}

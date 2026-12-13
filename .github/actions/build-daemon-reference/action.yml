@@ -58,7 +58,7 @@ runs:
         read -r -a options <<< "$REFERENCE_OPTIONS"
         root="$RUNNER_TEMP/gnunet-c-daemons/$REFERENCE_ORIGIN/$REFERENCE_SCOPE"
         status=0
-        result=$(python3 -B tools/reference/build_reference.py "$source_flag" "$REFERENCE_SOURCE" "${options[@]}" \
+        result=$(just ref build "$source_flag" "$REFERENCE_SOURCE" "${options[@]}" \
           --build-type "$REFERENCE_BUILD_TYPE" \
           --output "$root/result" --prefix "$root/prefix" \
           --deps-prefix "$REFERENCE_DEPENDENCIES/prefix" \

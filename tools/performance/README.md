@@ -37,14 +37,31 @@ Use Python 3.11 or later, a short resolved `TMPDIR` for Unix socket paths
 produced with `--build-type release`. FreeBSD service measurements also need
 `psutil`. Use a fresh output directory under `target/` per run.
 
-For example, add `--with-ecc` when building the C reference, then run both ECC
-batch sizes with Hyperfine 2.x:
+Use `just perf` (or `python3 -B tools/ci/performance/run_suite.py` without the
+[task runner](../README.md#task-runner)) to select the same suites as CI for
+the native Rust host. `--plan` prints C build switches, measurement tools
+and expected reports without building or running anything. For example, build
+the C reference with `--with-ecc` and install Hyperfine 2.x for both ECC sizes:
 
 ```sh
-python3 -B tools/ci/performance/cli_cases.py --workload ecc \
-  --reference /path/to/c-build/build-result.json \
-  --hyperfine "$(command -v hyperfine)" --output target/performance/ecc
+just perf ecc --plan
+just perf ecc --reference /path/to/c-build/build-result.json --output target/performance/ecc
 ```
+
+Set `GNUNET_REFERENCE_BUILD` to reuse a receipt across commands. `--reference`
+overrides it. The runner builds the Rust programs and finds required tools on
+`PATH` unless you pass `--hyperfine` or `--valgrind`. Without `--output`, each
+run gets a new directory under `target/performance/`. `just perf all` runs the
+host's suites sequentially with separate output directories and summaries;
+the C build must cover all switches from `just perf all --plan`.
+
+Rust builds inherit Cargo's parallelism settings, including `CARGO_BUILD_JOBS`.
+Pass `--jobs N` with a positive integer to override them for every Rust build in
+this run. This does not change how many measurements run at once.
+
+Linux private-network cases require `sudo -n` permission for the repository's
+`unshare` invocation, system Python 3, `ip` and `setpriv`. Run as an ordinary
+user, not as root. On NixOS install these tools in the system profile.
 
 The [CLI](../ci/performance/cli_cases.py), [IPC](../ci/performance/local_ipc.py)
 and [FS](../ci/performance/fs_cases.py) runners build the required Rust apps.
@@ -134,7 +151,7 @@ in tests and investigate timing trends on an idle host.
 To render results outside CI:
 
 ```sh
-python3 -B tools/performance/compare/summary.py --require-primary-metrics \
+just perf-summary --require-primary-metrics \
   target/performance/ecc/ecc-1 target/performance/ecc/ecc-1024
 ```
 

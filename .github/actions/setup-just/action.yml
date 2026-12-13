@@ -1,0 +1,8 @@
+name: Repository task runner
+description: Install the same just release for all hosted project tasks
+runs:
+  using: composite
+  steps:
+    - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+      with:
+        just-version: '1.59.0'

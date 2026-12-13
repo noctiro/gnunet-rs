@@ -39,11 +39,11 @@ class ArmLifecycleTests(unittest.TestCase):
 
     def test_build_binds_the_helper_to_its_own_package(self):
         with tempfile.TemporaryDirectory() as temporary, patch.object(comparison, "build") as build:
-            root = Path(temporary)
-            comparison.build_actors(root, 2)
+            self.assertEqual(comparison.main(["build-actors", "--output", temporary]), 0)
             actors = {call.args[0].output.stem: (call.args[0], call.kwargs["manifest"])
                       for call in build.call_args_list}
             self.assertEqual(set(actors), set(RUST_TARGETS))
+            self.assertTrue(all(options.jobs is None for options, _ in actors.values()))
             self.assertEqual(actors["rust_helper"][1], "adapters/arm-client-std/Cargo.toml")
             self.assertEqual(actors["rust_helper"][0].bin, "gnunet-arm-spawn-helper")
 

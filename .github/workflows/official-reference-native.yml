@@ -33,6 +33,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/setup-just
+        if: matrix.system != 'FreeBSD'
       - uses: ./.github/actions/setup-rust
         if: matrix.system == 'Darwin'
         with:
@@ -58,7 +60,7 @@ jobs:
         run: |
           origins=()
           if [[ $REQUIRE_RELEASE == true ]]; then origins+=(--include-published); fi
-          python3 -B tools/ci/reference/native_daemons.py --output "$NATIVE_REFERENCE_RESULTS" \
+          just ref native --output "$NATIVE_REFERENCE_RESULTS" \
             --host "$RUST_HOST" --jobs 1 "${origins[@]}"
       - uses: ./.github/actions/freebsd-vm
         if: matrix.system == 'FreeBSD'
