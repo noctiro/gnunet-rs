@@ -1,5 +1,5 @@
 use crate::{Control, Epoch, Error, Operation, ipc};
-use gnunet_service_runtime::framing::{Accounting, Budget, Limits as Framing, OwnedFrame};
+use gnunet_service_runtime::framing::{Limits as Framing, OwnedFrame};
 use gnunet_types::Error as Fault;
 use std::{fmt, io, time::Duration};
 pub(crate) const MAX_LABEL_BYTES: usize = 255;
@@ -68,16 +68,7 @@ impl Limits {
         self.framing().validate()
     }
     pub(crate) fn framing(self) -> Framing {
-        Framing {
-            frame_bytes: self.frame_bytes,
-            ordinary: Budget {
-                frames: 1,
-                bytes: self.frame_bytes,
-            },
-            reserved: Budget::default(),
-            accounting: Accounting::Retained,
-            io_slice_bytes: self.io_slice_bytes,
-        }
+        Framing::single_frame(self.frame_bytes, self.io_slice_bytes)
     }
 }
 /// Original active official operation; there is no standalone TX_CONTROL RPC.

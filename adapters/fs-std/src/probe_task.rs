@@ -86,7 +86,7 @@ impl Manifest {
         }
     }
     fn validate(&self) -> Result<(), Cause> {
-        if self.uri.len() > 4096
+        if self.uri.len() > codec::MAX_URI
             || self.max_attempts == 0
             || self.max_trials == 0
             || self.max_trials > i32::MAX as u32
@@ -608,7 +608,7 @@ impl Task {
                 return Err(ProtocolError::InvalidInput.into());
             }
             let bytes = uri.encoded_len()?;
-            if bytes > 4096 {
+            if bytes > codec::MAX_URI {
                 return Err(ProtocolError::TooLarge.into());
             }
             let mut raw = Vec::new();
@@ -895,11 +895,7 @@ impl Task {
             return Err(ProtocolError::Deadline.into());
         }
         let mut node = Layout::new(self.manifest.content()?.size).leaf(leaf)?;
-        let mut terminal_bound = 512usize
-            + 4096
-            + gnunet_wire::official::fs::CLIENT_PUT_PREFIX
-            + BLOCK_BYTES
-            + TAG_BYTES;
+        let mut terminal_bound = codec::TERMINAL_BASE;
         loop {
             terminal_bound = terminal_bound
                 .checked_add(
@@ -1176,10 +1172,9 @@ fn validate_terminal(
             let range = Layout::new(content.size).leaf(a.leaf)?.range();
             range.end - range.start
         }
-        || terminal.frames.len() > 8
-        || terminal.last_response.len()
-            > gnunet_wire::official::fs::CLIENT_PUT_PREFIX + BLOCK_BYTES + TAG_BYTES
-        || terminal.diagnostic.len() > 4096
+        || terminal.frames.len() > codec::MAX_FRAMES
+        || terminal.last_response.len() > codec::MAX_FRAME
+        || terminal.diagnostic.len() > codec::MAX_DIAGNOSTIC
         || o.queries_written < o.progress.blocks
         || terminal.transport_loss && !matches!(o.kind, Kind::Inconclusive | Kind::SetupDeadline)
     {

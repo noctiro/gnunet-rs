@@ -2,7 +2,7 @@
 
 use time::OffsetDateTime;
 
-use super::super::{Dimensions, IMAGE_ORIENTATION, ORIENTATION_LABELS};
+use super::super::{Dimensions, IMAGE_ORIENTATION, ORIENTATION_LABELS, split_nul};
 use super::Order;
 
 pub(super) fn geometry<E>(
@@ -38,13 +38,12 @@ pub(super) fn make_model<E>(
     limit: usize,
     emit: &mut impl FnMut(u32, &[u8]) -> Result<(), E>,
 ) -> Result<(), E> {
-    let Some(make_end) = bytes.iter().position(|&byte| byte == 0) else {
+    let Some((make, tail)) = split_nul(bytes) else {
         return Ok(());
     };
-    text(&bytes[..make_end], 95, limit, emit)?;
-    let model = &bytes[make_end + 1..];
-    if let Some(model_end) = model.iter().position(|&byte| byte == 0) {
-        text(&model[..model_end], 96, limit, emit)?;
+    text(make, 95, limit, emit)?;
+    if let Some((model, _)) = split_nul(tail) {
+        text(model, 96, limit, emit)?;
     }
     Ok(())
 }

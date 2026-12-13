@@ -1,12 +1,12 @@
-//! Fixed slot/index/work metadata; borrowed reads allocate nothing. Quota victims
-//! are selected in one bounded sorted batch, not repeatedly scanning/removing
-//! payloads. All fallible admission work precedes actual eviction or replacement.
+//! Stable slots and bounded indexes. The key directory's unused suffix holds free slots.
+mod eviction;
 use crate::{
     ANY, AbsoluteTime, Block, Cache, Evicted, EvictionReason, Key, Limits, PathElement, PutKind,
     PutOutcome, Stats, Storage,
 };
 use alloc::vec::Vec;
-use core::{cmp::Ordering, iter::FusedIterator, mem};
+use core::{cmp::Ordering, iter::FusedIterator, mem, ops::Range};
+use eviction::EvictionOrder;
 use gnunet_types::Error;
 struct Slot {
     live: bool,
@@ -21,20 +21,6 @@ struct Slot {
     path: Vec<PathElement>,
 }
 impl Slot {
-    fn empty() -> Self {
-        Self {
-            live: false,
-            key: [0; 64],
-            expiration: AbsoluteTime::UNIX_EPOCH,
-            truncation_peer: [0; 32],
-            kind: 0,
-            options: 0,
-            distance: 0,
-            serial: 0,
-            data: Vec::new(),
-            path: Vec::new(),
-        }
-    }
     fn block(&self) -> Block<'_> {
         Block {
             key: self.key,
@@ -56,13 +42,6 @@ fn compare(a: &Slot, b: &Slot) -> Ordering {
         .then_with(|| b.expiration.cmp(&a.expiration))
         .then_with(|| a.serial.cmp(&b.serial))
 }
-fn priority(slot: &Slot, now: AbsoluteTime) -> (u8, u32, AbsoluteTime, u64) {
-    if slot.expiration < now {
-        (0, 0, slot.expiration, slot.serial)
-    } else {
-        (1, slot.distance, slot.expiration, slot.serial)
-    }
-}
 fn reserve<T>(n: usize) -> Result<Vec<T>, Error> {
     let mut values = Vec::new();
     values.try_reserve_exact(n).map_err(|_| Error::Capacity)?;
@@ -80,8 +59,7 @@ pub struct Memory {
     limits: Limits,
     slots: Vec<Slot>,
     by_key: Vec<usize>,
-    free: Vec<usize>,
-    work: Vec<usize>,
+    eviction: EvictionOrder,
     stats: Stats,
     next: u64,
 }
@@ -100,23 +78,16 @@ impl Memory {
         if estimate > limits.bytes {
             return Err(Error::InvalidInput);
         }
-        let mut slots = reserve(limits.entries)?;
-        slots.resize_with(limits.entries, Slot::empty);
-        let by_key: Vec<usize> = reserve(limits.entries)?;
-        let mut free = reserve(limits.entries)?;
-        free.extend((0..limits.entries).rev());
-        let work: Vec<usize> = reserve(limits.entries)?;
+        let slots = reserve(limits.entries)?;
+        let by_key = reserve(limits.entries)?;
+        let eviction = EvictionOrder::new(limits.entries)?;
         let metadata = slots
             .capacity()
             .checked_mul(mem::size_of::<Slot>())
-            .and_then(|n| {
-                by_key
-                    .capacity()
-                    .checked_add(free.capacity())
-                    .and_then(|v| v.checked_add(work.capacity()))
-                    .and_then(|v| v.checked_mul(mem::size_of::<usize>()))
-                    .and_then(|v| n.checked_add(v))
+            .and_then(|bytes| {
+                bytes.checked_add(by_key.capacity().checked_mul(mem::size_of::<usize>())?)
             })
+            .and_then(|bytes| bytes.checked_add(eviction.bytes()?))
             .ok_or(Error::Overflow)?;
         if metadata > limits.bytes {
             return Err(Error::Capacity);
@@ -125,8 +96,7 @@ impl Memory {
             limits,
             slots,
             by_key,
-            free,
-            work,
+            eviction,
             stats: Stats {
                 metadata_bytes: metadata,
                 ..Stats::default()
@@ -134,10 +104,22 @@ impl Memory {
             next: 1,
         })
     }
-    fn range(&self, key: Key) -> (usize, usize) {
-        let begin = self.by_key.partition_point(|i| self.slots[*i].key < key);
-        let end = self.by_key.partition_point(|i| self.slots[*i].key <= key);
-        (begin, end)
+    fn keys(&self) -> &[usize] {
+        &self.by_key[..self.stats.entries]
+    }
+    fn range(&self, key: &Key) -> Range<usize> {
+        let keys = self.keys();
+        let begin = keys.partition_point(|&index| self.slots[index].key < *key);
+        let tail = &keys[begin..];
+        let count = match tail {
+            [] => 0,
+            [first, ..] if self.slots[*first].key != *key => 0,
+            [_, second, ..] if self.slots[*second].key == *key => {
+                tail.partition_point(|&index| self.slots[index].key == *key)
+            }
+            _ => 1,
+        };
+        begin..begin + count
     }
     fn remove(&mut self, index: usize, now: AbsoluteTime, record: bool) -> Evicted {
         let slot = &mut self.slots[index];
@@ -158,7 +140,6 @@ impl Memory {
         slot.data = Vec::new();
         slot.path = Vec::new();
         slot.live = false;
-        self.free.push(index);
         self.stats.entries -= 1;
         if record {
             match reason {
@@ -170,36 +151,133 @@ impl Memory {
         }
         removed
     }
-    fn reindex(&mut self) {
-        let slots = &self.slots;
-        self.by_key.retain(|i| slots[*i].live);
-    }
-    fn index_insert(&mut self, index: usize) {
+    fn position(&self, index: usize) -> usize {
         let slot = &self.slots[index];
-        let at = self
-            .by_key
-            .partition_point(|other| compare(&self.slots[*other], slot) == Ordering::Less);
-        self.by_key.insert(at, index);
+        self.keys()
+            .partition_point(|&other| compare(&self.slots[other], slot) == Ordering::Less)
     }
-    fn matches(
-        &self,
-        start: usize,
-        total: usize,
-        circular: bool,
-        kind: u32,
-        limit: usize,
+    fn remove_one(&mut self, index: usize, now: AbsoluteTime) -> Evicted {
+        let position = self.position(index);
+        self.by_key[position..self.stats.entries].rotate_left(1);
+        let removed = self.remove(index, now, true);
+        self.eviction.update(&self.slots, index);
+        removed
+    }
+    fn remove_matching(
+        &mut self,
         now: AbsoluteTime,
-    ) -> Matches<'_> {
-        Matches {
-            store: self,
-            cursor: start,
-            scanned: 0,
-            total,
-            circular,
-            kind,
-            remaining: limit,
-            now,
+        matches: impl Fn(usize, &Slot) -> bool,
+    ) -> usize {
+        let original = self.stats.entries;
+        let mut kept = 0;
+        for position in 0..original {
+            let index = self.by_key[position];
+            if matches(index, &self.slots[index]) {
+                self.remove(index, now, true);
+            } else {
+                if kept != position {
+                    self.by_key.swap(kept, position);
+                }
+                kept += 1;
+            }
         }
+        if kept != 0 && original != kept {
+            self.eviction
+                .removed(&self.slots, &self.by_key[kept..original]);
+        }
+        original - kept
+    }
+    fn admit(
+        &mut self,
+        protected: Option<usize>,
+        cost: usize,
+        now: AbsoluteTime,
+    ) -> Result<usize, Error> {
+        if cost > self.limits.bytes - self.stats.metadata_bytes {
+            return Err(Error::TooLarge);
+        }
+        let previous = protected.map_or(0, |index| self.slots[index].cost());
+        let after = (self.stats.accounted_bytes() - previous)
+            .checked_add(cost)
+            .ok_or(Error::Overflow)?;
+        if after <= self.limits.bytes
+            && (protected.is_some() || self.stats.entries < self.limits.entries)
+        {
+            return Ok(0);
+        }
+        let required = after.saturating_sub(self.limits.bytes);
+        let first = self
+            .eviction
+            .first(&self.slots, now)
+            .ok_or(Error::Capacity)?;
+        if Some(first) != protected && self.slots[first].cost() >= required {
+            self.remove_one(first, now);
+            return Ok(1);
+        }
+        let cutoff = self.eviction.cutoff(
+            &self.slots,
+            &self.by_key[..self.stats.entries],
+            protected,
+            required,
+            now,
+        )?;
+        Ok(self.remove_matching(now, |index, slot| {
+            Some(index) != protected && eviction::priority(slot, now) <= cutoff
+        }))
+    }
+    fn refresh(
+        &mut self,
+        index: usize,
+        position: usize,
+        block: Block<'_>,
+        now: AbsoluteTime,
+    ) -> Result<usize, Error> {
+        let slot = &self.slots[index];
+        if block.expiration < slot.expiration {
+            return Ok(0);
+        }
+        let newer = block.expiration > slot.expiration;
+        let evicted = if block.put_path.len() > slot.path.capacity() {
+            let path = copy(block.put_path)?;
+            let cost = slot
+                .data
+                .capacity()
+                .checked_add(path.capacity() * mem::size_of::<PathElement>())
+                .ok_or(Error::Overflow)?;
+            let evicted = self.admit(Some(index), cost, now)?;
+            let slot = &mut self.slots[index];
+            self.stats.path_bytes +=
+                (path.capacity() - slot.path.capacity()) * mem::size_of::<PathElement>();
+            slot.path = path;
+            evicted
+        } else {
+            let path = &mut self.slots[index].path;
+            path.clear();
+            path.extend_from_slice(block.put_path);
+            0
+        };
+        self.slots[index].truncation_peer = block.truncation_peer;
+        self.slots[index].options = block.route_options;
+        if newer {
+            let position = if evicted == 0 {
+                position
+            } else {
+                self.position(index)
+            };
+            self.slots[index].expiration = block.expiration;
+            self.eviction.update(&self.slots, index);
+            let slot = &self.slots[index];
+            let preceding = &self.by_key[..position];
+            if preceding
+                .last()
+                .is_some_and(|&other| compare(&self.slots[other], slot).is_gt())
+            {
+                let start =
+                    preceding.partition_point(|&other| compare(&self.slots[other], slot).is_lt());
+                self.by_key[start..=position].rotate_right(1);
+            }
+        }
+        Ok(evicted)
     }
 }
 impl Storage for Memory {
@@ -232,175 +310,71 @@ impl Storage for Memory {
         if minimum > self.limits.bytes.saturating_sub(self.stats.metadata_bytes) {
             return Err(Error::TooLarge);
         }
-        let (begin, end) = self.range(block.key);
-        let duplicate = self.by_key[begin..end].iter().copied().find(|i| {
-            let s = &self.slots[*i];
-            s.kind == block.block_type && s.data.as_slice() == block.data
+        let range = self.range(&block.key);
+        let existing = self.by_key[range.clone()].iter().position(|&index| {
+            let slot = &self.slots[index];
+            slot.kind == block.block_type && slot.data == block.data
         });
-        if duplicate.is_some_and(|i| block.expiration < self.slots[i].expiration) {
-            // Expiration belongs to the same opaque context as the path and
-            // truncation/options. A path for an earlier expiry cannot be paired
-            // with the retained later expiry, including purpose-6 signatures.
+        if let Some(offset) = existing {
+            let position = range.start + offset;
+            let index = self.by_key[position];
+            let evicted = self.refresh(index, position, block, now)?;
             self.stats.duplicates = self.stats.duplicates.saturating_add(1);
             return Ok(PutOutcome {
                 kind: PutKind::Duplicate,
-                evicted: 0,
+                evicted,
             });
         }
-        let serial = if let Some(i) = duplicate {
-            self.slots[i].serial
-        } else {
-            self.next
+        let next = self.next.checked_add(1).ok_or(Error::Overflow)?;
+        let slot = Slot {
+            live: true,
+            key: block.key,
+            expiration: block.expiration,
+            truncation_peer: block.truncation_peer,
+            kind: block.block_type,
+            options: block.route_options,
+            distance: xor_distance,
+            serial: self.next,
+            data: copy(block.data)?,
+            path: copy(block.put_path)?,
         };
-        let next = if duplicate.is_none() {
-            Some(self.next.checked_add(1).ok_or(Error::Overflow)?)
+        let evicted = self.admit(None, slot.cost(), now)?;
+        let position = if evicted == 0 && range.is_empty() {
+            range.start
         } else {
-            None
+            self.keys()
+                .partition_point(|&other| compare(&self.slots[other], &slot).is_lt())
         };
-        // Reuse existing exact payload and a sufficient path buffer on duplicate.
-        let data = if duplicate.is_none() {
-            Some(copy(block.data)?)
+        self.stats.data_bytes += slot.data.capacity();
+        self.stats.path_bytes += slot.path.capacity() * mem::size_of::<PathElement>();
+        let index = if let Some(&free) = self.by_key.get(self.stats.entries) {
+            self.slots[free] = slot;
+            self.by_key[position..=self.stats.entries].rotate_right(1);
+            free
         } else {
-            None
+            let index = self.slots.len();
+            self.slots.push(slot);
+            self.by_key.insert(position, index);
+            index
         };
-        let path = if duplicate.is_none_or(|i| self.slots[i].path.capacity() < block.put_path.len())
-        {
-            Some(copy(block.put_path)?)
-        } else {
-            None
-        };
-        let previous = duplicate.map_or(0, |i| self.slots[i].cost());
-        let data_capacity = data.as_ref().map_or_else(
-            || duplicate.map_or(0, |i| self.slots[i].data.capacity()),
-            Vec::capacity,
-        );
-        let path_capacity = path.as_ref().map_or_else(
-            || duplicate.map_or(0, |i| self.slots[i].path.capacity()),
-            Vec::capacity,
-        );
-        let cost = data_capacity
-            .checked_add(
-                path_capacity
-                    .checked_mul(mem::size_of::<PathElement>())
-                    .ok_or(Error::Overflow)?,
-            )
-            .ok_or(Error::Overflow)?;
-        if cost > self.limits.bytes.saturating_sub(self.stats.metadata_bytes) {
-            return Err(Error::TooLarge);
-        }
-        let mut after = self
-            .stats
-            .accounted_bytes()
-            .checked_sub(previous)
-            .and_then(|n| n.checked_add(cost))
-            .ok_or(Error::Overflow)?;
-        let need_slot = duplicate.is_none() && self.free.is_empty();
-        let mut evicted = 0usize;
-        self.work.clear();
-        if after > self.limits.bytes || need_slot {
-            self.work.extend(
-                self.by_key
-                    .iter()
-                    .copied()
-                    .filter(|i| Some(*i) != duplicate),
-            );
-            // One-victim admission needs one linear scan. Multi-victim quota
-            // pressure sorts once instead of repeatedly scanning/removing data.
-            let best = self
-                .work
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, i)| priority(&self.slots[**i], now))
-                .map(|(position, _)| position);
-            if let Some(best) = best {
-                let reduced = after
-                    .checked_sub(self.slots[self.work[best]].cost())
-                    .ok_or(Error::Stale)?;
-                if reduced <= self.limits.bytes {
-                    self.work.swap(0, best);
-                    after = reduced;
-                    evicted = 1;
-                } else {
-                    let slots = &self.slots;
-                    self.work
-                        .sort_unstable_by_key(|i| priority(&slots[*i], now));
-                    for i in &self.work {
-                        if after <= self.limits.bytes && (!need_slot || evicted != 0) {
-                            break;
-                        }
-                        after = after
-                            .checked_sub(self.slots[*i].cost())
-                            .ok_or(Error::Stale)?;
-                        evicted += 1;
-                    }
-                }
-            }
-            if after > self.limits.bytes || need_slot && evicted == 0 {
-                self.work.clear();
-                return Err(Error::Capacity);
-            }
-        }
-        // Everything below is allocation-free and cannot reject admission.
-        for n in 0..evicted {
-            let i = self.work[n];
-            self.remove(i, now, true);
-        }
-        if evicted != 0 {
-            self.reindex();
-        }
-        self.work.clear();
-        let index = if let Some(i) = duplicate {
-            self.by_key.retain(|index| *index != i);
-            i
-        } else {
-            self.free.pop().ok_or(Error::Stale)?
-        };
-        let slot = &mut self.slots[index];
-        if duplicate.is_some() {
-            self.stats.path_bytes -= slot.path.capacity() * mem::size_of::<PathElement>();
-            if let Some(path) = path {
-                slot.path = path;
-            } else {
-                slot.path.clear();
-                slot.path.extend_from_slice(block.put_path);
-            }
-            self.stats.path_bytes += slot.path.capacity() * mem::size_of::<PathElement>();
-            slot.expiration = block.expiration;
-            self.stats.duplicates = self.stats.duplicates.saturating_add(1);
-        } else {
-            slot.data = data.ok_or(Error::Stale)?;
-            slot.path = path.ok_or(Error::Stale)?;
-            slot.key = block.key;
-            slot.expiration = block.expiration;
-            slot.kind = block.block_type;
-            slot.distance = xor_distance;
-            slot.serial = serial;
-            slot.live = true;
-            self.stats.data_bytes += slot.data.capacity();
-            self.stats.path_bytes += slot.path.capacity() * mem::size_of::<PathElement>();
-            self.stats.entries += 1;
-            self.stats.insertions = self.stats.insertions.saturating_add(1);
-            if let Some(next) = next {
-                self.next = next;
-            }
-        }
-        // Equal/newer expiry, path, truncation origin and route flags come
-        // from one incoming context. An earlier duplicate returned above.
-        slot.truncation_peer = block.truncation_peer;
-        slot.options = block.route_options;
-        self.index_insert(index);
+        self.stats.entries += 1;
+        self.stats.insertions = self.stats.insertions.saturating_add(1);
+        self.next = next;
+        self.eviction.update(&self.slots, index);
         Ok(PutOutcome {
-            kind: if duplicate.is_some() {
-                PutKind::Duplicate
-            } else {
-                PutKind::Inserted
-            },
+            kind: PutKind::Inserted,
             evicted,
         })
     }
     fn get(&self, key: Key, kind: u32, now: AbsoluteTime) -> Result<Matches<'_>, Error> {
-        let (begin, end) = self.range(key);
-        Ok(self.matches(begin, end - begin, false, kind, usize::MAX, now))
+        Ok(Matches {
+            slots: &self.slots,
+            current: &self.by_key[self.range(&key)],
+            wrap: None,
+            kind,
+            remaining: usize::MAX,
+            now,
+        })
     }
     fn get_closest(
         &self,
@@ -409,42 +383,37 @@ impl Storage for Memory {
         limit: usize,
         now: AbsoluteTime,
     ) -> Result<Matches<'_>, Error> {
-        let begin = self.by_key.partition_point(|i| self.slots[*i].key < target);
-        Ok(self.matches(begin, self.by_key.len(), true, kind, limit, now))
+        let keys = self.keys();
+        let begin = keys.partition_point(|&index| self.slots[index].key < target);
+        let (wrap, current) = keys.split_at(begin);
+        Ok(Matches {
+            slots: &self.slots,
+            current,
+            wrap: Some(wrap),
+            kind,
+            remaining: limit,
+            now,
+        })
     }
     fn expire_before(&mut self, now: AbsoluteTime) -> Result<usize, Error> {
-        let mut removed = 0usize;
-        for i in 0..self.slots.len() {
-            if self.slots[i].live && self.slots[i].expiration < now {
-                self.remove(i, now, true);
-                removed += 1;
-            }
+        if self
+            .eviction
+            .earliest(&self.slots)
+            .is_none_or(|index| self.slots[index].expiration >= now)
+        {
+            return Ok(0);
         }
-        if removed != 0 {
-            self.reindex();
-        }
-        Ok(removed)
+        Ok(self.remove_matching(now, |_, slot| slot.expiration < now))
     }
     fn evict_one(&mut self, now: AbsoluteTime) -> Result<Option<Evicted>, Error> {
-        let selected = self
-            .by_key
-            .iter()
-            .copied()
-            .min_by_key(|i| priority(&self.slots[*i], now));
-        Ok(selected.map(|i| {
-            let removed = self.remove(i, now, true);
-            self.reindex();
-            removed
-        }))
+        let selected = self.eviction.first(&self.slots, now);
+        Ok(selected.map(|index| self.remove_one(index, now)))
     }
     fn clear(&mut self) -> Result<usize, Error> {
         let count = self.stats.entries;
-        for i in 0..self.slots.len() {
-            if self.slots[i].live {
-                self.remove(i, AbsoluteTime::UNIX_EPOCH, false);
-            }
+        for position in 0..count {
+            self.remove(self.by_key[position], AbsoluteTime::UNIX_EPOCH, false);
         }
-        self.by_key.clear();
         Ok(count)
     }
     fn stats(&self) -> Stats {
@@ -454,11 +423,9 @@ impl Storage for Memory {
 /// Borrowed allocation-free result stream. Its one immutable owner borrow
 /// prevents mutation while a callback/consumer retains any returned block.
 pub struct Matches<'a> {
-    store: &'a Memory,
-    cursor: usize,
-    scanned: usize,
-    total: usize,
-    circular: bool,
+    slots: &'a [Slot],
+    current: &'a [usize],
+    wrap: Option<&'a [usize]>,
     kind: u32,
     remaining: usize,
     now: AbsoluteTime,
@@ -466,15 +433,12 @@ pub struct Matches<'a> {
 impl<'a> Iterator for Matches<'a> {
     type Item = Result<Block<'a>, Error>;
     fn next(&mut self) -> Option<Self::Item> {
-        while self.remaining != 0 && self.scanned < self.total {
-            let position = if self.circular {
-                self.cursor % self.store.by_key.len()
-            } else {
-                self.cursor
-            };
-            self.cursor += 1;
-            self.scanned += 1;
-            let slot = &self.store.slots[self.store.by_key[position]];
+        while self.remaining != 0 {
+            if self.current.is_empty() {
+                self.current = self.wrap.take()?;
+            }
+            let &index = self.current.split_off_first()?;
+            let slot = &self.slots[index];
             if !slot.live {
                 self.remaining = 0;
                 return Some(Err(Error::Stale));
@@ -488,7 +452,8 @@ impl<'a> Iterator for Matches<'a> {
         None
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (0, Some(self.remaining.min(self.total - self.scanned)))
+        let available = self.current.len() + self.wrap.map_or(0, <[usize]>::len);
+        (0, Some(self.remaining.min(available)))
     }
 }
 impl FusedIterator for Matches<'_> {}

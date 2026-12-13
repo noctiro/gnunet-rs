@@ -60,8 +60,8 @@ struct Entry {
 }
 /// UI numbers only address this bounded table. Every native action continues
 /// to require the original opaque Call and observed physical Epoch.
-pub(super) struct State<'id, 'p> {
-    pub config: gnunet_config::Configuration,
+pub(super) struct State<'config, 'id, 'p> {
+    pub config: &'config gnunet_config::Configuration,
     pub settings: Settings,
     pub selectors: Selectors,
     pub original: Bounds,
@@ -86,9 +86,9 @@ pub(super) struct State<'id, 'p> {
     pub resolving: bool,
     pub cancel_resolution: bool,
 }
-impl<'id, 'p> State<'id, 'p> {
+impl<'config, 'id, 'p> State<'config, 'id, 'p> {
     pub fn new(
-        config: gnunet_config::Configuration,
+        config: &'config gnunet_config::Configuration,
         settings: Settings,
         line: Vec<u8>,
         sources: Sources<'id, 'p>,
@@ -563,7 +563,7 @@ impl<'id, 'p> State<'id, 'p> {
                 if self.media.idle() {
                     let bounds = self.line_mut(binding.side)?.bounds();
                     self.media
-                        .start(binding, bounds, &self.config, &self.settings)?;
+                        .start(binding, bounds, self.config, &self.settings)?;
                 } else if self.media.binding() != Some(&binding) && !self.media.stopping() {
                     self.stop_media();
                 }
@@ -753,7 +753,12 @@ impl<'id, 'p> State<'id, 'p> {
         });
         Ok(())
     }
-    fn intent(&mut self, index: usize, action: Action, control: &Control) -> Result<(), Failure> {
+    fn intent(
+        &mut self,
+        index: usize,
+        action: Action,
+        control: &Control<'_>,
+    ) -> Result<(), Failure> {
         if self.calls[index].intent.is_some() {
             return Err("original call already has an unsettled local control".into());
         }
@@ -773,7 +778,12 @@ impl<'id, 'p> State<'id, 'p> {
         }
         Ok(())
     }
-    fn switch(&mut self, index: usize, action: Action, control: &Control) -> Result<(), Failure> {
+    fn switch(
+        &mut self,
+        index: usize,
+        action: Action,
+        control: &Control<'_>,
+    ) -> Result<(), Failure> {
         let target = self.calls[index].number;
         if let Some(old) = self.active
             && old != target
@@ -820,7 +830,7 @@ impl<'id, 'p> State<'id, 'p> {
         text.push(b"\nPublish this PHONE value under your chosen NAMESTORE label; /address has not published anything. The peer above is the verified current PILS network peer, not the caller ego.\n")?;
         self.terminal.enqueue(text)
     }
-    pub fn handle(&mut self, event: Event, control: &Control) -> Result<Next, Failure> {
+    pub fn handle(&mut self, event: Event, control: &Control<'_>) -> Result<Next, Failure> {
         let bytes = match event {
             Event::Activity => return Ok(Next::Continue),
             Event::Eof => return Ok(Next::Quit),
@@ -1030,7 +1040,7 @@ impl<'id, 'p> State<'id, 'p> {
     }
 }
 
-impl Drop for State<'_, '_> {
+impl Drop for State<'_, '_, '_> {
     fn drop(&mut self) {
         self.finish();
     }

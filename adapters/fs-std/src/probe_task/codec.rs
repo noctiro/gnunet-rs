@@ -1,7 +1,16 @@
 //! Strict private task fields. They never construct a native observation.
 use super::*;
+use crate::record::{self, Reader, copy};
 const MAGIC: &[u8; 8] = b"FSPRB001";
-const MAX_FRAME: usize = gnunet_wire::official::fs::CLIENT_PUT_PREFIX + BLOCK_BYTES + TAG_BYTES;
+pub(super) const MAX_FRAME: usize =
+    gnunet_wire::official::fs::CLIENT_PUT_PREFIX + BLOCK_BYTES + TAG_BYTES;
+
+pub(super) const MAX_URI: usize = 4096;
+pub(super) const MAX_DIAGNOSTIC: usize = 4096;
+pub(super) const MAX_FRAMES: usize = 8;
+pub(super) const TERMINAL_BASE: usize = 512 + MAX_DIAGNOSTIC + MAX_FRAME;
+const MAX_RECORD_BYTES: usize = TERMINAL_BASE + MAX_FRAMES * (size_of::<u32>() + MAX_FRAME);
+type Writer = record::Writer<MAX_RECORD_BYTES>;
 
 pub(super) struct Terminal {
     pub task: [u8; 32],
@@ -21,7 +30,7 @@ impl Terminal {
         frames: &[Vec<u8>],
         wanted: Control,
     ) -> Result<Self, Cause> {
-        if frames.len() > 8 || frames.iter().any(|frame| frame.len() > MAX_FRAME) {
+        if frames.len() > MAX_FRAMES || frames.iter().any(|frame| frame.len() > MAX_FRAME) {
             return Err(Cause::Format);
         }
         let content = manifest.content()?;
@@ -159,7 +168,7 @@ fn diagnostic(error: &network::Error) -> Result<Vec<u8>, Cause> {
     struct Bounded(String);
     impl std::fmt::Write for Bounded {
         fn write_str(&mut self, value: &str) -> std::fmt::Result {
-            let available = 4096 - self.0.len();
+            let available = MAX_DIAGNOSTIC - self.0.len();
             let mut used = available.min(value.len());
             while !value.is_char_boundary(used) {
                 used -= 1;
@@ -174,7 +183,7 @@ fn diagnostic(error: &network::Error) -> Result<Vec<u8>, Cause> {
     }
     let mut value = String::new();
     value
-        .try_reserve_exact(4096)
+        .try_reserve_exact(MAX_DIAGNOSTIC)
         .map_err(|_| ProtocolError::Capacity)?;
     let mut bounded = Bounded(value);
     // Formatting stops at the explicit diagnostic bound; the original complete
@@ -184,131 +193,60 @@ fn diagnostic(error: &network::Error) -> Result<Vec<u8>, Cause> {
     }
     Ok(bounded.0.into_bytes())
 }
-fn copy(raw: &[u8]) -> Result<Vec<u8>, Cause> {
-    let mut out = Vec::new();
-    out.try_reserve_exact(raw.len())
-        .map_err(|_| ProtocolError::Capacity)?;
-    out.extend_from_slice(raw);
-    Ok(out)
-}
-struct Writer(Vec<u8>);
-impl Writer {
-    fn new() -> Self {
-        Self(Vec::new())
-    }
-    fn raw(&mut self, raw: &[u8]) -> Result<(), Cause> {
-        self.0
-            .try_reserve(raw.len())
-            .map_err(|_| ProtocolError::Capacity)?;
-        self.0.extend_from_slice(raw);
-        Ok(())
-    }
-    fn u8(&mut self, v: u8) -> Result<(), Cause> {
-        self.raw(&[v])
-    }
-    fn bool(&mut self, v: bool) -> Result<(), Cause> {
-        self.u8(u8::from(v))
-    }
-    fn u32(&mut self, v: u32) -> Result<(), Cause> {
-        self.raw(&v.to_be_bytes())
-    }
-    fn u64(&mut self, v: u64) -> Result<(), Cause> {
-        self.raw(&v.to_be_bytes())
-    }
-    fn u128(&mut self, v: u128) -> Result<(), Cause> {
-        self.raw(&v.to_be_bytes())
-    }
-    fn bytes(&mut self, v: &[u8]) -> Result<(), Cause> {
-        self.u32(u32::try_from(v.len()).map_err(|_| ProtocolError::Overflow)?)?;
-        self.raw(v)
-    }
-    fn instant(&mut self, v: Option<AbsoluteTime>) -> Result<(), Cause> {
-        self.bool(v.is_some())?;
-        if let Some(v) = v {
-            self.u64(v.as_micros())?;
-        }
-        Ok(())
-    }
-    fn attempt(&mut self, a: Attempt) -> Result<(), Cause> {
-        self.u32(a.ordinal)?;
-        self.u64(a.intent_record)?;
-        self.u64(a.leaf)?;
-        self.u64(a.admitted.as_micros())?;
-        self.u64(a.deadline.as_micros())
-    }
-}
-struct Reader<'a> {
-    raw: &'a [u8],
-    at: usize,
-}
-impl<'a> Reader<'a> {
-    fn new(raw: &'a [u8]) -> Self {
-        Self { raw, at: 0 }
-    }
-    fn take(&mut self, n: usize) -> Result<&'a [u8], Cause> {
-        let end = self.at.checked_add(n).ok_or(Cause::Format)?;
-        let raw = self.raw.get(self.at..end).ok_or(Cause::Format)?;
-        self.at = end;
-        Ok(raw)
-    }
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], Cause> {
-        self.take(N)?.try_into().map_err(|_| Cause::Format)
-    }
-    fn u8(&mut self) -> Result<u8, Cause> {
-        Ok(self.array::<1>()?[0])
-    }
-    fn bool(&mut self) -> Result<bool, Cause> {
-        match self.u8()? {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(Cause::Format),
-        }
-    }
-    fn u32(&mut self) -> Result<u32, Cause> {
-        Ok(u32::from_be_bytes(self.array()?))
-    }
-    fn u64(&mut self) -> Result<u64, Cause> {
-        Ok(u64::from_be_bytes(self.array()?))
-    }
-    fn u128(&mut self) -> Result<u128, Cause> {
-        Ok(u128::from_be_bytes(self.array()?))
-    }
-    fn bytes(&mut self, max: usize) -> Result<Vec<u8>, Cause> {
-        let len = self.u32()? as usize;
-        if len > max {
-            return Err(Cause::Format);
-        }
-        copy(self.take(len)?)
-    }
-    fn instant(&mut self) -> Result<Option<AbsoluteTime>, Cause> {
-        if self.bool()? {
-            Ok(Some(AbsoluteTime::from_micros(self.u64()?)))
-        } else {
-            Ok(None)
-        }
-    }
-    fn attempt(&mut self) -> Result<Attempt, Cause> {
-        Ok(Attempt {
-            ordinal: self.u32()?,
-            intent_record: self.u64()?,
-            leaf: self.u64()?,
-            admitted: AbsoluteTime::from_micros(self.u64()?),
-            deadline: AbsoluteTime::from_micros(self.u64()?),
-        })
-    }
-    fn end(self) -> Result<(), Cause> {
-        if self.at == self.raw.len() {
-            Ok(())
-        } else {
-            Err(Cause::Format)
+impl From<record::Error> for Cause {
+    fn from(error: record::Error) -> Self {
+        match error {
+            record::Error::Format => Self::Format,
+            record::Error::Limit => Self::Protocol(ProtocolError::Capacity),
         }
     }
 }
+
+fn owned_blob(reader: &mut Reader<'_>, limit: usize) -> Result<Vec<u8>, Cause> {
+    let bytes = reader.blob(limit).map_err(|_| Cause::Format)?;
+    copy(bytes).map_err(Cause::from)
+}
+
+fn put_instant(writer: &mut Writer, instant: Option<AbsoluteTime>) -> Result<(), Cause> {
+    writer.u8(u8::from(instant.is_some()))?;
+    if let Some(instant) = instant {
+        writer.u64(instant.as_micros())?;
+    }
+    Ok(())
+}
+
+fn get_instant(reader: &mut Reader<'_>) -> Result<Option<AbsoluteTime>, Cause> {
+    if reader.boolean()? {
+        Ok(Some(AbsoluteTime::from_micros(reader.u64()?)))
+    } else {
+        Ok(None)
+    }
+}
+
+fn put_attempt(writer: &mut Writer, attempt: Attempt) -> Result<(), Cause> {
+    writer.u32(attempt.ordinal)?;
+    writer.u64(attempt.intent_record)?;
+    writer.u64(attempt.leaf)?;
+    writer.u64(attempt.admitted.as_micros())?;
+    writer.u64(attempt.deadline.as_micros())?;
+    Ok(())
+}
+
+fn get_attempt(reader: &mut Reader<'_>) -> Result<Attempt, Cause> {
+    Ok(Attempt {
+        ordinal: reader.u32()?,
+        intent_record: reader.u64()?,
+        leaf: reader.u64()?,
+        admitted: AbsoluteTime::from_micros(reader.u64()?),
+        deadline: AbsoluteTime::from_micros(reader.u64()?),
+    })
+}
+
 pub(super) fn encode_manifest(m: &Manifest) -> Result<Vec<u8>, Cause> {
     let mut w = Writer::new();
     w.raw(MAGIC)?;
-    w.bytes(&m.uri)?;
-    w.bool(m.origin.is_some())?;
+    w.blob(&m.uri, MAX_URI)?;
+    w.u8(u8::from(m.origin.is_some()))?;
     if let Some(origin) = m.origin {
         w.raw(&origin)?;
     }
@@ -318,7 +256,7 @@ pub(super) fn encode_manifest(m: &Manifest) -> Result<Vec<u8>, Cause> {
     w.u128(t.limits.max_encoded_bytes)?;
     w.u32(t.anonymity)?;
     w.raw(&t.target)?;
-    w.bool(t.local_only)?;
+    w.u8(u8::from(t.local_only))?;
     w.u32(t.queries_per_connection)?;
     w.u64(u64::try_from(t.io_slice_bytes).map_err(|_| ProtocolError::Overflow)?)?;
     w.u64(o.max_file_bytes)?;
@@ -327,15 +265,15 @@ pub(super) fn encode_manifest(m: &Manifest) -> Result<Vec<u8>, Cause> {
     w.u32(m.max_attempts)?;
     w.u32(m.max_trials)?;
     w.u64(m.max_history_bytes)?;
-    Ok(w.0)
+    Ok(w.finish())
 }
 pub(super) fn decode_manifest(raw: &[u8]) -> Result<Manifest, Cause> {
     let mut r = Reader::new(raw);
-    if r.take(8)? != MAGIC {
+    if r.raw(MAGIC.len())? != MAGIC {
         return Err(Cause::Format);
     }
-    let uri = r.bytes(4096)?;
-    let origin = if r.bool()? { Some(r.array()?) } else { None };
+    let uri = owned_blob(&mut r, MAX_URI)?;
+    let origin = if r.boolean()? { Some(r.array()?) } else { None };
     let transfer = network::DownloadOptions {
         limits: crate::Limits {
             max_file_bytes: r.u64()?,
@@ -345,7 +283,7 @@ pub(super) fn decode_manifest(raw: &[u8]) -> Result<Manifest, Cause> {
         native_deadline: None,
         anonymity: r.u32()?,
         target: r.array()?,
-        local_only: r.bool()?,
+        local_only: r.boolean()?,
         queries_per_connection: r.u32()?,
         request_parallelism: std::num::NonZeroU32::MIN,
         io_slice_bytes: usize::try_from(r.u64()?).map_err(|_| ProtocolError::Overflow)?,
@@ -364,18 +302,18 @@ pub(super) fn decode_manifest(raw: &[u8]) -> Result<Manifest, Cause> {
         max_trials: r.u32()?,
         max_history_bytes: r.u64()?,
     };
-    r.end()?;
+    r.finish()?;
     Ok(m)
 }
 pub(super) fn encode_attempt(a: Attempt) -> Result<Vec<u8>, Cause> {
     let mut w = Writer::new();
-    w.attempt(a)?;
-    Ok(w.0)
+    put_attempt(&mut w, a)?;
+    Ok(w.finish())
 }
 pub(super) fn decode_attempt(raw: &[u8]) -> Result<Attempt, Cause> {
     let mut r = Reader::new(raw);
-    let a = r.attempt()?;
-    r.end()?;
+    let a = get_attempt(&mut r)?;
+    r.finish()?;
     Ok(a)
 }
 pub(super) fn encode_terminal(t: &Terminal) -> Result<Vec<u8>, Cause> {
@@ -383,9 +321,9 @@ pub(super) fn encode_terminal(t: &Terminal) -> Result<Vec<u8>, Cause> {
     let o = t.observation;
     w.raw(&t.task)?;
     w.raw(&t.manifest)?;
-    w.attempt(o.attempt)?;
+    put_attempt(&mut w, o.attempt)?;
     w.u8(o.kind as u8)?;
-    w.bool(t.transport_loss)?;
+    w.u8(u8::from(t.transport_loss))?;
     w.u8(match o.wanted {
         Control::Continue => 0,
         Control::Pause => 1,
@@ -395,22 +333,22 @@ pub(super) fn encode_terminal(t: &Terminal) -> Result<Vec<u8>, Cause> {
     w.u64(o.progress.blocks)?;
     w.u128(o.progress.encoded_bytes)?;
     w.u64(o.queries_written)?;
-    w.instant(o.started)?;
-    w.instant(o.last_checked)?;
-    w.bool(o.retired)?;
-    w.bytes(&t.diagnostic)?;
-    w.bytes(&t.last_response)?;
+    put_instant(&mut w, o.started)?;
+    put_instant(&mut w, o.last_checked)?;
+    w.u8(u8::from(o.retired))?;
+    w.blob(&t.diagnostic, MAX_DIAGNOSTIC)?;
+    w.blob(&t.last_response, MAX_FRAME)?;
     w.u32(u32::try_from(t.frames.len()).map_err(|_| ProtocolError::Overflow)?)?;
     for frame in &t.frames {
-        w.bytes(frame)?;
+        w.blob(frame, MAX_FRAME)?;
     }
-    Ok(w.0)
+    Ok(w.finish())
 }
 pub(super) fn decode_terminal(raw: &[u8]) -> Result<Terminal, Cause> {
     let mut r = Reader::new(raw);
     let task = r.array()?;
     let manifest = r.array()?;
-    let attempt = r.attempt()?;
+    let attempt = get_attempt(&mut r)?;
     let kind = match r.u8()? {
         0 => Kind::Success,
         1 => Kind::Inconclusive,
@@ -426,7 +364,7 @@ pub(super) fn decode_terminal(raw: &[u8]) -> Result<Terminal, Cause> {
         11 => Kind::Other,
         _ => return Err(Cause::Format),
     };
-    let transport_loss = r.bool()?;
+    let transport_loss = r.boolean()?;
     let wanted = match r.u8()? {
         0 => Control::Continue,
         1 => Control::Pause,
@@ -439,13 +377,13 @@ pub(super) fn decode_terminal(raw: &[u8]) -> Result<Terminal, Cause> {
         encoded_bytes: r.u128()?,
     };
     let queries_written = r.u64()?;
-    let started = r.instant()?;
-    let last_checked = r.instant()?;
-    let retired = r.bool()?;
-    let diagnostic = r.bytes(4096)?;
-    let last_response = r.bytes(MAX_FRAME)?;
+    let started = get_instant(&mut r)?;
+    let last_checked = get_instant(&mut r)?;
+    let retired = r.boolean()?;
+    let diagnostic = owned_blob(&mut r, MAX_DIAGNOSTIC)?;
+    let last_response = owned_blob(&mut r, MAX_FRAME)?;
     let count = r.u32()? as usize;
-    if count > 8 {
+    if count > MAX_FRAMES {
         return Err(Cause::Format);
     }
     let mut frames = Vec::new();
@@ -453,9 +391,9 @@ pub(super) fn decode_terminal(raw: &[u8]) -> Result<Terminal, Cause> {
         .try_reserve_exact(count)
         .map_err(|_| ProtocolError::Capacity)?;
     for _ in 0..count {
-        frames.push(r.bytes(MAX_FRAME)?);
+        frames.push(owned_blob(&mut r, MAX_FRAME)?);
     }
-    r.end()?;
+    r.finish()?;
     Ok(Terminal {
         task,
         manifest,

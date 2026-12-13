@@ -7,7 +7,7 @@ use gnunet_nse::owner::{Notification, NotificationId, Service, SubscriberId};
 use gnunet_resources::{PackedSlot, PackedSlots};
 use gnunet_service_runtime::{
     connection::Connection,
-    framing::{Accounting, Budget, Class, FixedFrameSpare, Framed, Limits, ReadStep},
+    framing::{Class, FixedFrameSpare, Framed, Limits, ReadStep},
     readiness::ReadySlots,
 };
 use gnunet_types::Error;
@@ -141,16 +141,7 @@ impl<'a> Subscribers<'a> {
         self.ready.reserve(slot.offset())?;
         let mut framed = Framed::new(
             connection,
-            Limits {
-                frame_bytes: nse::ESTIMATE_LEN,
-                ordinary: Budget {
-                    frames: 1,
-                    bytes: nse::ESTIMATE_LEN,
-                },
-                reserved: Budget::default(),
-                accounting: Accounting::Retained,
-                io_slice_bytes,
-            },
+            Limits::single_frame(nse::ESTIMATE_LEN, io_slice_bytes),
         )?;
         framed.reserve(nse::ESTIMATE_LEN, Class::Ordinary)?;
         let wake = self.ready.install(slot.offset())?;

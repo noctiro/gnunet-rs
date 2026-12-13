@@ -191,7 +191,7 @@ fn partially_written_scan_retains_the_original_row_after_replacement()
 -> Result<(), Box<dyn std::error::Error>> {
     use gnunet_service_runtime::{
         connection::Connection,
-        framing::{Accounting, Budget, Class, Framed, Limits as FramingLimits},
+        framing::{Class, Framed, Limits as FramingLimits},
     };
     use std::{future::poll_fn, time::Duration};
     use tokio::{
@@ -244,16 +244,7 @@ fn partially_written_scan_retains_the_original_row_after_replacement()
                 let (sender, _) = listener.accept().await?;
                 let mut io = Framed::new(
                     Connection::from_tcp(sender),
-                    FramingLimits {
-                        frame_bytes: 256,
-                        ordinary: Budget {
-                            frames: 1,
-                            bytes: 256,
-                        },
-                        reserved: Budget::default(),
-                        accounting: Accounting::Retained,
-                        io_slice_bytes: 37,
-                    },
+                    FramingLimits::single_frame(256, 37),
                 )?;
                 let prepared = service.output_frame(client)?.ok_or(Error::NotReady)?;
                 let OutputFrame::Segmented { prefix, tail } = prepared.frame else {

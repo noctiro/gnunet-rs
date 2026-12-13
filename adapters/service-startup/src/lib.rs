@@ -55,9 +55,13 @@ pub use unix::ReleasePhase;
 #[cfg(unix)]
 pub use unix::ReleaseReport;
 #[cfg(unix)]
+pub use unix::TunHint;
+#[cfg(unix)]
 pub use unix::apply_privileges;
 #[cfg(unix)]
 pub use unix::capture_from_environment;
+#[cfg(unix)]
+pub use unix::capture_with_tun;
 #[cfg(unix)]
 pub use unix::daemon;
 #[cfg(unix)]

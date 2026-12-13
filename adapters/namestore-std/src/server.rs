@@ -9,7 +9,7 @@ use gnunet_service_runtime::{
     accepted::{AcceptState, AcceptedConnection},
     clock::ClockSubscription,
     framing::{Accounting, Budget, Limits as FrameLimits, ReadStep},
-    service::{Listener, PeerAddress, ShutdownMode},
+    service::{ActivityBudget, Listener, PeerAddress, ShutdownMode},
 };
 use gnunet_types::Error as Fault;
 use gnunet_wire::official::namestore::{CString, Records, Request, Response};
@@ -95,7 +95,6 @@ impl Item {
     }
 }
 struct MutationRequest {
-    slot: PackedSlot,
     client: Client,
     rid: u32,
 }
@@ -158,11 +157,10 @@ pub struct Server<'worker> {
     revision: u64,
     timer: Pin<Box<Sleep>>,
     class: usize,
-    cursor: usize,
     listener_cursor: usize,
     report: Report,
     shutdown: Option<ShutdownMode>,
-    yield_due: bool,
+    activities: ActivityBudget,
 }
 impl Limits {
     fn framing(self) -> FrameLimits {
@@ -235,11 +233,10 @@ impl<'worker> Server<'worker> {
             revision: sample.revision,
             timer: Box::pin(tokio::time::sleep(std::time::Duration::ZERO)),
             class: 0,
-            cursor: 0,
             listener_cursor: 0,
             report: Report::default(),
             shutdown: None,
-            yield_due: false,
+            activities: ActivityBudget::default(),
         })
     }
     /// Public counters only; private labels/keys/hints/records are never logged.
@@ -276,12 +273,11 @@ impl<'worker> Server<'worker> {
             return Err(Fault::Closed.into());
         }
         let serial = self.next_client.checked_add(1).ok_or(Fault::Overflow)?;
-        let client = Client {
+        let client = self.peers.attach(connection, &self.limits, |slot| Client {
             domain: self.domain.clone(),
             serial,
-        };
-        self.peers
-            .attach(client.clone(), connection, &self.limits)?;
+            slot,
+        })?;
         self.next_client = serial;
         self.report.accepted = self.report.accepted.saturating_add(1);
         observe(Event::Accepted(client.clone()));
@@ -318,12 +314,8 @@ impl<'worker> Server<'worker> {
     /// Independently stop this original physical MQ. An admitted mutation
     /// remains bound to its original worker receipt after client loss.
     pub fn close(&mut self, client: &Client, observe: &mut impl FnMut(Event)) -> Result<(), Error> {
-        let i = self
-            .peers
-            .iter()
-            .find_map(|(slot, peer)| (peer.client == *client).then_some(slot))
-            .ok_or(Fault::Stale)?;
-        self.close_index(i, CloseCause::Shutdown, observe);
+        let slot = self.peers.find(client).ok_or(Fault::Stale)?;
+        self.close_index(slot, CloseCause::Shutdown, observe);
         Ok(())
     }
     /// Stop original MQs and close storage admission without reading a clock.
@@ -340,6 +332,7 @@ impl<'worker> Server<'worker> {
     pub fn request_shutdown(&mut self, mode: ShutdownMode) {
         if self.shutdown != Some(ShutdownMode::Immediate) {
             self.shutdown = Some(mode);
+            self.peers.schedule_all();
         }
     }
     fn deadline(&self, d: std::time::Duration) -> Result<Instant, Fault> {
@@ -557,7 +550,6 @@ impl<'worker> Server<'worker> {
         self.submit_mutation(
             transaction,
             Some(MutationRequest {
-                slot: i,
                 client,
                 rid: request,
             }),
@@ -689,12 +681,10 @@ impl<'worker> Server<'worker> {
         observe: &mut impl FnMut(Event),
     ) -> Result<(), Error> {
         if let Some(MutationResponse { request, reply }) = response
-            && self
-                .peers
-                .get(request.slot)
-                .is_some_and(|p| request.belongs_to(&p.client))
+            && let Some(slot) = self.peers.find(&request.client)
         {
-            self.business(request.slot, request.rid, reply, observe)?;
+            self.business(slot, request.rid, reply, observe)?;
+            self.peers.resume_owner(slot);
         }
         Ok(())
     }
@@ -765,6 +755,29 @@ impl<'worker> Server<'worker> {
             }
         }
     }
+    fn dispatch_input(
+        &mut self,
+        slot: PackedSlot,
+        now: u64,
+        observe: &mut impl FnMut(Event),
+    ) -> Poll<Result<Progress, Error>> {
+        match self.process(slot, now, observe) {
+            Ok(true) => Poll::Ready(Ok(Progress::Activity)),
+            Ok(false) => {
+                self.peers.wait_for_writer(slot);
+                Poll::Pending
+            }
+            Err(Error::Protocol(Fault::Capacity | Fault::WouldBlock)) => {
+                self.peers.retry_input(slot);
+                Poll::Pending
+            }
+            Err(Error::Protocol(error)) => {
+                self.close_index(slot, CloseCause::Protocol(error), observe);
+                Poll::Ready(Ok(Progress::Activity))
+            }
+            Err(error) => Poll::Ready(Err(error)),
+        }
+    }
     fn read_peer(
         &mut self,
         cx: &mut Context<'_>,
@@ -772,21 +785,11 @@ impl<'worker> Server<'worker> {
         now: u64,
         observe: &mut impl FnMut(Event),
     ) -> Poll<Result<Progress, Error>> {
-        if self.shutdown.is_some() {
+        if self.shutdown.is_some() || self.peers.writer_waiting(i) {
             return Poll::Pending;
         }
         if self.peers.get(i).is_some_and(|p| p.io.frame().is_some()) {
-            return match self.process(i, now, observe) {
-                Ok(true) => Poll::Ready(Ok(Progress::Activity)),
-                Ok(false) | Err(Error::Protocol(Fault::Capacity | Fault::WouldBlock)) => {
-                    Poll::Pending
-                }
-                Err(Error::Protocol(e)) => {
-                    self.close_index(i, CloseCause::Protocol(e), observe);
-                    Poll::Ready(Ok(Progress::Activity))
-                }
-                Err(e) => Poll::Ready(Err(e)),
-            };
+            return self.dispatch_input(i, now, observe);
         }
         match self.peers.get_mut(i).ok_or(Fault::Stale)?.io.poll_read(cx) {
             Poll::Pending => Poll::Pending,
@@ -812,12 +815,12 @@ impl<'worker> Server<'worker> {
         now: u64,
         observe: &mut impl FnMut(Event),
     ) -> Poll<Result<Progress, Error>> {
-        let native = Instant::now();
-        let (p, deadline) = self.peers.timed(i).ok_or(Fault::Stale)?;
-        if deadline.is_some_and(|d| native >= d)
-            || self.notify.as_ref().is_some_and(|n| {
-                native >= n.until
-                    && p.streams
+        let peer = self.peers.get(i).ok_or(Fault::Stale)?;
+        if self.peers.expired(i)
+            || self.notify.as_ref().is_some_and(|notification| {
+                Instant::now() >= notification.until
+                    && peer
+                        .streams
                         .monitor()
                         .is_some_and(MonitorState::delivery_pending)
             })
@@ -826,17 +829,17 @@ impl<'worker> Server<'worker> {
             return Poll::Ready(Ok(Progress::Activity));
         }
         if self.shutdown.is_some()
-            && !p.has_output()
+            && !peer.has_output()
             && !self
                 .pending
                 .as_ref()
-                .and_then(|x| x.request.as_ref())
-                .is_some_and(|request| request.belongs_to(&p.client))
+                .and_then(|pending| pending.request.as_ref())
+                .is_some_and(|request| request.belongs_to(&peer.client))
             && !self
                 .notify
                 .as_ref()
-                .and_then(|x| x.response.as_ref())
-                .is_some_and(|response| response.request.belongs_to(&p.client))
+                .and_then(|notification| notification.response.as_ref())
+                .is_some_and(|response| response.request.belongs_to(&peer.client))
         {
             self.close_index(i, CloseCause::Shutdown, observe);
             return Poll::Ready(Ok(Progress::Activity));
@@ -878,6 +881,40 @@ impl<'worker> Server<'worker> {
                 }
                 return progress;
             }
+        }
+        Poll::Pending
+    }
+    fn poll_peers(
+        &mut self,
+        cx: &mut Context<'_>,
+        now: u64,
+        observe: &mut impl FnMut(Event),
+    ) -> Poll<Result<Progress, Error>> {
+        let ready = self.peers.begin(cx.waker());
+        let can_resume =
+            self.shutdown.is_none() && self.peers.has_waiter() && self.mutation_available();
+        if can_resume && let Some(slot) = self.peers.next_waiter() {
+            if self.peers.expired(slot) {
+                self.close_index(slot, CloseCause::Deadline, observe);
+                return Poll::Ready(Ok(Progress::Activity));
+            }
+            let progress = self.dispatch_input(slot, now, observe);
+            if progress.is_ready() {
+                self.peers.schedule(slot);
+                return progress;
+            }
+        }
+        if ready {
+            while let Some((slot, waker)) = self.peers.next_ready() {
+                let progress = self.peer(&mut Context::from_waker(&waker), slot, now, observe);
+                if progress.is_ready() {
+                    self.peers.schedule(slot);
+                    return progress;
+                }
+            }
+        }
+        if can_resume && self.peers.has_waiter() {
+            cx.waker().wake_by_ref();
         }
         Poll::Pending
     }
@@ -964,21 +1001,7 @@ impl<'worker> Server<'worker> {
                     Ok(false) => Poll::Pending,
                     Err(error) => Poll::Ready(Err(error)),
                 },
-                Turn::Peer => {
-                    let mut progress = Poll::Pending;
-                    let count = self.peers.len();
-                    for at in self.peers.positions_from(self.cursor) {
-                        let (slot, _) = self.peers.at(at).ok_or(Fault::Stale)?;
-                        let step = self.peer(cx, slot, now, observe);
-                        if step.is_ready() {
-                            // A close moves the tail here; let that peer take the next turn.
-                            self.cursor = at + usize::from(self.peers.len() == count);
-                            progress = step;
-                            break;
-                        }
-                    }
-                    progress
-                }
+                Turn::Peer => self.poll_peers(cx, now, observe),
                 Turn::Accept => self.accept(cx, listeners, observe),
             };
             if progress.is_ready() {
@@ -1010,17 +1033,12 @@ impl<'worker> Server<'worker> {
         until: Option<Instant>,
         observe: &mut impl FnMut(Event),
     ) -> Poll<Result<Progress, Error>> {
-        if self.yield_due {
-            self.yield_due = false;
-            cx.waker().wake_by_ref();
-            return Poll::Pending;
-        }
+        std::task::ready!(self.activities.poll_turn(cx));
         let result = self.poll_inner(cx, listeners, until, observe);
-        if matches!(&result, Poll::Ready(Err(_))) {
-            self.close_all(observe);
-        }
-        if matches!(&result, Poll::Ready(Ok(Progress::Activity))) {
-            self.yield_due = true;
+        match &result {
+            Poll::Ready(Err(_)) => self.close_all(observe),
+            Poll::Ready(Ok(Progress::Activity)) => {}
+            Poll::Ready(Ok(_)) | Poll::Pending => self.activities.reset(),
         }
         result
     }

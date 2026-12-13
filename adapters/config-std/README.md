@@ -42,8 +42,11 @@ to inspect borrowed tokens one at a time. Returning `false` stops the scan with
 
 Use `get_optional_number`, `get_optional_size`, `get_optional_time` or
 `get_optional_yesno` when a service supplies a default. These methods look up
-the option once and keep conversion errors separate from absence. The service
-still owns its defaults, ranges and combinations of settings.
+the option once and keep conversion errors separate from absence. For a native
+count or byte size, pass the result to `usize_or`, for example
+`usize_or(config.get_optional_size(section, key)?, default)?`. A present
+value that exceeds `usize` fails rather than selecting the default. The
+service still owns its defaults, ranges and combinations of settings.
 
 ## Filename contexts and includes
 
@@ -132,6 +135,11 @@ See [UPSTREAM.md](UPSTREAM.md) for source quirks and reference commands, and
 [testing](../../tests/README.md) for native and official C comparison groups.
 
 ## Caller-owned output namespaces
+
+Use `Configuration::serialize_bounded` when the destination has a smaller
+byte budget. It checks the size of the escaped INI before allocating the
+image. A caller-only excess returns `Ok(None)`; exceeding the configuration's
+own limit still returns `Error::Capacity`.
 
 `Configuration::write_serialized_in` publishes bytes from this owner's serializer
 relative to an original native directory and exact child name. The caller owns

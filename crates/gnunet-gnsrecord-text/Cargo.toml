@@ -9,10 +9,12 @@ license.workspace = true
 default = []
 
 [dependencies]
+base64ct.workspace = true
 gnunet-dns.workspace = true
 gnunet-gnsrecord.workspace = true
 gnunet-types.workspace = true
 gnunet-wire = { workspace = true, features = ["messenger-records"] }
+itoa.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]

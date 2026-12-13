@@ -83,6 +83,7 @@ impl Heap {
             .reclamation
             .prepare(self.index.rows(), change.upsert())?;
         let values = &mut self.values;
+        let trim = change.prepare_trim(values.len(), values);
         self.index.transact(
             change,
             0,
@@ -102,7 +103,9 @@ impl Heap {
                 orders.publish(event);
             },
             || Ok(()),
-        )
+        )?;
+        trim.publish(values);
+        Ok(())
     }
 }
 

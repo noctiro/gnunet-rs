@@ -85,23 +85,13 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
             Some(row) => &row.row,
             None => self.rows[index].as_ref().ok_or(Error::NotFound)?,
         };
-        let (uid, value, persistent, first) =
-            (row.uid, row.value, row.persistent, row.watches.first);
-        let names = new.as_ref().map_or(0, |row| row.row.names.retained_bytes());
-        let needed = [
-            self.rows
-                .len()
-                .max(index.checked_add(1).ok_or(Error::Overflow)?),
-            self.clients.len(),
-            watch_slots,
-            self.events.slots.needed(usize::from(value != 0))?,
-        ];
-        let plan = self.reserve(needed, names)?;
-        self.commit_reservation(plan);
-        if let Some(row) = new {
-            self.order = row.row.row_order;
-            self.install_row(row);
-        }
+        let (uid, value, persistent, first) = (
+            row.links.uid(),
+            row.value,
+            row.persistent,
+            row.watches.first,
+        );
+        self.admit_effects(new, watch_slots, usize::from(value != 0))?;
         let owner = &mut self.clients[client_index];
         let slot = self.watches.insert(Watch {
             client,

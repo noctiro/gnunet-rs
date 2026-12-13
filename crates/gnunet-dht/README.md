@@ -49,15 +49,24 @@ the key and all eight request-ID bytes. Closing a publishing client leaves an
 already accepted cache entry intact. A local PUT has no storage or replication
 acknowledgement.
 
-Cache rows grow with admitted work. The local cache stage of an IPC GET uses
-the exact query key. Eligible peer GETs can visit the configured nearest
-distinct keys in XOR order, with the freshest expiration first for equal keys.
+Cache rows grow with admitted work. A PUT uses the same key range for duplicate
+detection and placement, adjusting the insertion point for planned evictions.
+The local cache stage of an IPC GET uses the exact query key. Eligible peer
+GETs can visit the configured nearest distinct keys in XOR order, with the
+freshest expiration first for equal keys.
 Both visit rows directly and can stop at a terminal reply. An entry remains
 valid at its exact expiration. Cache hits revalidate at lookup time. Expired
 entries are reclaimed first under pressure; forwarding can still proceed when
 retention fails.
 Replication and demultiplexing policy determine whether a peer PUT is eligible
 for local storage.
+
+The volatile cache builds a bounded slot heap on demand under pressure. It
+ranks live rows by routing proximity, expiration and insertion order. A change
+of local identity or an expiry sweep that removes rows discards the index.
+If a row may have expired, the heap minimum cannot free the required resource,
+or index allocation fails, selection can scan the rows instead. Multi-row
+evictions are planned before any payload is released.
 
 The monitor event for a local GET precedes its immediate cache replies. When
 an accepted block produces both replies and a block notice,

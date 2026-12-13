@@ -14,9 +14,7 @@ use gnunet_fs::client::{Client as PureClient, Epoch, Failure, Transmission};
 pub use gnunet_fs::client::{Instance, Limits as ProtocolLimits, SeenReplay};
 use gnunet_service_runtime::{
     clock::{Deadline, RuntimeClock},
-    framing::{
-        Accounting, Budget, Class, Limits as FrameLimits, OwnedFrame, ReadStep, ReceiveStorage,
-    },
+    framing::{Class, Limits as FrameLimits, OwnedFrame, ReadStep, ReceiveStorage},
 };
 use gnunet_types::{AbsoluteTime, Error as ProtocolError};
 pub use gnunet_wire::official::fs::{BlockType, ClientPut, Request, Search};
@@ -49,16 +47,7 @@ impl Default for Limits {
 }
 impl Limits {
     fn framing(self) -> FrameLimits {
-        FrameLimits {
-            frame_bytes: self.frame_bytes,
-            ordinary: Budget {
-                frames: 1,
-                bytes: self.frame_bytes,
-            },
-            reserved: Budget::default(),
-            accounting: Accounting::Retained,
-            io_slice_bytes: self.io_slice_bytes,
-        }
+        FrameLimits::single_frame(self.frame_bytes, self.io_slice_bytes)
     }
 }
 

@@ -1,5 +1,5 @@
 use crate::Failure;
-use gnunet_config::Configuration;
+use gnunet_config::{Configuration, usize_or};
 use gnunet_rest_host::Limits;
 use gnunet_service_runtime::{
     credentials::UnixAccess,
@@ -11,10 +11,7 @@ use std::time::Duration;
 use zeroize::Zeroizing;
 const LOCAL: &[u8] = b"rest-rust";
 fn n(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(c.get_optional_number(LOCAL, key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(c.get_optional_number(LOCAL, key)?, default)?)
 }
 fn duration(c: &Configuration, key: &[u8], default: u64) -> Result<Duration, Failure> {
     let us = c.get_optional_time(LOCAL, key)?.unwrap_or(default);

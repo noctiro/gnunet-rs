@@ -312,7 +312,7 @@ impl std::fmt::Debug for Response {
 pub struct Context<'a, I: gnunet_dns::Idna> {
     #[cfg(feature = "oidc")]
     pub(crate) oidc_port: Option<&'a crate::oidc::Provider>,
-    pub(crate) configuration: Option<&'a crate::config::Port>,
+    configuration: Option<crate::config::Requests<'a>>,
     pub(crate) gns_port: Option<&'a crate::gns::Gns>,
     pub(crate) instances: Instances<'a>,
     pub(crate) sources: Sources,
@@ -378,11 +378,13 @@ impl<'a, I: gnunet_dns::Idna> Context<'a, I> {
         Ok(self)
     }
     /// Attach the explicit CONFIG worker port, whose Driver the caller must poll.
+    /// This context and the port both constrain GET output and POST JSON. The
+    /// tighter bound applies independently for each quota, without changing the port.
     pub fn with_configuration(mut self, port: &'a crate::config::Port) -> Result<Self, Error> {
         if !Arc::ptr_eq(&self.clock, &port.clock()) {
             return Err(Fault::Conflict.into());
         }
-        self.configuration = Some(port);
+        self.configuration = Some(port.bind(&self.limits));
         Ok(self)
     }
     /// Attach an existing query client endpoint, never a resolver/service backend.
@@ -402,6 +404,9 @@ impl<'a, I: gnunet_dns::Idna> Context<'a, I> {
     /// the canonical subscription, so repeated revision races cannot extend it.
     /// Cancellation drops the inner future and every actual original MQ it owns.
     pub async fn execute(&self, request: OwnedRequest) -> Result<Response, Error> {
+        if request.body.len() > self.limits.bytes {
+            return Err(Fault::TooLarge.into());
+        }
         let hard = Instant::now()
             .checked_add(self.limits.lifetime)
             .ok_or(Fault::Overflow)?;
@@ -500,13 +505,18 @@ impl<'a, I: gnunet_dns::Idna> Context<'a, I> {
     ) -> Result<Response, Error> {
         use Endpoint::*;
         match request.endpoint {
-            Copying => Ok(Response {
-                status: 200,
-                body: copy(gnunet_rest::COPYING)?,
-                content_type: b"text/plain",
-                service_status: None,
-                headers: Vec::new(),
-            }),
+            Copying => {
+                if gnunet_rest::COPYING.len() > self.limits.output_bytes {
+                    return Err(Fault::Capacity.into());
+                }
+                Ok(Response {
+                    status: 200,
+                    body: copy(gnunet_rest::COPYING)?,
+                    content_type: b"text/plain",
+                    service_status: None,
+                    headers: Vec::new(),
+                })
+            }
             Options(family) => self.options(family),
             ConfigGet => self
                 .configuration

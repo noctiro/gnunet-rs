@@ -10,7 +10,7 @@ use gnunet_pils::{HelloLimits, MasterKey, Profile, Service};
 use gnunet_service_runtime::{
     clock::SystemClock,
     connection::Connection,
-    framing::{Accounting, Budget, Limits as Framing},
+    framing::Limits as Framing,
     local::{Listener, Stream},
 };
 use gnunet_wire::official::cadet::{Request, Response};
@@ -196,16 +196,7 @@ async fn fixture_with_limits(
     limits.validate()?;
     let io = Framed::new(
         Connection::from_unix(accepted),
-        Framing {
-            frame_bytes: 512,
-            ordinary: Budget {
-                frames: 1,
-                bytes: 512,
-            },
-            reserved: Budget::default(),
-            accounting: Accounting::Retained,
-            io_slice_bytes: 1,
-        },
+        Framing::single_frame(512, 1),
     )?;
     let startup = Arrival::capture(clock.as_ref(), &limits)?.start()?;
     let registry = Rc::new(Registry::new(limits, 0)?);

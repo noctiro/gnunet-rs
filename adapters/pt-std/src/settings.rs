@@ -1,6 +1,6 @@
 //! Actual official `[pt]` switches, with explicit finite Rust resource policy.
 use crate::{Failure, Limits};
-use gnunet_config::Configuration;
+use gnunet_config::{Configuration, usize_or};
 use gnunet_pt::{core, packet::Families};
 use std::time::Duration;
 /// Effective actual daemon policy. Reading performs no native/provider work.
@@ -21,10 +21,7 @@ fn flag(c: &Configuration, key: &[u8]) -> Result<bool, Failure> {
     Ok(c.get_optional_yesno(b"pt", key)?.unwrap_or(false))
 }
 fn number(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(c.get_optional_number(b"pt-rust", key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(c.get_optional_number(b"pt-rust", key)?, default)?)
 }
 fn duration(c: &Configuration, key: &[u8], default: Duration) -> Result<Duration, Failure> {
     let d = c

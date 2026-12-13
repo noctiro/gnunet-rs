@@ -2,7 +2,6 @@
 use crate::{
     Cause,
     budget::Budget,
-    control::Control,
     options::Settings,
     output::{LookupTimer, Output, Projection},
 };
@@ -10,7 +9,7 @@ use gnunet_client_host::{EndpointSource, LiveConfiguration};
 use gnunet_gns_api_host::lookup;
 use gnunet_gns_client_host as gns;
 use gnunet_identity_client_host as identity;
-use gnunet_program_host::reporting::Reporter;
+use gnunet_program_host::{foreground::Stop as Control, reporting::Reporter};
 use gnunet_resolver_broker::{BrokerError, Context as Broker, Driver, DriverEvent};
 use gnunet_service_runtime::clock::RuntimeClock;
 use gnunet_service_startup::ParentControl;

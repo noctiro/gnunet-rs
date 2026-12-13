@@ -23,7 +23,7 @@ pub(crate) struct Stamp {
     pub times: FileTimes,
 }
 impl Stamp {
-    fn from_info(info: EntryInfo) -> Result<Self, SourceError> {
+    pub(super) fn from_info(info: EntryInfo) -> Result<Self, SourceError> {
         let (
             kind,
             FileInfo {
@@ -102,15 +102,15 @@ pub(crate) fn is_unavailable(error: &SourceError) -> bool {
 }
 
 pub(crate) fn open_observed(
-    parent: &File,
+    parent: &Directory,
     original: Stamp,
     name: &Name,
 ) -> Result<File, SourceError> {
-    if stamp(parent)? != original {
+    if stamp(parent.as_file())? != original {
         return Err(SourceError::Changed);
     }
-    let (file, info) = observe(&Directory::from_file(parent)?, &name.native)?;
-    if Stamp::from_info(info)? != name.stamp || stamp(parent)? != original {
+    let (file, info) = observe(parent, &name.native)?;
+    if Stamp::from_info(info)? != name.stamp || stamp(parent.as_file())? != original {
         return Err(SourceError::Changed);
     }
     Ok(file)
@@ -118,7 +118,7 @@ pub(crate) fn open_observed(
 /// One sorted directory listing, with an independent native enumeration cursor.
 /// Only the parent handle stays open; child observations close immediately.
 pub(crate) struct FrameSource {
-    pub file: File,
+    pub directory: Directory,
     pub stamp: Stamp,
     pub names: Vec<Name>,
     pub names_bytes: usize,
@@ -191,7 +191,7 @@ impl FrameSource {
         if original.kind != Kind::Directory {
             return Err(SourceError::Unsupported);
         }
-        let parent = Directory::from_file(&file)?;
+        let parent = Directory::from_owned_file(file)?;
         let mut names = Vec::new();
         let mut names_bytes = 0_usize;
         for (index, entry) in parent.entries()?.enumerate() {
@@ -225,12 +225,12 @@ impl FrameSource {
         if names
             .windows(2)
             .any(|pair| pair[0].native == pair[1].native)
-            || stamp(&file)? != original
+            || stamp(parent.as_file())? != original
         {
             return Err(SourceError::Changed);
         }
         Ok(Self {
-            file,
+            directory: parent,
             stamp: original,
             names,
             names_bytes,
@@ -245,7 +245,7 @@ impl FrameSource {
     }
 
     pub fn verify(&self) -> Result<(), SourceError> {
-        if stamp(&self.file)? != self.stamp {
+        if stamp(self.directory.as_file())? != self.stamp {
             return Err(SourceError::Changed);
         }
         Ok(())
@@ -255,6 +255,6 @@ impl FrameSource {
             .names
             .get(index)
             .ok_or(SourceError::Protocol(gnunet_types::Error::InvalidInput))?;
-        open_observed(&self.file, self.stamp, name)
+        open_observed(&self.directory, self.stamp, name)
     }
 }

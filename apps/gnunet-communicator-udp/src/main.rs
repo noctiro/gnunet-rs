@@ -1,7 +1,6 @@
 //! Official UDP PROGRAM entry point.
 #![deny(unsafe_code)]
 
-mod control;
 mod early;
 mod identity;
 mod program;

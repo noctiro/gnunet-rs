@@ -7,10 +7,9 @@ use gnunet::clients::peerstore::{
 use std::{
     error::Error,
     ffi::{OsStr, OsString},
-    fs::File,
     future::{Future, poll_fn},
     io::{self, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     pin::Pin,
     task::Poll,
     time::Duration,
@@ -43,6 +42,24 @@ fn text(value: &OsStr) -> Result<&str> {
         .to_str()
         .ok_or_else(|| "expected UTF-8 argument".into())
 }
+
+fn value_file(path: &Path) -> Result<Vec<u8>> {
+    #[cfg(unix)]
+    let file = gnunet_native::filesystem::open_regular(path)?;
+    #[cfg(not(unix))]
+    let file = {
+        let file = std::fs::File::open(path)?;
+        file.metadata()?.is_file().then_some(file)
+    };
+    let file = file.ok_or("VALUE_FILE must be a regular file")?;
+    let mut value = Vec::new();
+    file.take(65_536).read_to_end(&mut value)?;
+    if value.len() > 65_535 {
+        return Err("value exceeds the official frame limit".into());
+    }
+    Ok(value)
+}
+
 fn parse(args: &[OsString]) -> Result<Command> {
     let action = match args.first().map(OsString::as_os_str) {
         Some(value) if value == "store" => Action::Store,
@@ -70,14 +87,7 @@ fn parse(args: &[OsString]) -> Result<Command> {
     if action == Action::Store {
         command.peer = Some(peer(&args[3])?);
         command.key = Some(text(&args[4])?.as_bytes().to_vec());
-        let file = File::open(&args[5])?;
-        if !file.metadata()?.is_file() {
-            return Err("VALUE_FILE must be a regular file".into());
-        }
-        file.take(65_536).read_to_end(&mut command.value)?;
-        if command.value.len() > 65_535 {
-            return Err("value exceeds the official frame limit".into());
-        }
+        command.value = value_file(Path::new(&args[5]))?;
     }
     let mut at = required;
     while at < args.len() {
@@ -126,6 +136,28 @@ fn parse(args: &[OsString]) -> Result<Command> {
     }
     Ok(command)
 }
+
+#[test]
+fn store_value_requires_a_bounded_regular_file() -> Result<()> {
+    let directory = gnunet_test_fixtures::private_directory()?;
+    let path = directory.path().join("value");
+    assert!(value_file(directory.path()).is_err());
+    assert!(
+        matches!(value_file(&path), Err(error) if error.downcast_ref::<io::Error>()
+        .is_some_and(|cause| cause.kind() == io::ErrorKind::NotFound))
+    );
+    for size in [0, 1, 65_535] {
+        let value = vec![0xa5; size];
+        std::fs::write(&path, &value)?;
+        assert_eq!(value_file(&path)?, value);
+    }
+    std::fs::write(&path, vec![0; 65_536])?;
+    assert!(
+        matches!(value_file(&path), Err(error) if error.to_string() == "value exceeds the official frame limit")
+    );
+    Ok(())
+}
+
 fn row(out: &mut impl Write, value: serde_json::Value) -> Result<()> {
     serde_json::to_writer(&mut *out, &value)?;
     writeln!(out)?;

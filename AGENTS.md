@@ -10,9 +10,9 @@ failures and recovery. Choose Rust internals for clarity and performance.
 Extend capabilities without changing defaults or adding private wire modes.
 
 For open-ended work, take the highest-impact actionable gap in
-[Implementation status](IMPLEMENTATION_STATUS.md). Record confirmed upstream
-blockers there with the affected version, direction and condition for resuming
-work. Continue with independent tasks.
+[Implementation status](IMPLEMENTATION_STATUS.md) within the requested scope.
+Record confirmed upstream blockers there with the affected version, direction
+and condition for resuming work. Continue with independent tasks in scope.
 
 ## Design and ownership
 
@@ -42,26 +42,32 @@ work. Continue with independent tasks.
 - Borrow for inspection, move buffers between owners and reuse storage on hot
   paths. Charge zero-copy views for the backing allocations they keep alive.
   Copy a small slice when retaining its backing would exceed the budget.
-- Measure latency, throughput or peak memory on the same
-  [workload](tools/performance/README.md) before claiming a gain.
+- Compare latency, throughput or peak memory before and after on the same
+  [workload](tools/performance/README.md) and build settings. Report material
+  regressions alongside gains. Limit claims to what the benchmark measures.
 
 ## Reuse and upgrades
 
-- Before implementing a capability, check the workspace, standard library and
-  maintained crates for existing solutions. Weigh API fit, maintenance, license,
-  MSRV, target support, transitive dependencies, build time and runtime cost.
+- Check the standard library, workspace and existing dependencies first.
+  Replace custom code when reuse simplifies the owning layer while preserving
+  observable behavior and resource bounds. Keep GNUnet-specific rules local.
+- Before adding a dependency, compare maintained crates with the local solution.
+  Weigh adapter code, maintenance, license, MSRV, target support, transitive
+  dependencies, build time and runtime cost.
 - When upgrading Rust or a dependency, read upstream release notes for the
   full upgrade range. Check fixes, new APIs and changed defaults against actual
   call sites. Adopt useful improvements and remove superseded code.
 - Share versions in the workspace and select features at the consumer. Follow
   the [update procedure](tools/README.md#dependency-updates) for cooldowns and
-  lockfiles. Check affected production targets and features. Extend the
-  [architecture checks](tools/README.md#architecture-checks) for new rules.
+  lockfiles. For dependency or feature changes, run the applicable
+  [architecture checks](tools/README.md#architecture-checks) and verify affected
+  production targets and feature sets. Extend the checks for new enforceable rules.
 
 ## Verification
 
-- Test observable success and failure paths. Reuse cases across implementations
-  of the same contract. Test differences at the boundary that owns them.
+- Test observable success and failure paths. For a replacement, run the same
+  boundary cases against both implementations. Resolve discrepancies against
+  the contract, not by assuming the old implementation is correct.
 - Run the [smallest applicable profile](tests/README.md#verification-commands).
   Use one local build job when resources are tight; leave heavy runs to CI.
 - Fix lint causes. Justify [exceptions](ARCHITECTURE.md#lint-exceptions) on the
@@ -70,8 +76,9 @@ work. Continue with independent tasks.
 - Reuse verified inputs while their owner can guarantee they are unchanged.
   Keep CI artifacts for downstream jobs, releases or failure diagnosis.
   Store generated evidence under `target/`.
-- Remove source gaps once production paths and focused checks pass. Track
-  platform runs and C interoperability in
+- Remove source gaps once production paths and focused checks pass. Distinguish
+  cross-compilation from execution and Rust-only tests from comparisons with
+  the named C revision. Track platform runs and C interoperability in
   [release acceptance](spec/gnunet/external/RELEASE.md).
 
 ## Documentation

@@ -429,7 +429,6 @@ pub(super) const POLICIES: &[Policy] = &[
             "gnunet-pils",
             "gnunet-pils-host",
             "gnunet-program-host",
-            "gnunet-resolver-broker",
             "gnunet-service-runtime",
             "gnunet-service-startup",
             "gnunet-types",
@@ -490,6 +489,7 @@ pub(super) const POLICIES: &[Policy] = &[
         name: "gnunet-conversation-audio-host",
         directory: "adapters/conversation-audio-std",
         dependencies: &[
+            "crc",
             "getrandom",
             "gnunet-native",
             "gnunet-types",
@@ -563,7 +563,6 @@ pub(super) const POLICIES: &[Policy] = &[
         dependencies: &[
             "gnunet-abd",
             "gnunet-abd-client-host",
-            "gnunet-client-host",
             "gnunet-config",
             "gnunet-gnsrecord",
             "gnunet-gnsrecord-text",
@@ -572,7 +571,6 @@ pub(super) const POLICIES: &[Policy] = &[
             "gnunet-idna",
             "gnunet-namestore-client-host",
             "gnunet-program-host",
-            "gnunet-resolver-broker",
             "gnunet-service-runtime",
             "gnunet-service-startup",
             "gnunet-types",
@@ -731,9 +729,6 @@ pub(super) const POLICIES: &[Policy] = &[
             "gnunet-scalarproduct-client-host",
             "gnunet-config",
             "gnunet-program-host",
-            "gnunet-client-host",
-            "gnunet-resolver-broker",
-            "gnunet-service-runtime",
             "gnunet-service-startup",
             "num-bigint",
             "sha2",
@@ -845,7 +840,6 @@ pub(super) const POLICIES: &[Policy] = &[
             "gnunet-service-runtime",
             "gnunet-service-startup",
             "gnunet-types",
-            "tokio",
         ],
     },
     Policy {
@@ -898,20 +892,17 @@ pub(super) const POLICIES: &[Policy] = &[
             "gnunet-service-startup",
             "gnunet-types",
             "gnunet-wire",
-            "tokio",
         ],
     },
     Policy {
         name: "gnunet-rps-command",
         directory: "apps/gnunet-rps",
         dependencies: &[
-            "gnunet-client-host",
             "gnunet-config",
             "gnunet-program-host",
-            "gnunet-resolver-broker",
             "gnunet-rps-client-host",
-            "gnunet-service-runtime",
             "gnunet-service-startup",
+            "gnunet-types",
             "tokio",
         ],
     },
@@ -980,7 +971,6 @@ pub(super) const POLICIES: &[Policy] = &[
             "gnunet-client-host",
             "gnunet-program-host",
             "gnunet-resolver-broker",
-            "gnunet-service-runtime",
             "gnunet-service-startup",
             "tokio",
         ],
@@ -1059,7 +1049,13 @@ pub(super) const POLICIES: &[Policy] = &[
     Policy {
         name: "gnunet-transport-quic",
         directory: "crates/gnunet-transport-quic",
-        dependencies: &["gnunet-resources", "gnunet-types", "gnunet-wire", "zeroize"],
+        dependencies: &[
+            "gnunet-resources",
+            "gnunet-types",
+            "gnunet-wire",
+            "itoa",
+            "zeroize",
+        ],
     },
     Policy {
         name: "gnunet-transport-dv-bridge-host",
@@ -1189,7 +1185,6 @@ pub(super) const POLICIES: &[Policy] = &[
             "gnunet-pils",
             "gnunet-program-host",
             "gnunet-resolver-broker",
-            "gnunet-service-runtime",
             "gnunet-service-startup",
             "gnunet-unix-communicator-host",
             "tokio",
@@ -1431,6 +1426,7 @@ pub(super) const POLICIES: &[Policy] = &[
         name: "gnunet-http-host",
         directory: "adapters/http-std",
         dependencies: &[
+            "base64ct",
             "gnunet-types",
             "gnunet-client-host",
             "gnunet-service-runtime",
@@ -1864,7 +1860,6 @@ pub(super) const POLICIES: &[Policy] = &[
             "gnunet-client-host",
             "gnunet-program-host",
             "gnunet-resolver-broker",
-            "gnunet-service-runtime",
             "gnunet-service-startup",
             "tokio",
         ],
@@ -1961,6 +1956,7 @@ pub(super) const POLICIES: &[Policy] = &[
         name: "gnunet-service-messenger",
         directory: "apps/gnunet-service-messenger",
         dependencies: &[
+            "base16ct",
             "gnunet-client",
             "gnunet-client-host",
             "gnunet-config",
@@ -1980,6 +1976,8 @@ pub(super) const POLICIES: &[Policy] = &[
         name: "gnunet-rest",
         directory: "crates/gnunet-rest",
         dependencies: &[
+            "base64ct",
+            "memchr",
             "gnunet-types",
             "gnunet-wire",
             "gnunet-gnsrecord",
@@ -2153,7 +2151,6 @@ pub(super) const POLICIES: &[Policy] = &[
             "gnunet-native",
             "gnunet-program-host",
             "gnunet-resolver-broker",
-            "gnunet-service-runtime",
             "gnunet-service-startup",
             "gnunet-wire",
             "gnunet-zoneimport-host",
@@ -2175,10 +2172,12 @@ pub(super) const POLICIES: &[Policy] = &[
         name: "gnunet-gnsrecord-text",
         directory: "crates/gnunet-gnsrecord-text",
         dependencies: &[
+            "base64ct",
             "gnunet-dns",
             "gnunet-gnsrecord",
             "gnunet-types",
             "gnunet-wire",
+            "itoa",
             "zeroize",
         ],
     },
@@ -2203,6 +2202,7 @@ pub(super) const POLICIES: &[Policy] = &[
         name: "gnunet-reclaim-credentials",
         directory: "crates/gnunet-reclaim-credentials",
         dependencies: &[
+            "base64ct",
             "gnunet-json",
             "gnunet-reclaim",
             "gnunet-types",
@@ -2750,7 +2750,6 @@ pub(super) const POLICIES: &[Policy] = &[
             "gnunet-resolver-broker",
             "gnunet-service-runtime",
             "gnunet-service-startup",
-            "tokio",
         ],
     },
     Policy {
@@ -2963,6 +2962,7 @@ pub(super) const POLICIES: &[Policy] = &[
         directory: "adapters/fs-std",
         dependencies: &[
             "aes",
+            "base16ct",
             "brotli-decompressor",
             "crypto-bigint",
             "crypto-primes",
@@ -3001,6 +3001,7 @@ pub(super) const POLICIES: &[Policy] = &[
             "jpxl-decode",
             "jpxl-entropy",
             "md-5",
+            "memchr",
             "p256",
             "p384",
             "p521",
@@ -3071,6 +3072,7 @@ pub(super) const POLICIES: &[Policy] = &[
             "gnunet-wire",
             "gnunet-crypto",
             "gnunet-session-crypto",
+            "itoa",
             "libm",
             "subtle",
             "zeroize",
@@ -3247,7 +3249,6 @@ pub(super) const POLICIES: &[Policy] = &[
         dependencies: &[
             "gnunet-program-host",
             "gnunet-config",
-            "gnunet-service-runtime",
             "gnunet-service-startup",
             "gnunet-udp-communicator-runtime",
             "tokio",
@@ -3356,7 +3357,6 @@ pub(super) const POLICIES: &[Policy] = &[
             "gnunet-client-host",
             "gnunet-config",
             "gnunet-resolver-broker",
-            "gnunet-service-runtime",
             "gnunet-service-startup",
             "gnunet-types",
             "tokio",
@@ -3559,6 +3559,8 @@ pub(super) const POLICIES: &[Policy] = &[
         name: "gnunet-transport",
         directory: "crates/gnunet-transport",
         dependencies: &[
+            "base64ct",
+            "itoa",
             "gnunet-nat",
             "zeroize",
             "gnunet-types",
@@ -3830,7 +3832,7 @@ pub(super) const POLICIES: &[Policy] = &[
     Policy {
         name: "gnunet-hash",
         directory: "crates/gnunet-hash",
-        dependencies: &["gnunet-types", "sha2", "zeroize"],
+        dependencies: &["crc", "gnunet-types", "sha2", "zeroize"],
     },
     Policy {
         name: "gnunet-eddsa",
@@ -3876,7 +3878,7 @@ pub(super) const POLICIES: &[Policy] = &[
     Policy {
         name: "gnunet-statistics",
         directory: "crates/gnunet-statistics",
-        dependencies: &["gnunet-types", "gnunet-wire"],
+        dependencies: &["gnunet-resources", "gnunet-types", "gnunet-wire"],
     },
     Policy {
         name: "gnunet-block",
@@ -3893,7 +3895,13 @@ pub(super) const POLICIES: &[Policy] = &[
     Policy {
         name: "gnunet-hello",
         directory: "crates/gnunet-hello",
-        dependencies: &["gnunet-types", "gnunet-wire", "gnunet-eddsa", "sha2"],
+        dependencies: &[
+            "gnunet-types",
+            "gnunet-wire",
+            "gnunet-eddsa",
+            "itoa",
+            "sha2",
+        ],
     },
     Policy {
         name: "gnunet-dns",
@@ -4155,7 +4163,7 @@ pub(super) const POLICIES: &[Policy] = &[
     Policy {
         name: "gnunet-config",
         directory: "adapters/config-std",
-        dependencies: &["nix", "gnunet-native"],
+        dependencies: &["nix", "gnunet-native", "gnunet-types"],
     },
     Policy {
         name: "gnunet-program-host",
@@ -4411,6 +4419,7 @@ pub(super) const POLICIES: &[Policy] = &[
             "gnunet-client",
             "gnunet-client-host",
             "gnunet-config",
+            "gnunet-resources",
             "gnunet-service-runtime",
             "gnunet-statistics",
             "gnunet-types",
@@ -4422,6 +4431,7 @@ pub(super) const POLICIES: &[Policy] = &[
         name: "gnunet-cli",
         directory: "apps/gnunet-cli",
         dependencies: &[
+            "base16ct",
             "gnunet",
             "gnunet-client",
             "gnunet-client-host",

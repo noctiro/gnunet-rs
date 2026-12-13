@@ -1,6 +1,7 @@
 //! Mature HTTP/1 and verified TLS with explicit sockets, Resolver and no spawned
 //! connection task. Proxy negotiation is bounded and tied to its original job.
 use crate::{Error, Fault};
+use base64ct::{Base64, Encoder};
 use std::{fmt, net::IpAddr};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use url::Url;
@@ -156,40 +157,25 @@ pub(crate) fn unescape(input: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
     Ok(out)
 }
 pub(crate) fn basic(user: &[u8], password: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut raw = copy(user)?;
-    raw.try_reserve(password.len() + 1)
-        .map_err(|_| Fault::Capacity)?;
-    raw.push(b':');
-    raw.extend_from_slice(password);
-    let n = raw
+    const PREFIX: &[u8] = b"Basic ";
+    let size = user
         .len()
-        .checked_add(2)
-        .and_then(|n| n.checked_div(3))
-        .and_then(|n| n.checked_mul(4))
-        .and_then(|n| n.checked_add(6))
+        .checked_add(password.len())
+        .and_then(|len| len.checked_add(1))
+        .and_then(|len| len.div_ceil(3).checked_mul(4))
+        .and_then(|len| len.checked_add(PREFIX.len()))
         .ok_or(Fault::Overflow)?;
-    let mut out = Vec::new();
-    out.try_reserve_exact(n).map_err(|_| Fault::Capacity)?;
-    out.extend_from_slice(b"Basic ");
-    for part in raw.chunks(3) {
-        let a = part[0];
-        let b = part.get(1).copied().unwrap_or(0);
-        let c = part.get(2).copied().unwrap_or(0);
-        out.push(TABLE[usize::from(a >> 2)]);
-        out.push(TABLE[usize::from((a & 3) << 4 | b >> 4)]);
-        out.push(if part.len() > 1 {
-            TABLE[usize::from((b & 15) << 2 | c >> 6)]
-        } else {
-            b'='
-        });
-        out.push(if part.len() > 2 {
-            TABLE[usize::from(c & 63)]
-        } else {
-            b'='
-        });
+    let mut out = Zeroizing::new(Vec::new());
+    out.try_reserve_exact(size).map_err(|_| Fault::Capacity)?;
+    out.extend_from_slice(PREFIX);
+    out.resize(size, 0);
+    let mut encoder =
+        Encoder::<Base64>::new(&mut out[PREFIX.len()..]).map_err(|_| Fault::Capacity)?;
+    for part in [user, b":", password] {
+        encoder.encode(part).map_err(|_| Fault::Capacity)?;
     }
-    Ok(Zeroizing::new(out))
+    encoder.finish().map_err(|_| Fault::Capacity)?;
+    Ok(out)
 }
 async fn socks5_auth(socket: &mut Socket, proxy: &Proxy) -> Result<(), Error> {
     if proxy.username.len() > 255 || proxy.password.len() > 255 {

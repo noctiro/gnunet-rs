@@ -84,6 +84,14 @@ first missing sequence and receive mask. A deadline is not a completed sample.
 
 ## Read the results
 
+For a Rust change, compare the original and modified builds on the same
+runner with identical inputs, feature selections and build options. Alternate
+the order of the two builds across trial pairs. Check results, refusals and
+completed work before comparing timing or memory; a request rejected by only
+one build is a behavior change, not a speedup. Keep these measurements
+separate from the paired Rust/C results. Use deterministic resource bounds
+in tests and investigate timing trends on an idle host.
+
 To render results outside CI:
 
 ```sh

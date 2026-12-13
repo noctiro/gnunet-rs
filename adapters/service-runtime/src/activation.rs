@@ -21,6 +21,8 @@ pub use unix::bind_private_with_backlog;
 pub use unix::bind_private_with_permissions;
 #[cfg(unix)]
 pub use unix::capture;
+#[cfg(unix)]
+pub use unix::parse_inherited_number;
 #[cfg(windows)]
 pub use windows::{ActivatedLocalSocket, ActivatedSocket, Activation};
 

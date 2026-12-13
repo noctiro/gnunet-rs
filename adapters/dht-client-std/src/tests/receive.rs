@@ -26,7 +26,7 @@ async fn next<'a>(client: &mut Client<'a>) -> Result<Progress<'a>, Failure> {
 }
 
 async fn read_original(client: &mut Client<'_>) -> Result<*const u8, Failure> {
-    let framed = client.physical.framed.as_mut().ok_or("no receive cursor")?;
+    let framed = client.channel.framing_mut().ok_or("no receive cursor")?;
     let mut partial_body = false;
     loop {
         match poll_fn(|cx| framed.poll_read(cx)).await? {

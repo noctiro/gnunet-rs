@@ -51,23 +51,37 @@ Windows applies local restrictions through the
 [original configured listener's DACL](../service-runtime/README.md#configured-local-listeners).
 
 The adapter runs one task with a bounded connection table and output buffers.
-The shared frame reader validates each header before reserving body storage.
+Each session slot includes 96 bytes of inline read-ahead storage. The shared
+reader delivers one frame per turn and validates its header against the current
+limits before reserving body storage, even for an already buffered request.
 The service limits growth against its total retained memory and accounts for
 actual buffer capacity. Large input caches are reclaimed when a connection
 waits at an empty frame boundary. Once replies and deferred notifications
 have drained, a waiting connection also returns excess send capacity to the
-service. The adapter polls
-acceptance and sessions in round-robin order, yields after each event and sleeps
-on readiness/idle timers. Core and host capacity failures close the responsible
-session and are reported; other clients continue. The idle timeout measures time
-without successful I/O progress, not a fixed total connection lifetime. `Duration::MAX` disables the idle policy for indefinite monitors.
+service. The retained budget includes the readiness queue's slot capacity and
+live wake registrations. Closing a trailing session trims vacant slots and
+reclaims sparse session and timeout storage without renumbering live sockets.
+The allocated core can reclaim unused trailing WATCH slots on disconnect.
+If other notifications are pending, their slots remain stable until the queue
+drains. The core keeps room for active subscriptions and retains connection
+generations so that stale client IDs cannot become valid.
+Each turn polls the ready sessions once and then the listeners. New wakes wait
+for the next turn. The adapter checks shutdown between events, yields after at
+most eight events and sleeps on readiness or idle timers when no connection can
+progress. Core and host capacity failures close the responsible session and are
+reported; other clients continue. The idle timeout measures time
+without successful I/O progress. Consuming staged bytes does not extend it.
+Finite timeouts use a charged deadline index; `Duration::MAX` disables both
+the idle policy and its index for indefinite monitors.
 
 SET, GET, WATCH and DISCONNECT use the core. Notifications cross connection
 boundaries and remain ordered. The session encodes replies directly into its
 bounded output buffer and commits a queued effect after the append succeeds.
 GET freezes matching values and persistence flags before streaming replies.
 One match fits in the client slot. Larger snapshots charge their metadata
-capacity until the session queues END or disconnects. DISCONNECT is a processing
+capacity until the session queues END or disconnects. The last VALUE and END
+can share a write when both fit the output budget. Otherwise END waits for the
+VALUE to drain. DISCONNECT is a processing
 barrier: its confirmation does not close the socket
 and does not claim a disk sync. EOF, shutdown and external future cancellation
 close sockets and release client generations, watches and their queued effects. `serve_statistics_soft` instead applies the reference soft-shutdown policy: stop

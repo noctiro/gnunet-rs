@@ -155,16 +155,9 @@ impl Peers {
     }
 
     pub(super) fn resume_waiter(&mut self) {
-        let Some(slot) = self
-            .waiters
-            .first_from(self.waiter_cursor)
-            .or_else(|| self.waiters.first())
-        else {
-            return;
-        };
-        self.waiters.remove(slot);
-        self.waiter_cursor = slot.after();
-        self.sockets.schedule(slot);
+        if let Some(slot) = self.waiters.pop_rotating(&mut self.waiter_cursor) {
+            self.sockets.schedule(slot);
+        }
     }
 
     pub(super) fn native_due(&self) -> Option<(Instant, PackedSlot)> {

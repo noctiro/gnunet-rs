@@ -1,5 +1,5 @@
 //! Unix startup, detachment and account transition around the shared FS host.
-use super::{Cause, early, finish, foreground, lifecycle, settings};
+use super::{Cause, early, finish, foreground, settings};
 pub(super) fn run() -> Result<(), Cause> {
     use gnunet_program_host::{
         logging::Logger,
@@ -68,7 +68,7 @@ pub(super) fn run() -> Result<(), Cause> {
         logger.refresh_process_after_fork();
     }
     let reports = Reporter::new(logger, clock.clone());
-    let cleanup = lifecycle::Cleanup::default();
+    let mut cleanup = gnunet_program_host::broker::ResolverCleanup::default();
     let result = (|| -> Result<(), Cause> {
         if let Some(notice) = notice {
             reports.warning(
@@ -131,7 +131,7 @@ pub(super) fn run() -> Result<(), Cause> {
                 parent,
                 clock: clock.clone(),
                 reports: reports.clone(),
-                cleanup: cleanup.clone(),
+                cleanup: &mut cleanup,
             },
             || async {
                 child.ready()?;
@@ -139,7 +139,7 @@ pub(super) fn run() -> Result<(), Cause> {
             },
         ))
     })();
-    let result = service::retain_diagnostic(cleanup.finish(result), reports.take_error());
+    let result = service::retain_diagnostic(cleanup.finish("FS", result), reports.take_error());
     let result = child
         .finish(result)
         .map_err(|error| Box::new(error) as Cause);

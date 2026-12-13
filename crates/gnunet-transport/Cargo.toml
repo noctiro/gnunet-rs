@@ -11,6 +11,8 @@ alloc = ["zeroize/alloc", "gnunet-wire/shared-frame", "dep:gnunet-nat", "dep:gnu
 
 [dependencies]
 aes.workspace = true
+base64ct.workspace = true
+itoa.workspace = true
 zeroize.workspace = true
 gnunet-types.workspace = true
 gnunet-wire.workspace = true

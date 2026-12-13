@@ -1,8 +1,8 @@
 # Native official DHT client
 
 `gnunet-dht-client-host` combines the independent DHT logical owner with the
-shared CLIENT `EndpointSource`, `ConnectionAttempt`, canonical `RuntimeClock`
-ports and `Framed` I/O. The caller drives one bounded observation at a time.
+[shared CLIENT channel](../client-std/README.md). The caller drives one bounded
+observation at a time.
 
 ## Public interface
 
@@ -52,8 +52,10 @@ one-shots as Lost; their terminal notices remain available through
 `take_completion`. A missing epoch returns None and does not assert that no
 native connection attempt existed. Later explicit driving can create a fresh MQ
 for safe retained reads or independent new operations; issued PUTs never replay.
-Deliberate retirement adds no failure delay and preserves any existing failure
-retry's original source-domain timer. Failure backoff resets only after a complete
+DHT reserves the source-domain timer when configuration, connection or stream
+failure selects a retry. Timer refusal follows the original failure observation
+and requires explicit recovery. Deliberate retirement adds no delay and preserves
+the original timer. Failure backoff resets only after a complete
 valid response addresses an original live query, monitor or HELLO request; an
 empty attachment followed by EOF retains failure pacing. Permanent `close`
 cancels pending retries and disables further operations.

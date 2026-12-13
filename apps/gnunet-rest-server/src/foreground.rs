@@ -2,12 +2,16 @@
 use crate::{
     Failure,
     early::Inherited,
-    lifecycle::{Cleanup, Resolver},
     settings::{self, Settings},
 };
 use gnunet_client_host::{EndpointSource, LiveConfiguration, resolution::SharedResolution};
 use gnunet_config::Configuration;
-use gnunet_program_host::{program::Prepared, reporting::Reporter, shared_clock::SharedClock};
+use gnunet_program_host::{
+    broker::{Resolver, ResolverCleanup},
+    program::Prepared,
+    reporting::Reporter,
+    shared_clock::SharedClock,
+};
 use gnunet_resolver_broker::Driver;
 use gnunet_rest_host::{
     Context, Instances, Sources,
@@ -299,8 +303,8 @@ async fn run(input: Run) -> Result<Report, Failure> {
         reports,
         stop,
     } = input;
-    let cleanup = Cleanup::default();
-    let mut resolver = Resolver::new(resolver, cleanup.clone());
+    let mut cleanup = ResolverCleanup::default();
+    let mut resolver = cleanup.attach(resolver, "rest.resolver.activity");
     let mut configuration_driver = None;
     #[cfg(feature = "oidc")]
     let mut oidc_driver = None;
@@ -348,7 +352,10 @@ async fn run(input: Run) -> Result<Report, Failure> {
             live.clone(),
             target,
             resolution.clock(),
-            Default::default(),
+            gnunet_rest_host::config::Limits {
+                json: settings.handlers.json,
+                ..Default::default()
+            },
         )?;
         configuration_driver = Some(driver);
         // The existing external configured GNS CLIENT remains unchanged.
@@ -418,8 +425,7 @@ async fn run(input: Run) -> Result<Report, Failure> {
     failures.task = outcome.err();
     // HTTP jobs and handlers are already physically closed/dropped. Close the
     // same Resolver now; file-worker settlement requires no replacement MQ.
-    resolver.close();
-    failures.resolver = cleanup.take_error();
+    failures.resolver = resolver.retire();
     control.arm();
     join(Joining {
         configuration: &mut configuration_driver,
@@ -462,20 +468,20 @@ impl Error for StartupSignal {
         self.original.as_deref().or(Some(self.signal.as_ref()))
     }
 }
-struct Serving<'a, 'id, 'unicode> {
+struct Serving<'a, 'id, 'unicode, 'cleanup> {
     config: &'a Configuration,
     settings: &'a Settings,
     activation: Activation,
     handlers: &'a Context<'id, gnunet_idna::Backend<'unicode>>,
     policy: &'a http::Policy,
-    resolver: &'a mut Resolver,
+    resolver: &'a mut Resolver<'cleanup, 64, 256>,
     configuration: &'a mut gnunet_rest_host::config::Driver,
     #[cfg(feature = "oidc")]
     oidc: &'a mut Option<gnunet_rest_host::oidc::persistence::Driver>,
     control: &'a mut Control,
     report: &'a mut Report,
 }
-async fn serve(input: Serving<'_, '_, '_>) -> Result<(), Failure> {
+async fn serve(input: Serving<'_, '_, '_, '_>) -> Result<(), Failure> {
     let Serving {
         config,
         settings,
@@ -552,7 +558,7 @@ async fn serve(input: Serving<'_, '_, '_>) -> Result<(), Failure> {
                     let class = (cursor + offset) % classes;
                     let step = match class {
                         0 => configuration.poll(cx).map(|r| r.map(|_| Turn::Activity).map_err(|e| Box::new(e) as Failure)),
-                        1 => resolver.poll(cx, &control.reports).map(|r| r.map(|_| Turn::Activity).map_err(|e| Box::new(e) as Failure)),
+                        1 => resolver.poll(cx, &control.reports, None).map(|r| r.map(|_| Turn::Activity).map_err(|e| Box::new(e) as Failure)),
                         2 => {
                             let deadline = control.retirement.as_ref().map(|b| b.hard);
                             let reports = control.reports.clone();

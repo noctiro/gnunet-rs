@@ -1,5 +1,5 @@
 //! Configured handler arguments and one byte-preserving original URI argument.
-use gnunet_config::Configuration;
+use gnunet_config::{Configuration, usize_or};
 use std::{
     ffi::OsString,
     io,
@@ -24,11 +24,7 @@ fn number(
     default: usize,
     maximum: usize,
 ) -> Result<usize, Box<dyn std::error::Error>> {
-    let value = config
-        .get_optional_number(b"uri-rust", key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default);
+    let value = usize_or(config.get_optional_number(b"uri-rust", key)?, default)?;
     if value == 0 || value > maximum {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

@@ -124,13 +124,6 @@ impl Indexes {
         self.update(rows, slot, COMPLETIONS);
         self.ranks.truncate(rows.extent());
         reclaim_sparse(&mut self.ranks);
-        let capacity = self.rids.capacity();
-        if capacity > 7 && self.rids.len() <= capacity / 4 {
-            let mut compact = HashMap::new();
-            if compact.try_reserve((self.rids.len() * 2).max(4)).is_ok() {
-                compact.extend(self.rids.drain());
-                self.rids = compact;
-            }
-        }
+        gnunet_service_runtime::reclaim_sparse_index(&mut self.rids, 4);
     }
 }

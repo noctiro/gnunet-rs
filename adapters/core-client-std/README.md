@@ -1,8 +1,9 @@
 # Native CORE client
 
 `Client<P,S>` and `Monitor` drive official CORE application and monitor IPC over
-the existing CLIENT endpoint and common `Framed` owner. Construct with an external
-pure `Instance`, subscriptions, explicit `EndpointSource`, and finite `Limits`. The source selects the canonical process clock and Resolver domain. No resolver,
+the [shared CLIENT channel](../client-std/README.md). Construct with an external
+pure `Instance`, subscriptions, explicit `EndpointSource`, and finite `Limits`.
+The source selects the canonical process clock and Resolver domain. No resolver,
 background task, callback registry, CORE service implementation or NSE owner is
 created here. SDK feature `official-core-client` exposes `core_client_host`
 independently of `official-core`.

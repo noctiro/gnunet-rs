@@ -8,8 +8,7 @@ use gnunet_client_host::{
     channel::{Channel, ConnectionStep},
 };
 use gnunet_service_runtime::framing::{
-    Accounting, Budget, Class, Limits as FrameLimits, OwnedFrame, ReadStep, ReceiveLayout,
-    ReceiveStorage,
+    Class, Limits as FrameLimits, OwnedFrame, ReadStep, ReceiveLayout, ReceiveStorage,
 };
 use gnunet_types::Error as ProtocolError;
 use gnunet_wire::official::{
@@ -78,16 +77,7 @@ impl Default for Limits {
 }
 impl Limits {
     fn framing(self) -> FrameLimits {
-        FrameLimits {
-            frame_bytes: self.frame_bytes,
-            io_slice_bytes: self.io_slice_bytes,
-            ordinary: Budget {
-                frames: 1,
-                bytes: self.frame_bytes,
-            },
-            reserved: Budget::default(),
-            accounting: Accounting::Retained,
-        }
+        FrameLimits::single_frame(self.frame_bytes, self.io_slice_bytes)
     }
 }
 

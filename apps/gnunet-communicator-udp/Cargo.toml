@@ -6,9 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-gnunet-program-host = { workspace = true, features = ["resolver-broker"] }
+gnunet-program-host = { workspace = true, features = ["parent-stop", "resolver-broker"] }
 gnunet-config.workspace = true
-gnunet-service-runtime.workspace = true
 gnunet-service-startup.workspace = true
 gnunet-udp-communicator-runtime.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "time", "signal"] }

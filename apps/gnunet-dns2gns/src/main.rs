@@ -1,6 +1,5 @@
 //! Standard DNS2GNS PROGRAM through the actual bounded gateway owner.
 #![deny(unsafe_code)]
-mod control;
 mod options;
 mod run;
 mod settings;
@@ -128,12 +127,9 @@ fn execute(startup: gnunet_service_startup::ClientStartup) -> Result<u8, Cause> 
             {
                 Err(error) => Err(Box::new(error) as Cause),
                 Ok(runtime) => runtime.block_on(async {
-                    use gnunet_resolver_broker::{Family, FamilyProfile};
-                    use gnunet_service_runtime::clock::RuntimeClock;
+                    use gnunet_resolver_broker::RuntimeClock;
                     let source: Arc<dyn RuntimeClock> = Arc::new(clock.clone());
-                    let native = gnunet_resolver_broker::native_profile()?;
-                    let family =
-                        FamilyProfile::new(native.encode(Family::V4), native.encode(Family::V6))?;
+                    let family = gnunet_resolver_broker::native_profile()?;
                     let live =
                         gnunet_client_host::LiveConfiguration::new(configuration.duplicate()?);
                     let (mut context, resolver) = gnunet_resolver_broker::broker::<16, 64>(

@@ -1,12 +1,13 @@
 //! Standard SERVICE lifecycle for the configured peer and its CONSENSUS endpoint.
-use crate::{
-    Cause, Mode,
-    lifecycle::{Cleanup, Resolver},
-    settings::Settings,
-};
+use crate::{Cause, Mode, settings::Settings};
 use gnunet_client_host::EndpointSource;
 use gnunet_config::Configuration;
-use gnunet_program_host::{reporting::Reporter, shared_clock::SharedClock};
+use gnunet_program_host::{
+    broker::{Resolver, ResolverCleanup},
+    reporting::Reporter,
+    service::native::{Grace, check_stop, stop_requested},
+    shared_clock::SharedClock,
+};
 use gnunet_resolver_broker::{LiveConfiguration, broker, native_profile};
 use gnunet_secretsharing_host::{self as server, Event, Progress, Server, Sources};
 use gnunet_service_runtime::{BoundListeners, clock::RuntimeClock, service::ShutdownMode};
@@ -16,12 +17,9 @@ use std::{
     fmt,
     future::{Future, poll_fn},
     io::{self, Write},
-    pin::Pin,
     sync::Arc,
-    task::{Context, Poll},
-    time::Duration,
+    task::Poll,
 };
-use tokio::time::{Instant, Sleep};
 
 /// Bounded first original causes. Ordinary client failure does not stop
 /// unrelated computations or become a fabricated successful result.
@@ -139,27 +137,6 @@ impl Error for Failures {
             .or_else(|| self.output.as_ref().map(|e| e as &dyn Error))
     }
 }
-struct Grace {
-    hard: Instant,
-    alarm: Pin<Box<Sleep>>,
-}
-impl Grace {
-    fn new(duration: Duration) -> Result<Self, Cause> {
-        let hard = Instant::now()
-            .checked_add(duration)
-            .ok_or("SECRETSHARING original shutdown target overflow")?;
-        Ok(Self {
-            hard,
-            alarm: Box::pin(tokio::time::sleep_until(hard)),
-        })
-    }
-    fn expired(&self) -> bool {
-        Instant::now() >= self.hard
-    }
-    fn guard(&mut self, cx: &mut Context<'_>) -> bool {
-        self.alarm.as_mut().poll(cx).is_ready() || self.expired()
-    }
-}
 pub(super) struct Inputs<'a> {
     pub mode: Mode,
     pub config: &'a Configuration,
@@ -169,7 +146,7 @@ pub(super) struct Inputs<'a> {
     pub clock: SharedClock,
     pub reports: Reporter,
     pub notification: gnunet_program_host::service::native::Readiness<'a>,
-    pub cleanup: Cleanup,
+    pub cleanup: &'a mut ResolverCleanup,
 }
 pub(super) async fn run(input: Inputs<'_>) -> Result<(), Cause> {
     let Inputs {
@@ -183,18 +160,7 @@ pub(super) async fn run(input: Inputs<'_>) -> Result<(), Cause> {
         notification,
         cleanup,
     } = input;
-    let stopped = poll_fn(|cx| {
-        reports.register(cx);
-        if reports.failed() {
-            return Poll::Ready(Ok(true));
-        }
-        Poll::Ready(match signals.poll_stop(cx) {
-            Poll::Ready(result) => result.map(|()| true),
-            Poll::Pending => Ok(false),
-        })
-    })
-    .await?;
-    if stopped {
+    if stop_requested(&mut signals, &reports).await? {
         return Ok(());
     }
     let source_clock: Arc<dyn RuntimeClock> = Arc::new(clock);
@@ -207,7 +173,7 @@ pub(super) async fn run(input: Inputs<'_>) -> Result<(), Cause> {
         )?;
         Some((
             context.resolution_context(),
-            Resolver::new(driver, cleanup.clone()),
+            cleanup.attach(driver, "secretsharing.resolver.activity"),
         ))
     } else {
         None
@@ -248,18 +214,7 @@ pub(super) async fn run(input: Inputs<'_>) -> Result<(), Cause> {
         if !server.ready() {
             return Err("SECRETSHARING IPC owner is not ready for admission".into());
         }
-        let stopping = poll_fn(|cx| {
-            reports.register(cx);
-            if reports.failed() {
-                return Poll::Ready(Ok(true));
-            }
-            Poll::Ready(match signals.poll_stop(cx) {
-                Poll::Ready(result) => result.map(|()| true),
-                Poll::Pending => Ok(false),
-            })
-        })
-        .await?;
-        if stopping {
+        if stop_requested(&mut signals, &reports).await? {
             return Ok(());
         }
         {
@@ -284,7 +239,7 @@ pub(super) async fn run(input: Inputs<'_>) -> Result<(), Cause> {
                 Failed,
             }
             let selected: Result<Turn, Cause> = {
-                let deadline = grace.as_ref().map(|g| g.hard);
+                let deadline = grace.as_ref().map(Grace::deadline);
                 let mut driving =
                     std::pin::pin!(server.drive(&listeners, deadline, |event| observe(
                         event,
@@ -296,12 +251,7 @@ pub(super) async fn run(input: Inputs<'_>) -> Result<(), Cause> {
                     if grace.as_mut().is_some_and(|g| g.guard(cx)) {
                         return Poll::Ready(Ok(Turn::Expired));
                     }
-                    reports.register(cx);
-                    if reports.failed() {
-                        return Poll::Ready(Ok(Turn::Stop));
-                    }
-                    if let Poll::Ready(result) = signals.poll_stop(cx) {
-                        result?;
+                    if check_stop(cx, &mut signals, &reports)? {
                         return Poll::Ready(Ok(Turn::Stop));
                     }
                     let mut activity = false;
@@ -318,7 +268,7 @@ pub(super) async fn run(input: Inputs<'_>) -> Result<(), Cause> {
                             .as_mut()
                             .filter(|_| (usize::from(cursor) + offset) % 2 == 0)
                         {
-                            match resolver.poll(cx, &reports) {
+                            match resolver.poll(cx, &reports, None) {
                                 Poll::Ready(Ok(_)) => activity = true,
                                 Poll::Ready(Err(error)) => {
                                     failures.resolver = Some(error);
@@ -369,7 +319,7 @@ pub(super) async fn run(input: Inputs<'_>) -> Result<(), Cause> {
                         break;
                     }
                     if grace.is_none() && settings.options.shutdown == ShutdownMode::Soft {
-                        grace = Some(Grace::new(settings.shutdown_grace)?);
+                        grace = Some(Grace::new("SECRETSHARING", settings.shutdown_grace)?);
                         server.request_shutdown(ShutdownMode::Soft);
                         failures.reason = Some(StopReason::Signal);
                     } else {
@@ -400,10 +350,7 @@ pub(super) async fn run(input: Inputs<'_>) -> Result<(), Cause> {
     if failures.report.undrained != 0 && failures.cleanup.is_none() {
         failures.cleanup = Some(gnunet_types::Error::NotReady.into());
     }
-    if let Some(resolver) = &mut resolver {
-        resolver.close();
-        failures.resolver_close = cleanup.take_error();
-    }
+    failures.resolver_close = resolver.and_then(Resolver::retire);
     failures.output = {
         let mut output = io::stdout().lock();
         writeln!(

@@ -84,11 +84,9 @@ both entire output buffers and scratch; success borrows the final outputs. No Un
 not assume ASCII normalization. This two-layer split preserves the current
 workspace dependency/feature boundary.
 
-The existing generic serde_json dependency does not expose bounded/zeroizing
-private parser scratch or a default-noalloc tree. It is therefore not used to
-materialize sensitive credential values: the shared gnunet-json foundation uses no heap and retains the complete needed
-grammar. The credential Workspace is a thin domain wrapper; REST can use the
-same parser without depending on credential semantics. No new registry/network dependency or production C FFI is introduced.
+`base64ct` decodes the JWT payload into the caller's workspace. The shared
+[JSON parser](../gnunet-json/README.md) bounds parsing work and erases that
+storage on failure or drop, without allocating a `serde_json::Value` tree.
 
 ## Parsing constraints
 

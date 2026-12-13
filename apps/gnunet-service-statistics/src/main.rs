@@ -25,8 +25,6 @@ impl Error for PhaseFailure {
     }
 }
 #[cfg(any(unix, windows))]
-mod control;
-#[cfg(any(unix, windows))]
 mod host;
 #[cfg(any(unix, windows))]
 mod reporting;

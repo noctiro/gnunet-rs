@@ -1,13 +1,36 @@
 //! Checked private graph bytes; official URI/metadata parsing stays authoritative.
 use super::{Error, Limits, Record, RecordMetadata};
+use crate::record::{self, Reader};
 use gnunet_fs::{Uri, metadata};
 use gnunet_fs_codec::Inflate;
+
+const VERSION: u16 = 2;
+const MAX_BODY: usize = u32::MAX as usize;
+type Writer = record::Writer<MAX_BODY>;
+
+impl From<record::Error> for Error {
+    fn from(error: record::Error) -> Self {
+        match error {
+            record::Error::Format => Self::Format,
+            record::Error::Limit => Self::Limit,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Span {
     start: u32,
     end: u32,
 }
 impl Span {
+    fn ending_at(end: usize, length: usize) -> Result<Self, Error> {
+        let start = end.checked_sub(length).ok_or(Error::Format)?;
+        Ok(Self {
+            start: u32::try_from(start).map_err(|_| Error::Limit)?,
+            end: u32::try_from(end).map_err(|_| Error::Limit)?,
+        })
+    }
+
     pub fn get(self, body: &[u8]) -> &[u8] {
         &body[self.start as usize..self.end as usize]
     }
@@ -20,20 +43,15 @@ impl RecordMetadata<'_> {
         }
     }
 
-    fn append(self, output: &mut Vec<u8>) -> Result<(), Error> {
+    fn append(self, output: &mut Writer) -> Result<Span, Error> {
+        let length = self.len();
         match self {
-            Self::Encoded(bytes) => put_blob(output, bytes),
+            Self::Encoded(bytes) => output.blob(bytes, MAX_BODY)?,
             Self::Selected(plan) => {
-                let len = self.len();
-                output.extend_from_slice(
-                    &u32::try_from(len).map_err(|_| Error::Limit)?.to_be_bytes(),
-                );
-                let start = output.len();
-                output.resize(start + len, 0);
-                plan.write(&mut output[start..])?;
-                Ok(())
+                plan.write(output.blob_space(length)?)?;
             }
         }
+        Span::ending_at(output.len(), length)
     }
 }
 #[derive(Clone, Copy)]
@@ -70,66 +88,56 @@ fn encode_origin(
     if uri_length > limits.max_uri_bytes {
         return Err(Error::Limit);
     }
-    let total = 3usize
-        .checked_add(if origin.is_some() { 32 } else { 0 })
-        .and_then(|n| n.checked_add(4))
-        .and_then(|n| n.checked_add(record.identifier.len()))
-        .and_then(|n| n.checked_add(4))
-        .and_then(|n| n.checked_add(record.update.len()))
-        .and_then(|n| n.checked_add(4))
-        .and_then(|n| n.checked_add(uri_length))
-        .and_then(|n| n.checked_add(1))
-        .and_then(|n| match record.metadata {
-            Some(m) => n.checked_add(4)?.checked_add(m.len()),
-            None => Some(n),
+    let header = 4usize + origin.as_ref().map_or(0, |key| key.len());
+    let total = [record.identifier.len(), record.update.len(), uri_length]
+        .into_iter()
+        .chain(record.metadata.map(RecordMetadata::len))
+        .try_fold(header, |size, length| {
+            size.checked_add(4)?.checked_add(length)
         })
-        .filter(|n| *n <= u32::MAX as usize && *n <= limits.max_record_bytes)
+        .filter(|size| *size <= limits.max_record_bytes)
         .ok_or(Error::Limit)?;
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(total).map_err(|_| Error::Limit)?;
-    bytes.extend_from_slice(&2u16.to_be_bytes());
-    bytes.push(u8::from(origin.is_some()));
+    let mut writer = Writer::with_capacity(total)?;
+    writer.u16(VERSION)?;
+    writer.u8(u8::from(origin.is_some()))?;
     if let Some(origin) = origin {
-        bytes.extend_from_slice(&origin);
+        writer.raw(&origin)?;
     }
-    put_blob(&mut bytes, record.identifier)?;
-    put_blob(&mut bytes, record.update)?;
-    bytes.extend_from_slice(
-        &u32::try_from(uri_length)
-            .map_err(|_| Error::Limit)?
-            .to_be_bytes(),
-    );
-    let start = bytes.len();
-    bytes.resize(start + uri_length, 0);
-    record.uri.encode(&mut bytes[start..])?;
-    bytes.push(u8::from(record.metadata.is_some()));
-    if let Some(value) = record.metadata {
-        value.append(&mut bytes)?;
-    }
-    let index = decode(&bytes)?;
-    Ok((bytes, index))
+    writer.blob(record.identifier, limits.max_label_bytes)?;
+    let identifier = Span::ending_at(writer.len(), record.identifier.len())?;
+    writer.blob(record.update, limits.max_label_bytes)?;
+    let update = Span::ending_at(writer.len(), record.update.len())?;
+    record.uri.encode(writer.blob_space(uri_length)?)?;
+    let uri = Span::ending_at(writer.len(), uri_length)?;
+    writer.u8(u8::from(record.metadata.is_some()))?;
+    let metadata = record
+        .metadata
+        .map(|value| value.append(&mut writer))
+        .transpose()?;
+    let index = Index {
+        identifier,
+        update,
+        uri,
+        metadata,
+        origin,
+    };
+    Ok((writer.finish(), index))
 }
 pub(super) fn decode(body: &[u8]) -> Result<Index, Error> {
-    let mut r = Reader { body, at: 0 };
-    if r.take(2)? != 2u16.to_be_bytes() {
+    let mut reader = Reader::new(body);
+    if reader.u16()? != VERSION {
         return Err(Error::Version);
     }
-    let origin = match r.take(1)?[0] {
-        0 => None,
-        1 => Some(r.take(32)?.try_into().map_err(|_| Error::Format)?),
-        _ => return Err(Error::Format),
+    let origin = reader.boolean()?.then(|| reader.array()).transpose()?;
+    let span = |reader: &mut Reader<'_>| {
+        let bytes = reader.blob(MAX_BODY)?;
+        Span::ending_at(body.len() - reader.remaining(), bytes.len())
     };
-    let identifier = r.blob()?;
-    let update = r.blob()?;
-    let uri = r.blob()?;
-    let metadata = match r.take(1)?[0] {
-        0 => None,
-        1 => Some(r.blob()?),
-        _ => return Err(Error::Format),
-    };
-    if r.at != body.len() {
-        return Err(Error::Format);
-    }
+    let identifier = span(&mut reader)?;
+    let update = span(&mut reader)?;
+    let uri = span(&mut reader)?;
+    let metadata = reader.boolean()?.then(|| span(&mut reader)).transpose()?;
+    reader.finish()?;
     Ok(Index {
         identifier,
         update,
@@ -201,34 +209,4 @@ fn labels(identifier: &[u8], update: &[u8], limits: Limits) -> Result<(), Error>
         return Err(Error::Format);
     }
     Ok(())
-}
-fn put_blob(output: &mut Vec<u8>, input: &[u8]) -> Result<(), Error> {
-    output.extend_from_slice(
-        &u32::try_from(input.len())
-            .map_err(|_| Error::Limit)?
-            .to_be_bytes(),
-    );
-    output.extend_from_slice(input);
-    Ok(())
-}
-struct Reader<'a> {
-    body: &'a [u8],
-    at: usize,
-}
-impl<'a> Reader<'a> {
-    fn take(&mut self, length: usize) -> Result<&'a [u8], Error> {
-        let end = self.at.checked_add(length).ok_or(Error::Format)?;
-        let out = self.body.get(self.at..end).ok_or(Error::Format)?;
-        self.at = end;
-        Ok(out)
-    }
-    fn blob(&mut self) -> Result<Span, Error> {
-        let mut word = [0; 4];
-        word.copy_from_slice(self.take(4)?);
-        let length = u32::from_be_bytes(word) as usize;
-        let start = u32::try_from(self.at).map_err(|_| Error::Limit)?;
-        self.take(length)?;
-        let end = u32::try_from(self.at).map_err(|_| Error::Limit)?;
-        Ok(Span { start, end })
-    }
 }

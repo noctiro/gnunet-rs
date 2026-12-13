@@ -394,7 +394,6 @@ pub(super) struct Settings {
     pub identity: gnunet_identity_client_host::Limits,
     pub namestore: gnunet_namestore_client_host::Limits,
     pub abd: gnunet_abd_client_host::Limits,
-    pub resolver: gnunet_resolver_broker::Limits,
 }
 impl Settings {
     pub fn read(c: &Configuration) -> Result<Self, Failure> {
@@ -463,7 +462,6 @@ impl Settings {
             identity,
             namestore,
             abd,
-            resolver: Default::default(),
         })
     }
 }

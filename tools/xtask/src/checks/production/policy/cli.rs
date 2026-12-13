@@ -7,6 +7,7 @@ const BASE: ProductionBoundary = ProductionBoundary::new(
     PACKAGE,
     &[],
     &[
+        "base16ct",
         "gnunet",
         "gnunet-client-host",
         "gnunet-statistics-host",

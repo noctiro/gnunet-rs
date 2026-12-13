@@ -1,6 +1,6 @@
 //! Configuration shared by standalone and colocated TRANSPORT sessions.
 use super::{bootstrap::Failure, resources, schedule};
-use gnunet_config::{Configuration, ProcessEnvironment, parse_relative_time_checked};
+use gnunet_config::{Configuration, ProcessEnvironment, parse_relative_time_checked, usize_or};
 use gnunet_transport::dv;
 use gnunet_transport_dv_runtime_host as actor;
 use gnunet_types::{Duration as Micros, Error};
@@ -101,11 +101,7 @@ fn count(
     min: usize,
     max: usize,
 ) -> Result<usize, Failure> {
-    let value = c
-        .get_optional_number(SECTION, key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default);
+    let value = usize_or(c.get_optional_number(SECTION, key)?, default)?;
     if !(min..=max).contains(&value) {
         return Err(Error::InvalidInput.into());
     }

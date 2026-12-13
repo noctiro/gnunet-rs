@@ -1,17 +1,18 @@
 //! Ordinary SCALARPRODUCT PROGRAM with one original computation/Resolver.
 use crate::input::{Selection, Settings};
-use gnunet_program_host::{program::Prepared, reporting::Reporter, shared_clock::SharedClock};
+use gnunet_program_host::{
+    broker::{Command, Session},
+    program::Prepared,
+    reporting::Reporter,
+    shared_clock::SharedClock,
+};
 use gnunet_scalarproduct_client_host::{
     Bounds, Client, EndpointSource, Epoch, Loss, Progress, Receipt, ResponseStatus, Role,
 };
-use gnunet_service_runtime::clock::RuntimeClock;
 use gnunet_service_startup::{ClientStartup, StopSignals};
 use std::{
-    cell::RefCell,
     future::{Future, poll_fn},
     io,
-    rc::Rc,
-    sync::Arc,
     task::Poll,
 };
 pub(super) type Failure = Box<dyn std::error::Error>;
@@ -51,38 +52,19 @@ impl std::error::Error for Failures {
             })
     }
 }
-struct Resolver {
-    driver: gnunet_resolver_broker::Driver<16, 1024>,
-    closed: bool,
-    reporter: Reporter,
-    dropped: Rc<RefCell<Option<Failure>>>,
-}
-impl Drop for Resolver {
-    fn drop(&mut self) {
-        if !self.closed
-            && let Err(error) = self.driver.disconnect()
-        {
-            self.reporter.warning(
-                "scalarproduct.resolver.drop",
-                format_args!("SCALARPRODUCT canceled PROGRAM Resolver cleanup: {error}"),
-            );
-            *self.dropped.borrow_mut() = Some(Box::new(error));
-        }
-    }
-}
-struct Native {
+struct Native<'scope> {
     client: Client,
     closed: bool,
-    reporter: Reporter,
-    dropped: Rc<RefCell<Option<Failure>>>,
+    reporter: &'scope Reporter,
+    dropped: &'scope mut Option<Failure>,
 }
-impl Native {
+impl Native<'_> {
     fn close(&mut self) -> Loss {
         self.closed = true;
         self.client.close()
     }
 }
-impl Drop for Native {
+impl Drop for Native<'_> {
     fn drop(&mut self) {
         if !self.closed {
             let loss = self.client.close();
@@ -90,7 +72,7 @@ impl Drop for Native {
                 "scalarproduct.source.drop",
                 format_args!("SCALARPRODUCT PROGRAM canceled original owner: {loss}"),
             );
-            *self.dropped.borrow_mut() = Some(Box::new(loss));
+            *self.dropped = Some(Box::new(loss));
         }
     }
 }
@@ -100,99 +82,26 @@ pub(super) async fn scheduled(
     clock: SharedClock,
     settings: Settings,
     selection: Selection,
-    reporter: Reporter,
+    reporter: &Reporter,
     startup: ClientStartup,
 ) -> Result<(), Failure> {
     if reporter.failed() {
         return Err("selected SCALARPRODUCT Logger failed".into());
     }
     let signals = StopSignals::for_client(startup.parent)?;
-    let config = prepared.main().config.duplicate()?;
-    let canonical: Arc<dyn RuntimeClock> = Arc::new(clock.clone());
-    let live = gnunet_resolver_broker::LiveConfiguration::new(config);
-    let (mut context, resolver) = gnunet_resolver_broker::broker::<16, 1024>(
-        live.clone(),
-        settings.resolver,
-        gnunet_resolver_broker::native_profile()?,
-        canonical.clone(),
-    )?;
-    let dropped = Rc::new(RefCell::new(None));
-    let native_dropped = Rc::new(RefCell::new(None));
-    let resolver = Resolver {
-        driver: resolver,
-        closed: false,
-        reporter: reporter.clone(),
-        dropped: dropped.clone(),
-    };
-    let result = Rc::new(RefCell::new(None::<Result<(), Failure>>));
-    let receiving = result.clone();
-    let receipt = native_dropped.clone();
-    let program = prepared
-        .run_scheduled(&mut context, clock, 1, move |_main, scope| {
-            let destination = receiving.clone();
-            let stop = scope.clone();
-            if let Err(error) = scope.spawn(async move {
-                *destination.borrow_mut() = Some(
-                    run(Inputs {
-                        resolver,
-                        live,
-                        clock: canonical,
-                        settings,
-                        selection,
-                        reporter,
-                        dropped: receipt,
-                        signals,
-                    })
-                    .await,
-                );
-                if let Err(error) = stop.shutdown() {
-                    let original = destination.borrow_mut().take().and_then(Result::err);
-                    *destination.borrow_mut() = Some(Err(Box::new(Failures {
-                        original,
-                        cleanup: vec![Box::new(error)],
-                        retirement: None,
-                        receipt: None,
-                    })));
-                }
-            }) {
-                *receiving.borrow_mut() = Some(Err(Box::new(error)));
-                if let Err(error) = scope.shutdown() {
-                    let original = receiving.borrow_mut().take().and_then(Result::err);
-                    *receiving.borrow_mut() = Some(Err(Box::new(Failures {
-                        original,
-                        cleanup: vec![Box::new(error)],
-                        retirement: None,
-                        receipt: None,
-                    })));
-                }
-            }
-        })
-        .await;
-    let task = result
-        .borrow_mut()
-        .take()
-        .unwrap_or_else(|| Err("PROGRAM ended without SCALARPRODUCT command completion".into()));
-    let program: Option<Failure> = match program {
-        Ok(1) => None,
-        Ok(code) => Some(format!("SCALARPRODUCT PROGRAM returned {code}").into()),
-        Err(e) => Some(Box::new(e)),
-    };
-    let mut cleanup: Vec<Failure> = program.into_iter().collect();
-    if let Some(error) = dropped.borrow_mut().take() {
-        cleanup.push(error);
+    Command {
+        name: "SCALARPRODUCT",
+        activity_site: "scalarproduct.resolver",
+        drop_site: "scalarproduct.resolver.drop",
     }
-    if let Some(loss) = native_dropped.borrow_mut().take() {
-        cleanup.push(loss);
-    }
-    match task {
-        Ok(()) if cleanup.is_empty() => Ok(()),
-        task => Err(Box::new(Failures {
-            original: task.err(),
-            cleanup,
-            retirement: None,
-            receipt: None,
-        })),
-    }
+    .run(
+        prepared,
+        clock,
+        Default::default(),
+        reporter,
+        async move |session| run(session, settings, selection, reporter, signals).await,
+    )
+    .await
 }
 struct ComputationFailure {
     status: u32,
@@ -231,42 +140,39 @@ fn same(actual: &Epoch, expected: &Option<Epoch>) -> Result<(), Failure> {
     }
     Ok(())
 }
-struct Inputs {
-    resolver: Resolver,
-    live: gnunet_client_host::LiveConfiguration,
-    clock: Arc<dyn RuntimeClock>,
+async fn run(
+    session: Session<'_>,
     settings: Settings,
     selection: Selection,
-    reporter: Reporter,
-    dropped: Rc<RefCell<Option<Failure>>>,
-    signals: StopSignals,
-}
-async fn run(input: Inputs) -> Result<(), Failure> {
-    let Inputs {
-        mut resolver,
+    reporter: &Reporter,
+    mut signals: StopSignals,
+) -> Result<(), Failure> {
+    let Session {
         live,
         clock,
-        settings,
-        selection,
-        reporter,
-        dropped,
-        mut signals,
-    } = input;
+        mut resolver,
+        native_loss,
+    } = session;
     let bounds = Bounds::after(clock.as_ref(), settings.total)?;
     let role = selection.role;
     let source = EndpointSource::live(
         live,
         role.service(),
-        resolver.driver.context().resolution_context(),
+        resolver.context()?.resolution_context(),
     );
     let mut native = Native {
         client: Client::new(source, role, selection.elements, settings.native, bounds)?,
         closed: false,
-        reporter: reporter.clone(),
-        dropped,
+        reporter,
+        dropped: native_loss,
     };
-    let mut output =
-        crate::output::Output::new(settings.output, settings.max_output, bounds, clock)?;
+    let mut output = gnunet_program_host::runtime::StdoutRecord::new(
+        "SCALARPRODUCT",
+        settings.output,
+        settings.max_output,
+        bounds,
+        clock,
+    )?;
     let mut epoch = None;
     let mut cursor = false;
     let mut finished = false;
@@ -301,12 +207,7 @@ async fn run(input: Inputs) -> Result<(), Failure> {
                         ));
                     }
                     if (usize::from(cursor) + offset) % 2 == 0 {
-                        let mut driving = std::pin::pin!(resolver.driver.drive_waiting(None, |event| {
-                            reporter.debug(
-                                "scalarproduct.resolver",
-                                format_args!("SCALARPRODUCT Resolver: {event:?}"),
-                            )
-                        }));
+                        let mut driving = std::pin::pin!(resolver.drive_waiting());
                         match driving.as_mut().poll(cx) {
                             Poll::Ready(Err(error)) => {
                                 return Poll::Ready(Err(Box::new(error) as Failure));
@@ -386,7 +287,7 @@ async fn run(input: Inputs) -> Result<(), Failure> {
                     );
                     match role {
                         Role::Alice { .. } => {
-                            output.admit_result(&response)?;
+                            output.submit(|limit| crate::output::result_line(&response, limit))?;
                         }
                         Role::Bob { .. } => {
                             reporter.message(
@@ -410,10 +311,9 @@ async fn run(input: Inputs) -> Result<(), Failure> {
     if let Some(error) = output.abandoned() {
         cleanup.push(error);
     }
-    if let Err(error) = resolver.driver.disconnect() {
-        cleanup.push(Box::new(error));
+    if let Some(error) = resolver.retire() {
+        cleanup.push(error);
     }
-    resolver.closed = true;
     match outcome {
         Ok(()) if cleanup.is_empty() && retirement.is_none() => Ok(()),
         outcome => Err(Box::new(Failures {

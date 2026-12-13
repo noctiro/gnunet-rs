@@ -10,6 +10,7 @@ default = []
 
 [dependencies]
 gnunet-native.workspace = true
+gnunet-types.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true, features = ["fs"] }

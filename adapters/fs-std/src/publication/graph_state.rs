@@ -93,7 +93,7 @@ pub(super) fn get_target(r: &mut Reader<'_>) -> Result<Option<GraphTarget>, Mode
 }
 fn put_binding(w: &mut Writer, binding: Binding) -> Result<(), ModelError> {
     w.raw(&binding.store_id)?;
-    w.raw(&binding.namespace)
+    w.raw(&binding.namespace).map_err(ModelError::from)
 }
 fn get_binding(r: &mut Reader<'_>) -> Result<Binding, ModelError> {
     Ok(Binding {
@@ -106,7 +106,7 @@ pub(super) fn put_recorded(w: &mut Writer, fact: Recorded) -> Result<(), ModelEr
     w.raw(&fact.origin)?;
     super::codec::put_attempt(w, fact.attempt)?;
     w.usize(fact.record_index)?;
-    w.raw(&fact.body_hash)
+    w.raw(&fact.body_hash).map_err(ModelError::from)
 }
 pub(super) fn get_recorded(r: &mut Reader<'_>) -> Result<Recorded, ModelError> {
     Ok(Recorded {

@@ -1,6 +1,6 @@
 //! Official SERVICE and ticket TTL settings, plus explicit bounded Rust policy.
 use crate::{Failure, statistics};
-use gnunet_config::Configuration;
+use gnunet_config::{Configuration, usize_or};
 use gnunet_reclaim_host::{reclaim::business, server};
 use gnunet_service_runtime::{
     credentials::UnixAccess,
@@ -10,16 +10,10 @@ use gnunet_service_runtime::{
 use std::time::Duration;
 const LOCAL: &[u8] = b"reclaim-rust";
 fn number(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(c.get_optional_number(LOCAL, key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(c.get_optional_number(LOCAL, key)?, default)?)
 }
 fn size(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(c.get_optional_size(LOCAL, key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(c.get_optional_size(LOCAL, key)?, default)?)
 }
 fn time(c: &Configuration, key: &[u8], default: u64) -> Result<Duration, Failure> {
     let value = c.get_optional_time(LOCAL, key)?.unwrap_or(default);

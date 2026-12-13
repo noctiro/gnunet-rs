@@ -5,12 +5,13 @@ use super::{
     streams::{self, MonitorState, Streams, Target},
 };
 use gnunet_namestore::{Change, Monitor, StreamProgress, Write, ZoneIterator};
-use gnunet_resources::{PackedSlot, PackedSlotHeap, PackedSlotSet, PackedSlots};
+use gnunet_resources::{PackedSlot, PackedSlotSet};
 use gnunet_service_runtime::{
     connection::Connection,
     framing::{Class, Framed, WriteProgress},
+    readiness::{FramedSources, OutputDeadline},
 };
-use std::{collections::VecDeque, time::Duration};
+use std::{collections::VecDeque, task::Waker, time::Duration};
 use tokio::time::Instant;
 
 #[derive(Clone, Copy)]
@@ -88,7 +89,7 @@ impl Peer {
 
     pub(super) fn queue(
         &mut self,
-        deadline: &mut OutputDeadline,
+        deadline: OutputDeadline<'_>,
         item: Item,
         limits: &Limits,
     ) -> Result<bool, Fault> {
@@ -102,7 +103,7 @@ impl Peer {
 
     pub(super) fn prepare(
         &mut self,
-        deadline: &mut OutputDeadline,
+        deadline: OutputDeadline<'_>,
         core: &Core,
         limits: &Limits,
         now: u64,
@@ -198,7 +199,7 @@ impl Peer {
 
     pub(super) fn settle_write(
         &mut self,
-        deadline: &mut OutputDeadline,
+        deadline: OutputDeadline<'_>,
         actual: &WriteProgress<Origin>,
     ) -> Result<Option<Client>, Error> {
         if actual.origin.client != self.client.serial {
@@ -222,120 +223,62 @@ impl Peer {
             None
         };
         if !self.has_output() && !self.streams.has_prepared() {
-            *deadline = OutputDeadline::default();
+            deadline.settle();
         }
         Ok(completed)
     }
 }
 
-fn deadline_after(lifetime: Duration) -> Result<Instant, Fault> {
-    Instant::now().checked_add(lifetime).ok_or(Fault::Overflow)
-}
-
-#[derive(Clone, Copy, Default, Eq, PartialEq)]
-struct InputDeadlines {
-    first: Option<Instant>,
-    frame: Option<Instant>,
-}
-
-impl InputDeadlines {
-    fn received(&mut self, complete: bool, lifetime: Duration) -> Result<(), Fault> {
-        if complete {
-            self.first = None;
-        }
-        if self.frame.is_none() {
-            self.frame = Some(deadline_after(lifetime)?);
-        }
-        Ok(())
-    }
-}
-
-#[derive(Clone, Copy, Default, Eq, PartialEq)]
-pub(super) struct OutputDeadline(Option<Instant>);
-
-impl OutputDeadline {
-    fn arm(&mut self, lifetime: Duration) -> Result<(), Fault> {
-        if self.0.is_none() {
-            self.0 = Some(deadline_after(lifetime)?);
-        }
-        Ok(())
-    }
-}
-
-struct Row {
-    peer: Peer,
-    input: InputDeadlines,
-    output: OutputDeadline,
-}
-
-impl Row {
-    fn deadline(&self) -> Option<Instant> {
-        self.input
-            .first
-            .into_iter()
-            .chain(self.input.frame)
-            .chain(self.output.0)
-            .min()
-    }
-}
-
 pub(super) struct Peers {
-    rows: PackedSlots<Row>,
-    deadlines: PackedSlotHeap,
+    rows: FramedSources<Peer>,
+    waiting_for_writer: PackedSlotSet,
+    writer_cursor: usize,
+    retry_input: PackedSlotSet,
     monitors: PackedSlotSet,
 }
 
 impl Peers {
     pub(super) fn new(limit: usize) -> Result<Self, Fault> {
         Ok(Self {
-            rows: PackedSlots::new(limit)?,
-            deadlines: PackedSlotHeap::default(),
+            rows: FramedSources::new(limit)?,
+            waiting_for_writer: PackedSlotSet::new(limit)?,
+            writer_cursor: 0,
+            retry_input: PackedSlotSet::new(limit)?,
             monitors: PackedSlotSet::new(limit)?,
         })
     }
 
     pub(super) fn attach(
         &mut self,
-        client: Client,
         connection: Connection,
         limits: &Limits,
-    ) -> Result<(), Fault> {
-        let limit = self.rows.limit();
-        let entry = self.rows.reserve_entry()?;
-        let slot = entry.slot();
-        self.deadlines.reserve(slot, limit)?;
-        let mut output = VecDeque::new();
-        output
-            .try_reserve_exact(limits.output_items)
-            .map_err(|_| Fault::Capacity)?;
-        let mut flights = VecDeque::new();
-        flights
-            .try_reserve_exact(limits.output_frames)
-            .map_err(|_| Fault::Capacity)?;
-        let first = deadline_after(limits.first_input)?;
-        let io = Framed::new(connection, limits.framing())?;
-        entry.insert(Row {
-            peer: Peer {
-                client,
-                io,
+        client: impl FnOnce(PackedSlot) -> Client,
+    ) -> Result<Client, Fault> {
+        let first = Instant::now()
+            .checked_add(limits.first_input)
+            .ok_or(Fault::Overflow)?;
+        let slot = self.rows.insert(first, |slot| {
+            self.waiting_for_writer.reserve(slot)?;
+            self.retry_input.reserve(slot)?;
+            let mut output = VecDeque::new();
+            output
+                .try_reserve_exact(limits.output_items)
+                .map_err(|_| Fault::Capacity)?;
+            let mut flights = VecDeque::new();
+            flights
+                .try_reserve_exact(limits.output_frames)
+                .map_err(|_| Fault::Capacity)?;
+            Ok(Peer {
+                client: client(slot),
+                io: Framed::new(connection, limits.framing())?,
                 output,
                 flights,
                 streams: Streams::new(limits.iterators)?,
                 next_write: 0,
                 read_first: false,
-            },
-            input: InputDeadlines {
-                first: Some(first),
-                frame: None,
-            },
-            output: OutputDeadline::default(),
-        });
-        self.deadlines.update(&self.rows, slot, Row::deadline);
-        Ok(())
-    }
-
-    pub(super) fn len(&self) -> usize {
-        self.rows.len()
+            })
+        })?;
+        Ok(self.rows.get(slot).ok_or(Fault::Stale)?.client.clone())
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -350,20 +293,67 @@ impl Peers {
         self.rows.last_slot()
     }
 
-    pub(super) fn positions_from(&self, start: usize) -> impl Iterator<Item = usize> + use<> {
-        self.rows.positions_from(start)
+    pub(super) fn schedule(&self, slot: PackedSlot) {
+        self.rows.schedule(slot);
+    }
+
+    pub(super) fn schedule_all(&self) {
+        self.rows.schedule_all();
+    }
+
+    pub(super) fn wait_for_writer(&mut self, slot: PackedSlot) {
+        self.waiting_for_writer.insert_reserved(slot);
+    }
+
+    pub(super) fn retry_input(&mut self, slot: PackedSlot) {
+        self.retry_input.insert_reserved(slot);
+    }
+
+    pub(super) fn writer_waiting(&self, slot: PackedSlot) -> bool {
+        self.waiting_for_writer.contains(slot)
+    }
+
+    pub(super) fn has_waiter(&self) -> bool {
+        self.waiting_for_writer.first().is_some()
+    }
+
+    pub(super) fn next_waiter(&mut self) -> Option<PackedSlot> {
+        self.waiting_for_writer
+            .pop_rotating(&mut self.writer_cursor)
+    }
+
+    pub(super) fn resume_owner(&mut self, slot: PackedSlot) {
+        self.waiting_for_writer.remove(slot);
+        self.schedule(slot);
+    }
+
+    pub(super) fn begin(&mut self, owner: &Waker) -> bool {
+        while let Some(slot) = self.retry_input.first() {
+            self.retry_input.remove(slot);
+            self.schedule(slot);
+        }
+        if let Some((deadline, slot)) = self.rows.first_deadline()
+            && deadline <= Instant::now()
+        {
+            self.schedule(slot);
+        }
+        self.rows.begin(owner)
+    }
+
+    pub(super) fn next_ready(&self) -> Option<(PackedSlot, Waker)> {
+        self.rows.next_ready()
     }
 
     pub(super) fn at(&self, position: usize) -> Option<(PackedSlot, &Peer)> {
-        self.rows.at(position).map(|(slot, row)| (slot, &row.peer))
+        self.rows.at(position)
     }
 
-    pub(super) fn iter(&self) -> impl Iterator<Item = (PackedSlot, &Peer)> {
-        self.rows.iter().map(|(slot, row)| (slot, &row.peer))
+    pub(super) fn find(&self, client: &Client) -> Option<PackedSlot> {
+        (self.get(client.slot)?.client == *client).then_some(client.slot)
     }
 
     pub(super) fn input(&mut self, slot: PackedSlot) -> Result<Input<'_>, Fault> {
-        let peer = &mut self.rows.get_mut(slot).ok_or(Fault::Stale)?.peer;
+        let peer = self.rows.get_mut(slot).ok_or(Fault::Stale)?;
         Ok(Input {
             frame: peer.io.frame().ok_or(Fault::NotReady)?,
             client: &peer.client,
@@ -384,26 +374,27 @@ impl Peers {
             let monitor = self
                 .rows
                 .get_mut(slot)
-                .and_then(|row| row.peer.streams.monitor_mut())
+                .and_then(|peer| peer.streams.monitor_mut())
                 .ok_or(Fault::Stale)?;
             if monitor.begin_delivery(change, barrier)? {
                 remaining += 1;
             }
+            self.schedule(slot);
             next = self.monitors.first_from(slot.after());
         }
         Ok(remaining)
     }
 
     pub(super) fn get(&self, slot: PackedSlot) -> Option<&Peer> {
-        self.rows.get(slot).map(|row| &row.peer)
+        self.rows.get(slot)
     }
 
     pub(super) fn get_mut(&mut self, slot: PackedSlot) -> Option<&mut Peer> {
-        self.rows.get_mut(slot).map(|row| &mut row.peer)
+        self.rows.get_mut(slot)
     }
 
-    pub(super) fn timed(&self, slot: PackedSlot) -> Option<(&Peer, Option<Instant>)> {
-        self.rows.get(slot).map(|row| (&row.peer, row.deadline()))
+    pub(super) fn expired(&self, slot: PackedSlot) -> bool {
+        self.rows.expired(slot)
     }
 
     pub(super) fn received(
@@ -412,51 +403,44 @@ impl Peers {
         complete: bool,
         lifetime: Duration,
     ) -> Result<(), Fault> {
-        let row = self.rows.get_mut(slot).ok_or(Fault::Stale)?;
-        let before = row.input;
-        let result = row.input.received(complete, lifetime);
-        if row.input != before {
-            self.deadlines.update(&self.rows, slot, Row::deadline);
-        }
-        result
+        self.rows.received(slot, complete, lifetime)
     }
 
     pub(super) fn release_input(&mut self, slot: PackedSlot) -> Result<(), Fault> {
-        let row = self.rows.get_mut(slot).ok_or(Fault::Stale)?;
-        if !row.peer.io.release_frame() {
+        if !self
+            .rows
+            .get_mut(slot)
+            .ok_or(Fault::Stale)?
+            .io
+            .release_frame()
+        {
             return Err(Fault::Stale);
         }
-        row.input = InputDeadlines::default();
-        self.deadlines.update(&self.rows, slot, Row::deadline);
-        Ok(())
+        self.rows.settled_input(slot)
     }
 
-    /// Compare only the output lifetime on send turns. Idle polls do not reindex.
-    pub(super) fn edit_output<T>(
+    pub(super) fn edit_output<Output>(
         &mut self,
         slot: PackedSlot,
-        edit: impl FnOnce(&mut Peer, &mut OutputDeadline) -> T,
-    ) -> Option<T> {
-        let row = self.rows.get_mut(slot)?;
-        let before = row.output;
-        let result = edit(&mut row.peer, &mut row.output);
-        if row.output != before {
-            self.deadlines.update(&self.rows, slot, Row::deadline);
-        }
-        Some(result)
+        edit: impl FnOnce(&mut Peer, OutputDeadline<'_>) -> Output,
+    ) -> Option<Output> {
+        self.rows.edit_output(slot, edit)
     }
 
     pub(super) fn remove(&mut self, slot: PackedSlot) -> Option<Peer> {
-        let row = self.rows.remove(slot)?;
-        self.deadlines.remove(&self.rows, slot, Row::deadline);
-        self.monitors.remove(slot);
-        self.monitors.reclaim(self.rows.extent());
-        Some(row.peer)
+        let peer = self.rows.remove(slot)?;
+        for members in [
+            &mut self.monitors,
+            &mut self.waiting_for_writer,
+            &mut self.retry_input,
+        ] {
+            members.remove(slot);
+            members.reclaim(self.rows.extent());
+        }
+        Some(peer)
     }
 
     pub(super) fn next_deadline(&self) -> Option<Instant> {
-        self.deadlines
-            .first(&self.rows, Row::deadline)
-            .map(|(due, _)| due)
+        self.rows.first_deadline().map(|(due, _)| due)
     }
 }

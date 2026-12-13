@@ -2,13 +2,13 @@
 mod driver;
 mod outcome;
 mod records;
-use crate::{Failure, control::Signals, stream};
+use crate::{Failure, stream};
 pub(super) use driver::{Budget, Driver};
 use gnunet_client_host::{EndpointSource, LiveConfiguration, resolution::SharedResolution};
 use gnunet_datastore_host::{self as host, Client};
 use gnunet_program_host::reporting::Reporter;
 use gnunet_service_runtime::clock::RuntimeClock;
-use gnunet_service_startup::ParentControl;
+use gnunet_service_startup::{ParentControl, StopSignals};
 use gnunet_wire::official::MAX_MESSAGE_SIZE;
 pub(super) use outcome::Report;
 use outcome::{Close, Failed};
@@ -80,7 +80,7 @@ pub(super) async fn command(inputs: Inputs) -> Result<Report, Failure> {
         if stop.get() || reports.failed() {
             return Err("DATASTORE stopped before native admission".into());
         }
-        let signals = Signals::new(parent)?;
+        let signals = StopSignals::for_client(parent)?;
         let mut instance = host::Instance::new();
         let mut slots = [host::Slot::new()];
         let mut reservations = [host::ReservationSlot::default()];

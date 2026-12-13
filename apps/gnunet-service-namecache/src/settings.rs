@@ -1,6 +1,6 @@
 //! Official service keys and native cache resource policy.
 use crate::Failure;
-use gnunet_config::{Configuration, ProcessEnvironment};
+use gnunet_config::{Configuration, ProcessEnvironment, usize_or};
 use gnunet_namecache_host::server;
 use gnunet_service_runtime::{
     credentials::UnixAccess,
@@ -60,16 +60,10 @@ fn filename(c: &Configuration, section: &[u8], default: &[u8]) -> Result<PathBuf
 }
 
 fn n(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(c.get_optional_number(LOCAL, key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(c.get_optional_number(LOCAL, key)?, default)?)
 }
 fn size(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(c.get_optional_size(LOCAL, key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(c.get_optional_size(LOCAL, key)?, default)?)
 }
 fn yes(c: &Configuration, key: &[u8]) -> Result<bool, Failure> {
     Ok(c.get_optional_yesno(b"namecache", key)?.unwrap_or(false))

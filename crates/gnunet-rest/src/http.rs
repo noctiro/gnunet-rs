@@ -147,10 +147,7 @@ impl<'a> RequestHead<'a> {
     }
 
     fn parse_prefix(input: &'a [u8], end: usize, limits: Limits) -> Result<Self, Error> {
-        let first = input[..end]
-            .windows(2)
-            .position(|b| b == b"\r\n")
-            .ok_or(Error::Malformed)?;
+        let first = separator(&input[..end], b"\r\n").ok_or(Error::Malformed)?;
         if first > limits.line_bytes {
             return Err(Error::TooLarge);
         }
@@ -413,7 +410,7 @@ impl<'a> Iterator for Headers<'a> {
             self.raw = &[];
             return None;
         }
-        let Some(end) = self.raw.windows(2).position(|b| b == b"\r\n") else {
+        let Some(end) = separator(self.raw, b"\r\n") else {
             self.raw = &[];
             return Some(Err(Error::Malformed));
         };
@@ -422,7 +419,7 @@ impl<'a> Iterator for Headers<'a> {
         Some(field(line))
     }
 }
-fn field(line: &[u8]) -> Result<Header<'_>, Error> {
+pub(super) fn field(line: &[u8]) -> Result<Header<'_>, Error> {
     let colon = line
         .iter()
         .position(|b| *b == b':')
@@ -442,7 +439,7 @@ fn field(line: &[u8]) -> Result<Header<'_>, Error> {
         value,
     })
 }
-fn token(b: u8) -> bool {
+pub(super) fn token(b: u8) -> bool {
     b.is_ascii_alphanumeric()
         || matches!(
             b,
@@ -462,14 +459,18 @@ fn token(b: u8) -> bool {
                 | b'~'
         )
 }
-fn trim(mut b: &[u8]) -> &[u8] {
-    while b.first().is_some_and(|b| matches!(b, b' ' | b'\t')) {
-        b = &b[1..]
+pub(super) fn trim_start(mut input: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t', rest @ ..] = input {
+        input = rest;
     }
-    while b.last().is_some_and(|b| matches!(b, b' ' | b'\t')) {
-        b = &b[..b.len() - 1]
+    input
+}
+pub(super) fn trim(input: &[u8]) -> &[u8] {
+    let mut value = trim_start(input);
+    while let [rest @ .., b' ' | b'\t'] = value {
+        value = rest;
     }
-    b
+    value
 }
 fn decimal(b: &[u8]) -> Result<usize, Error> {
     if b.is_empty() {
@@ -497,16 +498,24 @@ fn header_end(input: &[u8], maximum: usize, search: &mut usize) -> Result<usize,
     )
 }
 
+pub(super) fn separator<const N: usize>(input: &[u8], delimiter: &[u8; N]) -> Option<usize> {
+    memchr::memchr_iter(delimiter[0], input).find(|&at| input[at..].starts_with(delimiter))
+}
+
 fn find_end<const N: usize>(
     input: &[u8],
     delimiter: &[u8; N],
     search: &mut usize,
 ) -> Option<usize> {
-    if let Some(at) = input
-        .get(*search..)?
-        .windows(N)
-        .position(|w| w == delimiter)
-    {
+    let pending = input.get(*search..)?;
+    let position = if N == 2 {
+        pending.windows(N).position(|window| window == delimiter)
+    } else if pending.len() <= N {
+        (pending == delimiter).then_some(0)
+    } else {
+        separator(pending, delimiter)
+    };
+    if let Some(at) = position {
         return Some(*search + at + N);
     }
     // Only starts whose delimiter could cross the next read need another look.

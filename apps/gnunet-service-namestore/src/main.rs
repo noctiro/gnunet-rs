@@ -11,15 +11,13 @@ mod early;
 #[cfg(any(unix, windows))]
 mod foreground;
 #[cfg(any(unix, windows))]
-mod lifecycle;
-#[cfg(any(unix, windows))]
 mod settings;
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             #[cfg(any(unix, windows))]
-            if error.downcast_ref::<lifecycle::Reported>().is_some() {
+            if error.is::<gnunet_program_host::reporting::Reported>() {
                 return ExitCode::FAILURE;
             }
             let _actual = writeln!(io::stderr().lock(), "gnunet-service-namestore: {error}");
@@ -37,15 +35,7 @@ fn finish(
     result: Result<(), Failure>,
     reports: &gnunet_program_host::reporting::Reporter,
 ) -> Result<(), Failure> {
-    if let Err(error) = &result {
-        reports.message(
-            gnunet_program_host::policy::Level::ERROR,
-            "namestore.failure",
-            format_args!("gnunet-service-namestore: {error}"),
-        );
-    }
-    gnunet_program_host::service::retain_diagnostic(result, reports.take_error())
-        .map_err(|error| Box::new(lifecycle::Reported(error)) as Failure)
+    reports.finish_service("namestore.failure", "gnunet-service-namestore", result)
 }
 
 #[cfg(unix)]

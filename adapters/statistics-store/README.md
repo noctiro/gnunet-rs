@@ -37,11 +37,10 @@ the loaded core is returned.
 `Store::save(&core, scratch)` requires all clients and queued notifications to
 be released. This fits service shutdown after its host returns; an IPC
 DISCONNECT confirmation is not a filesystem commit. The core is immutably
-borrowed while a snapshot is encoded and written. One fallible
-`persistent_snapshot()` supplies both passes through `snapshot.iter()`: its
-ordering index holds a single row inline and charges larger allocations to
-the core's remaining retained-memory budget. Names and encoded frames are
-not copied into a second full database. Preflight checks frame sizes without
+borrowed while a snapshot is encoded and written. `persistent_snapshot()`
+supplies both passes through `snapshot.iter()`. Each pass follows the core's
+existing row order without allocating a second index or copying names and
+encoded frames into a second database. Preflight checks frame sizes without
 encoding. The writer then batches whole frames in the caller's scratch buffer.
 Snapshot admission failure returns the original error at `Stage::Preflight`
 and cannot mutate the destination.

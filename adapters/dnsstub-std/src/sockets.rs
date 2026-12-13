@@ -119,15 +119,8 @@ impl Sockets {
             let previous = self.by_key.remove(&id.into());
             debug_assert_eq!(previous, Some(slot));
             drop(self.rows.remove(slot));
-            if self.rows.is_empty() {
-                self.by_key = HashMap::new();
-            } else {
-                self.rows.reclaim_sparse_capacity();
-                let len = self.rows.len();
-                if len <= self.by_key.capacity() / 4 {
-                    self.by_key.shrink_to(len * 2);
-                }
-            }
+            self.rows.reclaim_sparse_capacity();
+            gnunet_service_runtime::reclaim_sparse_index(&mut self.by_key, 0);
         }
     }
 

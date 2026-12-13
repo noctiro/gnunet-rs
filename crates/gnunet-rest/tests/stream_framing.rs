@@ -7,6 +7,31 @@ const CHUNKED: &[u8] =
     b"POST /identity HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n";
 
 #[test]
+fn header_terminator_must_fit_even_when_split_across_reads() -> Result<(), Error> {
+    for split in CHUNKED.len() - 3..CHUNKED.len() {
+        let mut exact = RequestFramer::new(Limits {
+            header_bytes: CHUNKED.len(),
+            ..Limits::default()
+        })?;
+        assert!(matches!(
+            exact.advance(&CHUNKED[..split])?,
+            RequestProgress::NeedInput
+        ));
+        assert!(matches!(exact.advance(CHUNKED)?, RequestProgress::Head(_)));
+    }
+    let mut short = RequestFramer::new(Limits {
+        header_bytes: CHUNKED.len() - 1,
+        ..Limits::default()
+    })?;
+    assert!(matches!(
+        short.advance(&CHUNKED[..CHUNKED.len() - 2])?,
+        RequestProgress::NeedInput
+    ));
+    assert!(matches!(short.advance(CHUNKED), Err(Error::TooLarge)));
+    Ok(())
+}
+
+#[test]
 fn fragmented_chunk_lines_body_and_trailers_leave_the_next_request_unconsumed() -> Result<(), Error>
 {
     let mut wire = CHUNKED.to_vec();

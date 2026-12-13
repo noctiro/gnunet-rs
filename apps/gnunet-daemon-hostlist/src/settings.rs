@@ -1,5 +1,5 @@
 use crate::Failure;
-use gnunet_config::{Configuration, ProcessEnvironment};
+use gnunet_config::{Configuration, ProcessEnvironment, usize_or};
 use gnunet_hostlist::{Modes, Uri};
 use gnunet_hostlist_host::{Limits, Proxy, ProxyKind};
 use std::{
@@ -24,11 +24,10 @@ pub(super) struct Settings {
 }
 const SECTION: &[u8] = b"hostlist-rust";
 fn number(config: &Configuration, key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(config
-        .get_optional_number(SECTION, key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(
+        config.get_optional_number(SECTION, key)?,
+        default,
+    )?)
 }
 fn duration(config: &Configuration, key: &[u8], default: Duration) -> Result<Duration, Failure> {
     let micros = config

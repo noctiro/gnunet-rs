@@ -1,5 +1,6 @@
 //! Explicit native indexed, keyword and namespace storage publication.
 use super::service::{datastore_client, duration, target};
+pub(super) use base16ct::lower::encode_string as hex;
 use gnunet::{
     datastore_host::{Instance, ReservationSlot, Slot},
     fs::{Keywords, Limits as UriLimits, Uri, metadata},
@@ -14,7 +15,6 @@ use gnunet_crypto::gns::EdkeySecret;
 use std::{
     error::Error,
     ffi::OsStr,
-    fmt::Write as _,
     io::{self, Read, Write},
     path::Path,
 };
@@ -24,14 +24,6 @@ fn write_row(out: &mut super::Output<'_, impl Write>, row: &serde_json::Value) -
     serde_json::to_writer(&mut *out, row).map_err(io::Error::other)?;
     writeln!(out)?;
     out.flush()
-}
-pub(super) fn hex(bytes: &[u8]) -> String {
-    let mut text = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        // Writing into String cannot fail.
-        let _written = write!(&mut text, "{byte:02x}");
-    }
-    text
 }
 fn uri_bytes(uri: Uri<'_>) -> Result<Vec<u8>, Box<dyn Error>> {
     let mut bytes = vec![0; uri.encoded_len()?];

@@ -223,7 +223,7 @@ impl<'a> Cursor<'a> {
                         kind,
                     });
                 }
-                (StringKind::Hex, byte) if !is_space(byte) && hex(byte).is_none() => {
+                (StringKind::Hex, byte) if !is_space(byte) && !byte.is_ascii_hexdigit() => {
                     return Err(ParseError::Invalid);
                 }
                 _ => (),
@@ -467,13 +467,8 @@ const fn is_boundary(byte: u8) -> bool {
         )
 }
 
-pub(super) const fn hex(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
+pub(super) fn hex(byte: u8) -> Option<u8> {
+    char::from(byte).to_digit(16).map(|digit| digit as u8)
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@ use gnunet_reclaim::business::{
 use gnunet_service_runtime::{
     accepted::AcceptState,
     clock::ClockSubscription,
-    framing::{Accounting, Budget, Limits as FrameLimits},
+    framing::{Budget, Limits as FrameLimits},
     readiness::FramedSources,
     service::{Listener, ShutdownMode},
 };
@@ -110,16 +110,7 @@ pub struct Server<'n, 'g> {
 }
 impl Limits {
     fn framing(self) -> FrameLimits {
-        FrameLimits {
-            frame_bytes: self.frame_bytes,
-            ordinary: Budget {
-                frames: 1,
-                bytes: self.frame_bytes,
-            },
-            reserved: Budget::default(),
-            accounting: Accounting::Retained,
-            io_slice_bytes: self.io_slice_bytes,
-        }
+        FrameLimits::single_frame(self.frame_bytes, self.io_slice_bytes)
     }
     fn validate(self) -> Result<(), Fault> {
         self.framing().validate()?;

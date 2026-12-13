@@ -23,7 +23,6 @@ gnunet-types.workspace = true
 gnunet-config.workspace = true
 gnunet-program-host = { workspace = true, features = ["runtime", "resolver-broker", "binary-io"] }
 gnunet-client-host.workspace = true
-gnunet-resolver-broker.workspace = true
 gnunet-service-runtime = { workspace = true, features = ["process", "signals"] }
 gnunet-service-startup.workspace = true
 tokio = { workspace = true, features = ["rt", "time", "net", "signal", "io-util", "macros"] }

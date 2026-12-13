@@ -121,8 +121,11 @@ buffer loans before attaching a replacement.
   allowance; expiry does not prove exit or cancellation.
 - Bound payloads, tables, traversal and queued work at admission. Define wire
   limits with their codecs, deployment defaults at composition and reuse
-  thresholds in the storage owner. Grow packed tables with live rows and
-  reclaim spare capacity after bursts. Unlink secondary indexes before slot
+  thresholds in the storage owner. When callers share a provider, intersect
+  their limits per resource before allocation or encoding. Keep provider-wide
+  limits on the provider; one caller cannot change another's budget.
+- Grow packed tables with live rows and reclaim spare capacity after bursts.
+  Unlink secondary indexes before slot
   reuse; reserve the row and indexes before publication.
 - Borrow for inspection and move the buffer on ownership transfer. Charge a
   queued view for the backing capacity it keeps alive. Copy a small view when

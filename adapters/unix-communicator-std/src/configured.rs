@@ -1,6 +1,6 @@
 //! Official UNIX communicator configuration and explicit resource limits.
 use crate::{Limits, embedded::SECTION, native::Address};
-use gnunet_config::{Configuration, Environment, ProcessEnvironment};
+use gnunet_config::{Configuration, Environment, ProcessEnvironment, usize_or};
 use std::{error::Error, os::unix::ffi::OsStrExt, time::Duration};
 
 type Failure = Box<dyn Error>;
@@ -99,11 +99,10 @@ fn number(
     key: &[u8],
     default: usize,
 ) -> Result<usize, Failure> {
-    Ok(config
-        .get_optional_number(section, key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(
+        config.get_optional_number(section, key)?,
+        default,
+    )?)
 }
 
 fn duration(config: &Configuration, key: &[u8], default: Duration) -> Result<Duration, Failure> {

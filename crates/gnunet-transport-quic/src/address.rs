@@ -4,7 +4,7 @@
 use crate::Profile;
 use core::{
     fmt::{self, Write},
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6},
+    net::SocketAddr,
     str,
 };
 use gnunet_types::Error;
@@ -33,9 +33,6 @@ impl Address {
     /// terminator before this call. Bind-only wildcard/portless syntax is not a
     /// peer address and is deliberately separate from this codec.
     pub fn decode(input: &[u8]) -> Result<Self, Error> {
-        if input.contains(&0) {
-            return Err(Error::Malformed);
-        }
         let (profile, body) = [Profile::Raw, Profile::Http3]
             .into_iter()
             .find_map(|profile| {
@@ -44,16 +41,21 @@ impl Address {
                     .strip_prefix(b"-")?;
                 Some((profile, body))
             })
-            .ok_or(Error::Unsupported)?;
+            .ok_or_else(|| {
+                if input.contains(&0) {
+                    Error::Malformed
+                } else {
+                    Error::Unsupported
+                }
+            })?;
         let text = str::from_utf8(body).map_err(|_| Error::Malformed)?;
-        let socket = if let Some(ip) = text.strip_prefix('[') {
-            let (ip, port) = ip.split_once("]:").ok_or(Error::Malformed)?;
-            let ip: Ipv6Addr = ip.parse().map_err(|_| Error::Malformed)?;
-            SocketAddr::V6(SocketAddrV6::new(ip, parse_port(port.as_bytes())?, 0, 0))
+        let socket = if text.starts_with('[') {
+            if text.contains('%') {
+                return Err(Error::Malformed);
+            }
+            SocketAddr::V6(text.parse().map_err(|_| Error::Malformed)?)
         } else {
-            let (ip, port) = text.split_once(':').ok_or(Error::Malformed)?;
-            let ip: Ipv4Addr = ip.parse().map_err(|_| Error::Malformed)?;
-            SocketAddr::new(ip.into(), parse_port(port.as_bytes())?)
+            SocketAddr::V4(text.parse().map_err(|_| Error::Malformed)?)
         };
         Self::new(profile, socket)
     }
@@ -111,17 +113,4 @@ impl Write for Writer {
         self.0.used = end;
         Ok(())
     }
-}
-fn parse_port(input: &[u8]) -> Result<u16, Error> {
-    if input.is_empty() {
-        return Err(Error::Malformed);
-    }
-    input.iter().try_fold(0u16, |port, byte| {
-        if !byte.is_ascii_digit() {
-            return Err(Error::Malformed);
-        }
-        port.checked_mul(10)
-            .and_then(|port| port.checked_add(u16::from(*byte - b'0')))
-            .ok_or(Error::Malformed)
-    })
 }

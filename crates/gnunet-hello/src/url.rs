@@ -296,7 +296,8 @@ const fn ascii_space(byte: u8) -> bool {
     byte == b' ' || (byte >= 9 && byte <= 13)
 }
 pub(crate) fn length(hello: Hello<'_>) -> Result<usize, Error> {
-    let mut n = PREFIX.len() + 52 + 1 + 103 + 1 + decimal_len(hello.expiration().as_micros());
+    let digits = hello.expiration().as_micros().checked_ilog10().unwrap_or(0) as usize + 1;
+    let mut n = PREFIX.len() + 52 + 1 + 103 + 1 + digits;
     for a in hello.addresses() {
         let body_size = body_len(a.body())?;
         n = n
@@ -340,14 +341,6 @@ fn body_len(body: &[u8]) -> Result<usize, Error> {
 fn plain(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~')
 }
-const fn decimal_len(mut value: u64) -> usize {
-    let mut n = 1;
-    while value >= 10 {
-        value /= 10;
-        n += 1;
-    }
-    n
-}
 struct Writer<'a> {
     output: &'a mut [u8],
     pos: usize,
@@ -369,19 +362,6 @@ impl Writer<'_> {
     fn base32(&mut self, bytes: &[u8]) -> Result<(), Error> {
         self.pos += base32::encode(bytes, &mut self.output[self.pos..])?;
         Ok(())
-    }
-    fn decimal(&mut self, mut value: u64) {
-        let mut digits = [0; 20];
-        let mut pos = digits.len();
-        loop {
-            pos -= 1;
-            digits[pos] = b'0' + (value % 10) as u8;
-            value /= 10;
-            if value == 0 {
-                break;
-            }
-        }
-        self.put(&digits[pos..]);
     }
     fn body(&mut self, bytes: &[u8]) {
         let mut pos = 0;
@@ -426,7 +406,11 @@ pub(crate) fn write<'a>(hello: Hello<'_>, output: &'a mut [u8]) -> Result<&'a st
     writer.byte(b'/');
     writer.base32(hello.signature().as_bytes())?;
     writer.byte(b'/');
-    writer.decimal(hello.expiration().as_micros());
+    writer.put(
+        itoa::Buffer::new()
+            .format(hello.expiration().as_micros())
+            .as_bytes(),
+    );
     let mut sep = b'?';
     for address in hello.addresses() {
         writer.byte(sep);

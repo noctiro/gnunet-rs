@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+crc.workspace = true
 gnunet-types.workspace = true
 sha2.workspace = true
 zeroize.workspace = true

@@ -19,20 +19,6 @@ pub(crate) struct Growth<T> {
     replacement: Option<Vec<T>>,
     marker: PhantomData<T>,
 }
-impl<T> Growth<T> {
-    pub(crate) fn extra_bytes(&self, old: usize) -> Result<usize, Error> {
-        #[cfg(feature = "alloc")]
-        if let Some(replacement) = &self.replacement {
-            return replacement
-                .capacity()
-                .checked_sub(old)
-                .and_then(|n| n.checked_mul(size_of::<T>()))
-                .ok_or(Error::Overflow);
-        }
-        let _ = old;
-        Ok(0)
-    }
-}
 impl<T, const N: usize> Table<T, N> {
     pub(crate) const fn fixed(value: [T; N]) -> Self {
         Self::Fixed(value)
@@ -63,6 +49,7 @@ impl<T, const N: usize> Table<T, N> {
         needed: usize,
         maximum: usize,
         geometric: bool,
+        remaining: &mut usize,
     ) -> Result<Growth<T>, Error> {
         #[cfg(feature = "alloc")]
         if let Self::Allocated(current) = self
@@ -79,16 +66,28 @@ impl<T, const N: usize> Table<T, N> {
             } else {
                 needed
             };
+            let extra = |capacity: usize| {
+                capacity
+                    .checked_sub(current.capacity())
+                    .and_then(|count| count.checked_mul(size_of::<T>()))
+                    .ok_or(Error::Overflow)
+            };
+            if extra(target)? > *remaining {
+                return Err(Error::Capacity);
+            }
             let mut replacement = Vec::new();
             replacement
                 .try_reserve_exact(target)
                 .map_err(|_| Error::Capacity)?;
+            *remaining = remaining
+                .checked_sub(extra(replacement.capacity())?)
+                .ok_or(Error::Capacity)?;
             return Ok(Growth {
                 replacement: Some(replacement),
                 marker: PhantomData,
             });
         }
-        let _ = (maximum, geometric);
+        let _ = (maximum, geometric, remaining);
         if needed > self.capacity() {
             return Err(Error::Capacity);
         }

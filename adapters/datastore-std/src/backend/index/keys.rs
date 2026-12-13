@@ -1,6 +1,6 @@
 //! Compact candidate index; the UID directory owns every complete key.
 
-use super::{Error, ProtocolError, Rows, Stored};
+use super::{Change, Error, Kind, MapTrim, ProtocolError, Rows, Stored};
 use std::{
     collections::{
         HashMap,
@@ -23,9 +23,42 @@ pub(super) enum Bucket {
 }
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-pub(super) struct Member {
+struct Member {
     fingerprint: u64,
     uid: u64,
+}
+
+pub(super) struct Removals {
+    grouped: Option<Vec<Member>>,
+    trim: MapTrim<Bucket>,
+}
+
+impl Removals {
+    pub(super) fn remove(&mut self, keys: &mut Keys, row: &Stored) {
+        let fingerprint = keys.fingerprint(&row.meta.key);
+        let uid = row.meta.uid;
+        if let Some(grouped) = &mut self.grouped {
+            grouped.push(Member { fingerprint, uid });
+        } else if let Entry::Occupied(mut entry) = keys.buckets.entry(fingerprint)
+            && !entry.get_mut().remove(uid)
+        {
+            entry.remove();
+        }
+    }
+
+    pub(super) fn publish(self, keys: &mut Keys) {
+        if let Some(mut grouped) = self.grouped {
+            grouped.sort_unstable();
+            for group in grouped.chunk_by(|left, right| left.fingerprint == right.fingerprint) {
+                if let Entry::Occupied(mut entry) = keys.buckets.entry(group[0].fingerprint)
+                    && !entry.get_mut().remove_group(group)
+                {
+                    entry.remove();
+                }
+            }
+        }
+        self.trim.publish(&mut keys.buckets);
+    }
 }
 
 impl Bucket {
@@ -193,30 +226,31 @@ impl Keys {
         }
     }
 
-    pub(super) fn member(&self, row: &Stored) -> Member {
-        Member {
-            fingerprint: self.fingerprint(&row.meta.key),
-            uid: row.meta.uid,
+    pub(super) fn prepare_removals(
+        &self,
+        change: &Change<'_>,
+        rows: usize,
+    ) -> Result<Option<Removals>, Error> {
+        let Kind::Batch { deletes, .. } = &change.kind else {
+            return Ok(None);
+        };
+        if deletes.is_empty() {
+            return Ok(None);
         }
-    }
-
-    pub(super) fn remove(&mut self, member: Member) {
-        if let Entry::Occupied(mut entry) = self.buckets.entry(member.fingerprint)
-            && !entry.get_mut().remove(member.uid)
-        {
-            entry.remove();
-        }
-    }
-
-    pub(super) fn remove_all(&mut self, removed: &mut [Member]) {
-        removed.sort_unstable();
-        for group in removed.chunk_by(|a, b| a.fingerprint == b.fingerprint) {
-            if let Entry::Occupied(mut entry) = self.buckets.entry(group[0].fingerprint)
-                && !entry.get_mut().remove_group(group)
-            {
-                entry.remove();
-            }
-        }
+        let grouped =
+            if deletes.len() > 1 && (self.buckets.len() < rows || change.new_row().is_some()) {
+                let mut members = Vec::new();
+                members
+                    .try_reserve_exact(deletes.len())
+                    .map_err(|_| capacity("index-delete-allocation"))?;
+                Some(members)
+            } else {
+                None
+            };
+        Ok(Some(Removals {
+            grouped,
+            trim: change.prepare_trim(rows, &self.buckets),
+        }))
     }
 
     #[cfg(test)]

@@ -1,7 +1,7 @@
 //! Actual C-UNIX metrics published by the existing shared original-source owner.
 //! Loss/Unknown, whole-write coordinates and bounded final drain stay in Producer.
 use gnunet_client_host::{LiveConfiguration, resolution::SharedResolution};
-use gnunet_service_runtime::clock::RuntimeClock;
+use gnunet_resolver_broker::RuntimeClock;
 use gnunet_statistics_host::{
     handle,
     producer::{self, Metric, Producer, Snapshot},

@@ -8,6 +8,30 @@ use std::{
     task::{Context, Waker},
 };
 
+/// The selected logger already handled this terminal error. Do not repeat it
+/// on standard error and bypass the selected logging destination.
+#[derive(Debug)]
+pub struct Reported(Box<dyn std::error::Error>);
+
+impl Reported {
+    /// Mark a terminal error after applying the selected diagnostic policy.
+    pub fn boxed(error: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+        Box::new(Self(error))
+    }
+}
+
+impl fmt::Display for Reported {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(out)
+    }
+}
+
+impl std::error::Error for Reported {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
 struct Inner {
     logger: RefCell<Logger<'static>>,
     clock: SharedClock,
@@ -159,6 +183,21 @@ impl Reporter {
     #[track_caller]
     pub fn debug(&self, site: &'static str, args: fmt::Arguments<'_>) {
         self.message(Level::DEBUG, site, args);
+    }
+
+    /// Report the terminal service error once, retaining any independent logger
+    /// failure. A [`Reported`] error must not trigger a second stderr diagnostic.
+    #[track_caller]
+    pub fn finish_service(
+        &self,
+        site: &'static str,
+        binary: &'static str,
+        result: Result<(), Box<dyn std::error::Error>>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if let Err(error) = &result {
+            self.message(Level::ERROR, site, format_args!("{binary}: {error}"));
+        }
+        service::retain_diagnostic(result, self.take_error()).map_err(Reported::boxed)
     }
 
     /// Take the original first output error once for final error propagation.

@@ -22,6 +22,31 @@ impl Deadlines {
     }
 }
 
+/// Access to the oldest outstanding output's lifetime during a source edit.
+pub struct OutputDeadline<'a>(&'a mut Option<Instant>);
+
+impl OutputDeadline<'_> {
+    /// Start the lifetime if no earlier output is still outstanding.
+    ///
+    /// # Errors
+    /// Returns an overflow error if the lifetime exceeds the native clock range.
+    pub fn arm(self, lifetime: Duration) -> Result<(), Error> {
+        if self.0.is_none() {
+            *self.0 = Some(
+                Instant::now()
+                    .checked_add(lifetime)
+                    .ok_or(Error::Overflow)?,
+            );
+        }
+        Ok(())
+    }
+
+    /// Disarm the deadline after all original output has drained.
+    pub fn settle(self) {
+        *self.0 = None;
+    }
+}
+
 struct Entry<T> {
     value: T,
     deadlines: Deadlines,
@@ -176,19 +201,19 @@ impl<T> FramedSources<T> {
             .is_some_and(|due| Instant::now() >= due)
     }
 
-    fn change(
+    fn change<Output>(
         &mut self,
         slot: PackedSlot,
-        update: impl FnOnce(&mut Deadlines) -> Result<(), Error>,
-    ) -> Result<(), Error> {
-        let entry = self.sources.get_mut(slot).ok_or(Error::Stale)?;
+        update: impl FnOnce(&mut T, &mut Deadlines) -> Output,
+    ) -> Option<Output> {
+        let entry = self.sources.get_mut(slot)?;
         let previous = entry.deadline();
-        update(&mut entry.deadlines)?;
+        let result = update(&mut entry.value, &mut entry.deadlines);
         if entry.deadline() != previous {
             self.deadlines
                 .update(self.sources.rows(), slot, Entry::deadline);
         }
-        Ok(())
+        Some(result)
     }
 
     /// Record positive input progress. The first byte starts the frame lifetime;
@@ -202,7 +227,7 @@ impl<T> FramedSources<T> {
         complete: bool,
         lifetime: Duration,
     ) -> Result<(), Error> {
-        self.change(slot, |times| {
+        self.change(slot, |_, times| {
             if times.input.is_none() {
                 times.input = Some(
                     Instant::now()
@@ -215,6 +240,7 @@ impl<T> FramedSources<T> {
             }
             Ok(())
         })
+        .ok_or(Error::Stale)?
     }
 
     /// Disarm the input deadline after releasing the retained frame.
@@ -222,9 +248,20 @@ impl<T> FramedSources<T> {
     /// # Errors
     /// Refuses a retired slot.
     pub fn settled_input(&mut self, slot: PackedSlot) -> Result<(), Error> {
-        self.change(slot, |times| {
-            times.input = None;
-            Ok(())
+        self.change(slot, |_, times| times.input = None)
+            .ok_or(Error::Stale)
+    }
+
+    /// Edit a source and its oldest output lifetime together. The deadline index
+    /// follows the edit even if the operation returns an error. A retired slot
+    /// returns `None` without calling the editor.
+    pub fn edit_output<Output>(
+        &mut self,
+        slot: PackedSlot,
+        edit: impl FnOnce(&mut T, OutputDeadline<'_>) -> Output,
+    ) -> Option<Output> {
+        self.change(slot, |value, times| {
+            edit(value, OutputDeadline(&mut times.output))
         })
     }
 
@@ -234,16 +271,8 @@ impl<T> FramedSources<T> {
     /// # Errors
     /// Refuses a retired slot or a lifetime outside native clock range.
     pub fn arm_output(&mut self, slot: PackedSlot, lifetime: Duration) -> Result<(), Error> {
-        self.change(slot, |times| {
-            if times.output.is_none() {
-                times.output = Some(
-                    Instant::now()
-                        .checked_add(lifetime)
-                        .ok_or(Error::Overflow)?,
-                );
-            }
-            Ok(())
-        })
+        self.edit_output(slot, |_, deadline| deadline.arm(lifetime))
+            .ok_or(Error::Stale)?
     }
 
     /// Disarm the output deadline after draining all original output.
@@ -251,9 +280,46 @@ impl<T> FramedSources<T> {
     /// # Errors
     /// Refuses a retired slot.
     pub fn settled_output(&mut self, slot: PackedSlot) -> Result<(), Error> {
-        self.change(slot, |times| {
-            times.output = None;
-            Ok(())
-        })
+        self.edit_output(slot, |_, deadline| deadline.settle())
+            .ok_or(Error::Stale)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Duration, Error, FramedSources, Instant};
+
+    #[tokio::test(start_paused = true)]
+    async fn output_edits_preserve_the_oldest_deadline_and_retire_with_the_source()
+    -> Result<(), Error> {
+        let mut sources = FramedSources::new(1)?;
+        let now = Instant::now();
+        let lifetime = Duration::from_secs(5);
+        let first = now + lifetime * 3;
+        let slot = sources.insert(first, |_| Ok(0))?;
+        let refused = sources.edit_output(slot, |queued, deadline| {
+            deadline.arm(lifetime)?;
+            *queued += 1;
+            Err::<(), _>(Error::WouldBlock)
+        });
+        assert_eq!(refused, Some(Err(Error::WouldBlock)));
+        assert_eq!(sources.first_deadline(), Some((now + lifetime, slot)));
+        sources.received(slot, true, lifetime * 2)?;
+        tokio::time::advance(lifetime).await;
+        sources.arm_output(slot, lifetime * 3)?;
+        assert!(sources.expired(slot));
+        sources.settled_output(slot)?;
+        assert_eq!(sources.first_deadline(), Some((now + lifetime * 2, slot)));
+        sources.settled_input(slot)?;
+        assert_eq!(sources.first_deadline(), None);
+        assert_eq!(sources.remove(slot), Some(1));
+        assert_eq!(
+            sources.edit_output(slot, |_, deadline| deadline.settle()),
+            None
+        );
+        let reused = sources.insert(first, |_| Ok(0))?;
+        assert_eq!(reused, slot);
+        assert_eq!(sources.first_deadline(), Some((first, reused)));
+        Ok(())
     }
 }

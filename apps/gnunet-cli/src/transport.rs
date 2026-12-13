@@ -308,19 +308,15 @@ impl Output {
     }
 }
 fn hex(bytes: &[u8]) -> Result<String, Failure> {
-    let mut out = String::new();
-    out.try_reserve_exact(
-        bytes
-            .len()
-            .checked_mul(2)
-            .ok_or("TRANSPORT hex length overflow")?,
-    )?;
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    for b in bytes {
-        out.push(char::from(DIGITS[usize::from(b >> 4)]));
-        out.push(char::from(DIGITS[usize::from(b & 15)]));
-    }
-    Ok(out)
+    let length = bytes
+        .len()
+        .checked_mul(2)
+        .ok_or("TRANSPORT hex length overflow")?;
+    let mut output = Vec::new();
+    output.try_reserve_exact(length)?;
+    output.resize(length, 0);
+    base16ct::lower::encode(bytes, &mut output)?;
+    Ok(String::from_utf8(output)?)
 }
 fn record(observation: &native::Observation) -> Result<serde_json::Value, Failure> {
     let epoch = observation.epoch().value();

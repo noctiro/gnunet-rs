@@ -4,7 +4,7 @@ use super::{Error as TransferError, Framed, NodeRef, Phase, Query, ReadStep, Sou
 use gnunet_fs::content::{BLOCK_BYTES, Layout, TAG_BYTES, encode_data};
 use gnunet_service_runtime::{
     connection::Connection,
-    framing::{Accounting, Budget, Limits, ReceiveStorage},
+    framing::{Limits, ReceiveStorage},
 };
 use gnunet_types::{AbsoluteTime, Error};
 use gnunet_wire::official::fs::{BlockType, CLIENT_PUT_PREFIX, ClientPut, Response};
@@ -98,16 +98,7 @@ async fn window_moves_native_blocks_and_drops_each_after_its_last_leaf() -> Resu
         let frame_bytes = CLIENT_PUT_PREFIX + BLOCK_BYTES + TAG_BYTES;
         let mut framed = Framed::with_receive_storage(
             connection,
-            Limits {
-                frame_bytes,
-                ordinary: Budget {
-                    frames: 1,
-                    bytes: frame_bytes,
-                },
-                reserved: Budget::default(),
-                accounting: Accounting::Retained,
-                io_slice_bytes: frame_bytes,
-            },
+            Limits::single_frame(frame_bytes, frame_bytes),
             ReceiveStorage::TransferLarge,
         )?;
         let stale_address =

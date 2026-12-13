@@ -135,6 +135,10 @@ impl<'a> Sends<'a> {
         self.len == 0
     }
 
+    pub(super) const fn is_full(&self) -> bool {
+        self.len >= self.limit
+    }
+
     pub(super) const fn bytes(&self) -> usize {
         self.bytes
     }

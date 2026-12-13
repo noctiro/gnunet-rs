@@ -29,7 +29,7 @@ impl RequestInput {
     }
 
     pub(super) async fn read_more(&mut self, connection: &mut Connection) -> Result<(), Error> {
-        let end = self.used.saturating_add(self.io_bytes).min(self.wire_bytes);
+        let end = super::slice_end(self.used, self.io_bytes, self.wire_bytes);
         if end == self.used {
             return Err(Fault::TooLarge.into());
         }

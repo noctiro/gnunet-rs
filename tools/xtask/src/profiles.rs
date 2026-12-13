@@ -24,6 +24,7 @@ pub(crate) const SESSION_OPERATIONS: &[&str] = &[
 // Features that promise usable standalone libraries, including the empty selection.
 // The declaration check rejects unprofiled additions and removed features.
 const ISOLATED_LIBRARIES: &[(&str, &[&str])] = &[
+    ("gnunet-abd", &["alloc"]),
     ("gnunet-apple-dns-proxy", &["control", "provider"]),
     ("gnunet-block", &["alloc", "dns", "plugins", "revocation"]),
     (
@@ -34,6 +35,7 @@ const ISOLATED_LIBRARIES: &[(&str, &[&str])] = &[
         "gnunet-cadet-host",
         &["peer-engine", "program", "service", "startup"],
     ),
+    ("gnunet-compression", &["alloc", "fixed-zlib"]),
     ("gnunet-crypto", &["pow", "symmetric", "zone-keys"]),
     (
         "gnunet-datastore-host",
@@ -52,6 +54,7 @@ const ISOLATED_LIBRARIES: &[(&str, &[&str])] = &[
     ("gnunet-namestore-storage", &["postgres", "sqlite"]),
     ("gnunet-peer-tools-host", &["hello"]),
     ("gnunet-peerstore-host", &["bootstrap", "service", "sqlite"]),
+    ("gnunet-scalarproduct", &["alloc"]),
     ("gnunet-sqlite-host", &[]),
     ("gnunet-transport-peerstore-runtime", &["local-key"]),
     (

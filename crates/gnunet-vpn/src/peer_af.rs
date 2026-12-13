@@ -138,27 +138,8 @@ pub fn parse_peer_identity(text: &str) -> Result<[u8; 32], Error> {
             }
         }
         52 => {
-            let mut accumulator = 0u16;
-            let mut bits = 0;
-            let mut bytes = output.iter_mut();
-            for byte in text.bytes() {
-                let digit = match byte.to_ascii_uppercase() {
-                    b'O' => b'0',
-                    b'I' | b'L' => b'1',
-                    b'U' => b'V',
-                    digit => digit,
-                };
-                let digit = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ"
-                    .iter()
-                    .position(|byte| *byte == digit)
-                    .ok_or(Error::InvalidInput)?;
-                accumulator = ((accumulator & ((1 << bits) - 1)) << 5) | digit as u16;
-                bits += 5;
-                if bits >= 8 {
-                    bits -= 8;
-                    *bytes.next().ok_or(Error::InvalidInput)? = (accumulator >> bits) as u8;
-                }
-            }
+            gnunet_types::base32::decode_exact(text.as_bytes(), &mut output)
+                .map_err(|_| Error::InvalidInput)?;
         }
         _ => return Err(Error::InvalidInput),
     }

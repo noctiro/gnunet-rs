@@ -1,5 +1,4 @@
 //! One actual standard PROGRAM task, one Resolver and one explicit file worker.
-mod control;
 mod reporting;
 mod settings;
 use gnunet_client_host::{EndpointSource, LiveConfiguration};
@@ -8,6 +7,7 @@ use gnunet_fs_host::{
     extraction::MetadataSettings,
 };
 use gnunet_program_host::{
+    foreground::{self, Shutdown},
     getopt,
     helpers::{self, Target},
     logging::Logger,
@@ -16,8 +16,7 @@ use gnunet_program_host::{
     shared_clock::SharedClock,
 };
 use gnunet_resolver_broker::Driver;
-use gnunet_service_runtime::clock::RuntimeClock;
-use gnunet_service_startup::ParentControl;
+use gnunet_service_startup::{ClientError, ParentControl, StopSignals};
 use reporting::Reports;
 use settings::Settings;
 use std::{
@@ -25,10 +24,9 @@ use std::{
     error::Error,
     future::{Future, poll_fn},
     path::PathBuf,
-    pin::Pin,
     rc::Rc,
     sync::Arc,
-    task::{Context, Poll},
+    task::Poll,
 };
 pub(super) type Failure = Box<dyn Error>;
 #[derive(Debug, Default)]
@@ -63,20 +61,27 @@ impl std::fmt::Display for Failures {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("automatic sharing failed")?;
         for (name, error) in [
-            ("original", self.original.as_deref()),
+            (
+                "original",
+                self.original.as_deref().map(|error| {
+                    if error.is::<ClientError>() {
+                        error.source().unwrap_or(error)
+                    } else {
+                        error
+                    }
+                }),
+            ),
             ("resolver", self.resolver.as_deref()),
             ("resolver-close", self.disconnect.as_deref()),
             ("program", self.program.as_deref()),
             ("task-admission", self.admission.as_deref()),
             ("scheduler-shutdown", self.scope.as_deref()),
             ("original-publication/worker", self.native.as_deref()),
+            ("signal", self.signal.as_deref()),
         ] {
             if let Some(error) = error {
                 write!(f, "; {name}: {error}")?;
             }
-        }
-        if let Some(error) = &self.signal {
-            write!(f, "; signal: {error}")?;
         }
         Ok(())
     }
@@ -274,24 +279,6 @@ pub(super) fn run(parent: Option<ParentControl>) -> Result<(), Failure> {
     let diagnostic = reports.borrow_mut().take_failure();
     gnunet_program_host::service::retain_diagnostic(result, diagnostic)
 }
-struct NativeTask<F> {
-    future: Pin<Box<F>>,
-    result: Option<Result<(), Failure>>,
-}
-impl<F: Future<Output = Result<(), Failure>>> NativeTask<F> {
-    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        if self.result.is_some() {
-            return Poll::Ready(());
-        }
-        match self.future.as_mut().poll(cx) {
-            Poll::Ready(result) => {
-                self.result = Some(result);
-                Poll::Ready(())
-            }
-            Poll::Pending => Poll::Pending,
-        }
-    }
-}
 struct Run {
     settings: Settings,
     metadata: MetadataSettings,
@@ -304,62 +291,33 @@ struct Run {
 async fn scheduled(prepared: Prepared, clock: SharedClock, run: Run) -> Result<(), Failure> {
     let stop = run.stop.clone();
     let config = prepared.main().config.duplicate()?;
-    let actual: Arc<dyn RuntimeClock> = Arc::new(clock.clone());
     let live = LiveConfiguration::new(config);
     let (mut context, resolver) = gnunet_resolver_broker::broker::<64, 256>(
         live.clone(),
         gnunet_resolver_broker::Limits::default(),
         gnunet_resolver_broker::native_profile()?,
-        actual,
+        Arc::new(clock.clone()),
     )?;
     let resolution = context.resolution_context();
-    let native = Rc::new(RefCell::new(NativeTask {
-        future: Box::pin(run_native(run, resolver, live, resolution)),
-        result: None,
-    }));
-    let admission = Rc::new(RefCell::new(None));
-    let scope_failure = Rc::new(RefCell::new(None));
-    let task = Rc::clone(&native);
-    let admitted = Rc::clone(&admission);
-    let shutdown = Rc::clone(&scope_failure);
-    let program = prepared
-        .run_scheduled(&mut context, clock, 1, move |_main, scope| {
-            let finishing = scope.clone();
-            let cleanup = Rc::clone(&shutdown);
-            let work = async move {
-                poll_fn(|cx| task.borrow_mut().poll(cx)).await;
-                if let Err(error) = finishing.shutdown() {
-                    *cleanup.borrow_mut() = Some(Box::new(error) as Failure);
-                }
-            };
-            if let Err(error) = scope.spawn(work) {
-                *admitted.borrow_mut() = Some(Box::new(error) as Failure);
-                if let Err(error) = scope.shutdown() {
-                    *shutdown.borrow_mut() = Some(Box::new(error) as Failure);
-                }
-            }
-        })
-        .await;
-    // PROGRAM may fail before spawning/polling or while its wrapper is canceled.
-    // Keep the same original future through native retirement and actual worker join.
-    stop.request();
-    poll_fn(|cx| native.borrow_mut().poll(cx)).await;
-    let native = native
-        .borrow_mut()
-        .result
-        .take()
-        .unwrap_or_else(|| Err("original auto-share task lost completion".into()))
-        .err();
-    let program = match program {
+    let completion = foreground::run_retained(
+        prepared,
+        &mut context,
+        clock,
+        Shutdown::Explicit,
+        || stop.request(),
+        run_native(run, resolver, live, resolution),
+    )
+    .await;
+    let program = match completion.program {
         Ok(1) => None,
         Ok(code) => Some(format!("auto-share PROGRAM returned source code {code}").into()),
         Err(error) => Some(Box::new(error) as Failure),
     };
     Failures {
         program,
-        native,
-        admission: admission.borrow_mut().take(),
-        scope: scope_failure.borrow_mut().take(),
+        native: completion.task.err(),
+        admission: completion.admission.map(|error| Box::new(error) as Failure),
+        scope: completion.shutdown.map(|error| Box::new(error) as Failure),
         ..Default::default()
     }
     .finish()
@@ -374,7 +332,7 @@ async fn run_native(
         if run.stop.requested() {
             return Ok(());
         }
-        let mut signals = control::Signals::new(run.parent)?;
+        let mut signals = StopSignals::for_client(run.parent)?;
         let source =
             |name: &'static [u8]| EndpointSource::live(live.clone(), name, resolution.clone());
         let location = match &run.settings.state_directory {
@@ -414,7 +372,7 @@ async fn run_native(
 async fn serve(
     owner: &mut Owner,
     resolver: &mut Driver<64, 256>,
-    signals: &mut control::Signals,
+    signals: &mut StopSignals,
     stop: &Stop,
     reports: &Rc<RefCell<Reports>>,
 ) -> Result<(), Failure> {
@@ -438,7 +396,7 @@ async fn serve(
             let signal = if signals_ended {
                 None
             } else {
-                match signals.poll(cx) {
+                match signals.poll_stop(cx) {
                     Poll::Ready(v) => Some(v),
                     Poll::Pending => None,
                 }
@@ -470,7 +428,7 @@ async fn serve(
         if let Some(signal) = turn.1 {
             signals_ended = true;
             if let Err(error) = signal {
-                failures.signal = Some(error);
+                failures.signal = Some(error.into_source());
             }
             stop.request();
         }

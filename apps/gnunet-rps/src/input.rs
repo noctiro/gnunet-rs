@@ -45,10 +45,8 @@ impl Selection {
                     "RPS seed requires the full52-character Crockford peer identity".into(),
                 );
             }
-            let mut cfg = gnunet_config::Configuration::new(Default::default());
-            cfg.set_value(b"seed", b"public", Some(&seed))?;
             let mut peer = [0; 32];
-            cfg.get_data(b"seed", b"public", &mut peer)?;
+            gnunet_config::parse_data(&seed, &mut peer)?;
             Ok(Self::Seed(peer))
         } else if stream {
             Ok(Self::Stream)
@@ -70,7 +68,6 @@ pub(super) struct Settings {
     pub(super) total: Duration,
     pub(super) output: Duration,
     pub(super) max_output: usize,
-    pub(super) resolver: gnunet_resolver_broker::Limits,
 }
 fn time(
     c: &gnunet_config::Configuration,
@@ -89,10 +86,10 @@ fn time(
     Ok(d)
 }
 fn size(c: &gnunet_config::Configuration, key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(c.get_optional_size(b"rps-client-rust", key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(gnunet_config::usize_or(
+        c.get_optional_size(b"rps-client-rust", key)?,
+        default,
+    )?)
 }
 impl Settings {
     pub(super) fn read(
@@ -125,7 +122,6 @@ impl Settings {
         Ok(Self {
             native,
             max_output,
-            resolver: Default::default(),
             total: time(
                 c,
                 b"TOTAL_TIMEOUT",

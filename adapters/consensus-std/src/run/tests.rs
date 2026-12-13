@@ -1,11 +1,7 @@
 //! A JOIN binds the configured local peer to SET; client loss retires both streams.
 use super::*;
 use gnunet_client_host::EndpointSource;
-use gnunet_service_runtime::{
-    clock::SystemClock,
-    connection::Connection,
-    framing::{Accounting, Budget, Limits},
-};
+use gnunet_service_runtime::{clock::SystemClock, connection::Connection, framing::Limits};
 use gnunet_wire::official::{HEADER_LEN, consensus::JOIN_PREFIX};
 use std::{ffi::OsStr, io, pin::pin, sync::Arc};
 use tokio::{
@@ -18,16 +14,7 @@ const LOCAL: [u8; 32] = [9; 32];
 fn framed(stream: UnixStream, limits: ServerLimits) -> Result<Framed<()>, Fault> {
     Framed::new(
         Connection::from_unix(stream),
-        Limits {
-            frame_bytes: limits.frame_bytes,
-            ordinary: Budget {
-                frames: 1,
-                bytes: limits.frame_bytes,
-            },
-            reserved: Budget::default(),
-            accounting: Accounting::Retained,
-            io_slice_bytes: limits.io_slice_bytes,
-        },
+        Limits::single_frame(limits.frame_bytes, limits.io_slice_bytes),
     )
 }
 

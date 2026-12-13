@@ -11,6 +11,7 @@ mod pdf_rc4;
 mod pdf_recipient;
 mod pdf_streams;
 mod publish_helper;
+mod text;
 mod trim;
 mod values;
 use crate::{Control, Progress, input_tree::InputDir};
@@ -539,7 +540,7 @@ impl<'a, C: FnMut(Progress) -> Control> Extractor<'a, C> {
             let (format, fallback) = match detection {
                 formats::Detection::Structured(format) => (Some(format), None),
                 formats::Detection::Binary(mime) => (None, Some(mime)),
-                formats::Detection::Unknown => (None, text_mime(data)),
+                formats::Detection::Unknown => (None, text::mime(data)),
             };
             let mut fields = ContentFields::new(&mut values);
             if let Some(mime) = fallback {
@@ -568,18 +569,11 @@ impl<'a, C: FnMut(Progress) -> Control> Extractor<'a, C> {
             } else if fallback == Some(b"text/html")
                 && let Ok(text) = std::str::from_utf8(data)
             {
-                if let Some(title) = html_title(text) {
+                if let Some(title) = text::title(text) {
                     fields.text(4, title.trim().as_bytes())?;
                 }
-                for (name, kind) in [
-                    ("author", 13),
-                    ("description", 46),
-                    ("keywords", 49),
-                    ("subject", 52),
-                ] {
-                    if let Some(value) = html_meta(text, name) {
-                        fields.text(kind, value.as_bytes())?;
-                    }
+                for (kind, value) in text::metadata(text) {
+                    fields.text(kind, value.as_bytes())?;
                 }
             }
             if before.bytes >= 128
@@ -635,127 +629,6 @@ impl<'a, C: FnMut(Progress) -> Control> Extractor<'a, C> {
             query_terms,
         })
     }
-}
-fn ascii_find(data: &[u8], needle: &[u8]) -> Option<usize> {
-    data.windows(needle.len())
-        .position(|w| w.eq_ignore_ascii_case(needle))
-}
-fn ascii_contains(data: &[u8], needle: &[u8]) -> bool {
-    ascii_find(data, needle).is_some()
-}
-fn text_mime(data: &[u8]) -> Option<&'static [u8]> {
-    if ascii_contains(data, b"<html") || ascii_contains(data, b"<!doctype html") {
-        Some(b"text/html")
-    } else if !data.is_empty()
-        && std::str::from_utf8(data).is_ok()
-        && !data.iter().any(|b| *b < 32 && !b"\r\n\t".contains(b))
-    {
-        Some(b"text/plain")
-    } else {
-        None
-    }
-}
-fn html_title(text: &str) -> Option<&str> {
-    let at = ascii_find(text.as_bytes(), b"<title")?;
-    let tail = &text[at + 6..];
-    if tail
-        .as_bytes()
-        .first()
-        .is_some_and(|b| *b != b'>' && !b.is_ascii_whitespace())
-    {
-        return None;
-    }
-    let start = tail.find('>')? + 1;
-    let end = ascii_find(&tail.as_bytes()[start..], b"</title")?;
-    let value = &tail[start..start + end];
-    (!value.contains('<')).then_some(value)
-}
-fn attribute<'a>(tag: &'a str, wanted: &str) -> Option<&'a str> {
-    let b = tag.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b'/') {
-            i += 1;
-        }
-        let start = i;
-        while i < b.len() && !b[i].is_ascii_whitespace() && !b"=/<>".contains(&b[i]) {
-            i += 1;
-        }
-        if i == start {
-            i += 1;
-            continue;
-        }
-        let name = &tag[start..i];
-        while i < b.len() && b[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if b.get(i) != Some(&b'=') {
-            continue;
-        }
-        i += 1;
-        while i < b.len() && b[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let quote = b.get(i).copied().filter(|c| *c == b'\'' || *c == b'"');
-        if quote.is_some() {
-            i += 1;
-        }
-        let value = i;
-        while i < b.len()
-            && match quote {
-                Some(q) => b[i] != q,
-                None => !b[i].is_ascii_whitespace() && b[i] != b'>',
-            }
-        {
-            i += 1;
-        }
-        if quote.is_some() && i == b.len() {
-            return None;
-        }
-        let result = &tag[value..i];
-        if quote.is_some() {
-            i += 1;
-        }
-        if name.eq_ignore_ascii_case(wanted) {
-            return Some(result);
-        }
-    }
-    None
-}
-fn html_meta<'a>(text: &'a str, name: &str) -> Option<&'a str> {
-    let mut rest = text;
-    while let Some(at) = ascii_find(rest.as_bytes(), b"<meta") {
-        rest = &rest[at + 5..];
-        if rest
-            .as_bytes()
-            .first()
-            .is_some_and(|b| !b.is_ascii_whitespace() && *b != b'>')
-        {
-            continue;
-        }
-        // Find the real closing bracket without ending inside a quoted value.
-        let mut quote = None;
-        let mut end = None;
-        for (i, b) in rest.bytes().enumerate() {
-            if let Some(q) = quote {
-                if b == q {
-                    quote = None;
-                }
-            } else if b == b'\'' || b == b'"' {
-                quote = Some(b);
-            } else if b == b'>' {
-                end = Some(i);
-                break;
-            }
-        }
-        let end = end?;
-        let tag = &rest[..end];
-        if attribute(tag, "name").is_some_and(|n| n.eq_ignore_ascii_case(name)) {
-            return attribute(tag, "content");
-        }
-        rest = &rest[end + 1..];
-    }
-    None
 }
 /// Reconstruct bounded automatic keywords from one actual stable regular-file
 /// descriptor and its selected filename. This read-only preparation creates no

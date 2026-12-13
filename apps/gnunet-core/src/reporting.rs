@@ -1,7 +1,11 @@
 //! One selected PROGRAM logger; actual cleanup and output failures stay owned.
 use crate::Failure;
 use gnunet_program_host::{
-    logging::Logger, policy::Level, program, reporting::Reporter, service,
+    logging::Logger,
+    policy::Level,
+    program,
+    reporting::{Reported, Reporter},
+    service,
     shared_clock::SharedClock,
 };
 use std::{cell::RefCell, fmt, rc::Rc, task::Context};
@@ -46,20 +50,6 @@ impl std::error::Error for CleanupFailure {
             .or(self.cleanup.resolver.as_deref())
     }
 }
-/// Terminal selected-route marker. Even a filtered or failed selected write must
-/// not be retried through main's unselected stderr fallback.
-#[derive(Debug)]
-struct Reported(Failure);
-impl fmt::Display for Reported {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.0, f)
-    }
-}
-impl std::error::Error for Reported {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.0.as_ref())
-    }
-}
 pub(super) fn was_reported(error: &Failure) -> bool {
     error.is::<Reported>()
 }
@@ -102,7 +92,7 @@ impl Reports {
         if setup_failed {
             self.finish(Err(error))
         } else {
-            Err(Box::new(Reported(error)))
+            Err(Reported::boxed(error))
         }
     }
     pub(super) fn register(&self, cx: &Context<'_>) {
@@ -153,6 +143,6 @@ impl Reports {
                 cleanup,
             }) as Failure)
         };
-        result.map_err(|error| Box::new(Reported(error)) as Failure)
+        result.map_err(Reported::boxed)
     }
 }

@@ -1,4 +1,4 @@
-use gnunet_config::Configuration;
+use gnunet_config::{Configuration, usize_or};
 use gnunet_service_runtime::{
     credentials::UnixAccess,
     service::{ServiceOptions, ShutdownMode},
@@ -8,10 +8,10 @@ use gnunet_seti as core;
 use gnunet_seti_host::Limits;
 use std::{error::Error, time::Duration};
 fn number(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Box<dyn Error>> {
-    Ok(c.get_optional_number(b"seti-rust", key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(
+        c.get_optional_number(b"seti-rust", key)?,
+        default,
+    )?)
 }
 fn duration(c: &Configuration, key: &[u8], default: u64) -> Result<Duration, Box<dyn Error>> {
     let n = c.get_optional_time(b"seti-rust", key)?.unwrap_or(default);

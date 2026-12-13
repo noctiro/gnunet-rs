@@ -448,6 +448,51 @@ fn original_c_parser_scalars_and_expansion_match_reference()
     Ok(())
 }
 #[test]
+fn standalone_data_enforces_value_limits_before_decoding() -> Result<(), Error> {
+    let mut output = [0x55; 2];
+    assert!(matches!(
+        gnunet_config::parse_data(b"041\0", &mut output),
+        Err(Error::InvalidInput)
+    ));
+    let oversized = vec![b'0'; gnunet_config::Limits::default().max_value_bytes + 1];
+    assert!(matches!(
+        gnunet_config::parse_data(&oversized, &mut output),
+        Err(Error::Capacity)
+    ));
+    assert_eq!(output, [0x55; 2]);
+    gnunet_config::parse_data(b"O4if", &mut output)?;
+    assert_eq!(output, [1, 2]);
+    Ok(())
+}
+
+#[test]
+fn data_errors_preserve_only_completed_bytes_before_a_bad_digit() -> Result<(), Error> {
+    let mut config = Configuration::default();
+    for position in 0..15 {
+        let mut text = *b"ZW0KKZNCBB3XWE8";
+        text[position] = b'!';
+        config.set_value(b"s", b"data", Some(&text))?;
+        let mut data = [0x55; 9];
+        assert!(matches!(
+            config.get_data(b"s", b"data", &mut data),
+            Err(Error::InvalidValue)
+        ));
+        let written = position * 5 / 8;
+        let raw = [0xff, 0x01, 0x39, 0xfe, 0xac, 0x5a, 0xc7, 0xde, 0x39];
+        assert_eq!(&data[..written], &raw[..written]);
+        assert!(data[written..].iter().all(|&byte| byte == 0x55));
+    }
+    config.set_value(b"s", b"data", Some(b"ZW0KKZNC"))?;
+    let mut data = [0x55; 9];
+    assert!(matches!(
+        config.get_data(b"s", b"data", &mut data),
+        Err(Error::InvalidValue)
+    ));
+    assert_eq!(data, [0x55; 9]);
+    Ok(())
+}
+
+#[test]
 fn additional_typed_values_and_defined_rejections() -> Result<(), Error> {
     let mut cfg = Configuration::default();
     for (value, expected) in [(b"-1".as_slice(), u64::MAX), (b"+42", 42), (b" 0 ", 0)] {

@@ -5,6 +5,34 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+#[test]
+fn private_attempt_layout_and_malformed_record_errors_are_stable() -> TestResult {
+    let attempt = Attempt {
+        ordinal: 0x0102_0304,
+        intent_record: 0x0506_0708_090a_0b0c,
+        leaf: 0x0d0e_0f10_1112_1314,
+        admitted: AbsoluteTime::from_micros(0x1516_1718_191a_1b1c),
+        deadline: AbsoluteTime::from_micros(0x1d1e_1f20_2122_2324),
+    };
+    let bytes: Vec<u8> = (1..=36).collect();
+    assert_eq!(codec::encode_attempt(attempt)?, bytes);
+    assert_eq!(codec::decode_attempt(&bytes)?, attempt);
+    assert!(matches!(
+        codec::decode_attempt(&bytes[..35]),
+        Err(Cause::Format)
+    ));
+    assert!(matches!(
+        codec::decode_attempt(&[0; 37]),
+        Err(Cause::Format)
+    ));
+    assert!(matches!(
+        codec::decode_manifest(b"FSPRB001\x00\x00\x10\x01"),
+        Err(Cause::Format)
+    ));
+    Ok(())
+}
+
 struct Temporary(PathBuf);
 impl Temporary {
     fn new() -> std::io::Result<Self> {

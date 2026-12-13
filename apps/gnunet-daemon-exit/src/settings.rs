@@ -1,6 +1,6 @@
 //! Official EXIT keys and explicit local resource/provisioning policy.
 use crate::Failure;
-use gnunet_config::Configuration;
+use gnunet_config::{Configuration, usize_or};
 use gnunet_exit::{
     Address, AfProfile, PeerProfiles,
     engine::{self, Service},
@@ -23,16 +23,10 @@ fn flag(c: &Configuration, section: &[u8], key: &[u8], default: bool) -> Result<
     Ok(c.get_optional_yesno(section, key)?.unwrap_or(default))
 }
 fn number(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(c.get_optional_number(LOCAL, key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(c.get_optional_number(LOCAL, key)?, default)?)
 }
 fn size(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(c.get_optional_size(LOCAL, key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(c.get_optional_size(LOCAL, key)?, default)?)
 }
 fn micros(c: &Configuration, key: &[u8], default: u64) -> Result<u64, Failure> {
     let v = c.get_optional_time(LOCAL, key)?.unwrap_or(default);

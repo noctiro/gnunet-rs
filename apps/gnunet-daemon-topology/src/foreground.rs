@@ -1,15 +1,13 @@
 //! One PROGRAM task drives actual TOPOLOGY providers plus the shared Resolver.
 use crate::{Failure, reporting::Reports, settings::Settings};
 use gnunet_client_host::{EndpointSource, LiveConfiguration};
-use gnunet_program_host::{program::Prepared, shared_clock::SharedClock};
-use gnunet_service_runtime::clock::RuntimeClock;
+use gnunet_program_host::{broker::run_task, program::Prepared, shared_clock::SharedClock};
+use gnunet_resolver_broker::RuntimeClock;
 use gnunet_service_startup::{ClientStartup, StopSignals};
 use gnunet_topology_host::{Event, Instances, Progress, Runtime};
 use std::{
-    cell::RefCell,
     future::{Future, poll_fn},
     io::{self, Write},
-    rc::Rc,
     sync::Arc,
     task::Poll,
 };
@@ -114,57 +112,29 @@ pub(super) async fn scheduled(
     )?;
     let resolver = Resolver::new(resolver, reports.clone());
     let resolution = program_context.resolution_context();
-    let result = Rc::new(RefCell::new(None));
-    let receiving = Rc::clone(&result);
-    let task_reports = reports.clone();
-    let program = prepared
-        .run_scheduled(&mut program_context, clock, 1, move |_main, scope| {
-            let destination = Rc::clone(&receiving);
-            let stopping = scope.clone();
-            let reports = task_reports.clone();
-            if let Err(error) = scope.spawn(async move {
-                let completed = run(Inputs {
-                    settings,
-                    clock: runtime,
-                    signals,
-                    resolver,
-                    live,
-                    resolution,
-                    reports,
-                    startup: deadline,
-                })
-                .await;
-                *destination.borrow_mut() = Some(completed);
-                if let Err(error) = stopping.shutdown() {
-                    let prior = destination.borrow_mut().take().and_then(Result::err);
-                    *destination.borrow_mut() = Some(
-                        Failures {
-                            program: Some(Box::new(error)),
-                            task: prior,
-                            ..Default::default()
-                        }
-                        .finish(),
-                    );
-                }
-            }) {
-                *receiving.borrow_mut() = Some(Err(error.into()));
-                if let Err(cleanup) = scope.shutdown() {
-                    let prior = receiving.borrow_mut().take().and_then(Result::err);
-                    *receiving.borrow_mut() = Some(
-                        Failures {
-                            program: Some(Box::new(cleanup)),
-                            task: prior,
-                            ..Default::default()
-                        }
-                        .finish(),
-                    );
-                }
-            }
+    let (program, outcome) = run_task(prepared, &mut program_context, clock, async move |_| {
+        run(Inputs {
+            settings,
+            clock: runtime,
+            signals,
+            resolver,
+            live,
+            resolution,
+            reports,
+            startup: deadline,
         })
-        .await;
-    let task = match result.borrow_mut().take() {
-        Some(outcome) => outcome.err(),
-        None => Some("PROGRAM ended without TOPOLOGY task completion".into()),
+        .await
+    })
+    .await;
+    let (task, shutdown) =
+        outcome.into_parts(|| "PROGRAM ended without TOPOLOGY task completion".into());
+    let task = match shutdown {
+        None => task.err(),
+        Some(error) => Some(Box::new(Failures {
+            program: Some(Box::new(error)),
+            task: task.err(),
+            ..Default::default()
+        }) as Failure),
     };
     let program = match program {
         Ok(1) => None,

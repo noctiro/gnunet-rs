@@ -84,17 +84,18 @@ impl<T: Cell, const N: usize> Slots<T, N> {
         self.cells.retained_bytes()
     }
 
+    pub(super) fn prepared(&self, needed: usize) -> bool {
+        needed <= self.cells.len()
+    }
+
     pub(super) fn prepare(
         &self,
         needed: usize,
         limit: usize,
         geometric: bool,
+        remaining: &mut usize,
     ) -> Result<Growth<T>, Error> {
-        self.cells.prepare(needed, limit, geometric)
-    }
-
-    pub(super) fn extra_bytes(&self, plan: &Growth<T>) -> Result<usize, Error> {
-        plan.extra_bytes(self.cells.capacity())
+        self.cells.prepare(needed, limit, geometric, remaining)
     }
 
     pub(super) fn commit(&mut self, plan: Growth<T>, needed: usize) {
@@ -119,9 +120,28 @@ impl<T: Cell, const N: usize> Slots<T, N> {
 
     /// Remove only after the caller has unlinked the row from its owners.
     pub(super) fn remove(&mut self, slot: Slot<T>) {
-        let recycled = T::recycled(self.free.replace(slot));
-        self[slot] = recycled;
         self.live -= 1;
+        if self.live == 0 {
+            self.free = None;
+            self.fresh = 0;
+        } else if slot.word().get() == self.fresh {
+            self.fresh -= 1;
+        } else {
+            let recycled = T::recycled(self.free.replace(slot));
+            self[slot] = recycled;
+        }
+    }
+
+    #[cfg(feature = "alloc")]
+    pub(super) fn reclaim(&mut self, floor: usize, copy_limit: usize) {
+        let prefix = self.fresh as usize;
+        if let Table::Allocated(cells) = &mut self.cells
+            && prefix <= copy_limit
+            && floor.max(prefix) <= cells.capacity() / 4
+        {
+            cells.truncate(prefix);
+            gnunet_resources::reclaim_sparse_above(cells, floor);
+        }
     }
 }
 

@@ -1,6 +1,6 @@
 //! Original directory leases, single-component access and private creation.
 use super::{leaf::Leaf, link, open, rename, sync};
-use crate::filesystem::CreateDirectoryError;
+use crate::filesystem::{CreateDirectoryError, EntryInfo, FileInfo, file_info};
 use crate::paths::metadata;
 use std::{ffi::OsStr, fs::File, io, os::windows::fs::OpenOptionsExt, path::Path};
 use windows_sys::{
@@ -36,7 +36,7 @@ impl Directory {
             .share_mode(DIRECTORY_SHARING)
             .custom_flags(DIRECTORY_FLAGS)
             .open(path)?;
-        Self::checked(file)
+        Self::from_owned_file(file)
     }
     /// Observe an ordinary directory's complete native identity without
     /// following the final name surrogate or requesting directory-listing
@@ -55,7 +55,7 @@ impl Directory {
     /// Other generic-write opens are refused while this lease lives; this is
     /// not whole-tree immutability or namespace exclusion.
     pub fn open_source(path: &Path) -> io::Result<Self> {
-        Self::checked(
+        Self::from_owned_file(
             File::options()
                 .read(true)
                 .share_mode(SOURCE_SHARING)
@@ -75,7 +75,7 @@ impl Directory {
     }
     fn reopen(file: &File, share: u32) -> io::Result<Self> {
         Self::validate_handle(file)?;
-        let reopened = Self::checked(open::directory(file, FILE_GENERIC_READ, share)?)?;
+        let reopened = Self::from_owned_file(open::directory(file, FILE_GENERIC_READ, share)?)?;
         if metadata::FileIdentity::of(reopened.as_file())? != metadata::FileIdentity::of(file)? {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -84,7 +84,9 @@ impl Directory {
         }
         Ok(reopened)
     }
-    fn checked(file: File) -> io::Result<Self> {
+    /// Validate and take ownership of the original directory handle without
+    /// reopening it or changing its access rights or sharing fence.
+    pub fn from_owned_file(file: File) -> io::Result<Self> {
         Self::validate_handle(&file)?;
         Ok(Self { file })
     }
@@ -199,7 +201,7 @@ impl Directory {
             FILE_DIRECTORY_FILE,
             None,
         )?;
-        Self::checked(file)
+        Self::from_owned_file(file)
     }
     /// Open a no-follow source child with its read-only sharing fence already set.
     pub fn open_source_directory(&self, name: &OsStr) -> io::Result<Self> {
@@ -213,7 +215,7 @@ impl Directory {
             FILE_DIRECTORY_FILE,
             None,
         )?;
-        Self::checked(file)
+        Self::from_owned_file(file)
     }
     /// Create a protected current-user-only directory or open an existing one.
     /// Existing security is retained; callers separately qualify its trust.
@@ -236,7 +238,7 @@ impl Directory {
         if information == 2 {
             Ok(Self { file })
         } else {
-            Self::checked(file)
+            Self::from_owned_file(file)
         }
     }
     /// Ensure one private directory owned by the actual process user. Existing
@@ -268,6 +270,18 @@ impl Directory {
     /// AF_UNIX nodes are refused before reading content.
     pub fn open_file(&self, name: &OsStr) -> io::Result<File> {
         self.open_regular(name, FILE_GENERIC_READ)
+    }
+    /// Open an ordinary child for reading and observe the admitted handle.
+    /// This does not guarantee a later name or content match.
+    pub fn open_file_with_info(&self, name: &OsStr) -> io::Result<(File, FileInfo)> {
+        let file = self.open_file(name)?;
+        let EntryInfo::File(info) = file_info(&file)? else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ordinary file stream required",
+            ));
+        };
+        Ok((file, info))
     }
     /// Open an existing ordinary stream with the write access required by
     /// Windows file-data synchronization. This never creates or truncates it.

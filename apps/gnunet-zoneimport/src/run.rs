@@ -1,15 +1,13 @@
 //! One retained importer future. Only this scope owns its clients and cleanup.
 use crate::{
     Cause,
-    control::Control,
     input::{Input, Names, Retired},
     settings::Settings,
     statistics,
 };
 use gnunet_client_host::{EndpointSource, LiveConfiguration};
-use gnunet_program_host::reporting::Reporter;
-use gnunet_resolver_broker::{BrokerError, Context as Broker, Driver};
-use gnunet_service_runtime::clock::RuntimeClock;
+use gnunet_program_host::{foreground::Stop as Control, reporting::Reporter};
+use gnunet_resolver_broker::{BrokerError, Context as Broker, Driver, RuntimeClock};
 use gnunet_service_startup::ParentControl;
 use gnunet_statistics_host::{handle, producer};
 use gnunet_zoneimport_host::{self as host, Progress, Runtime, core};
@@ -243,7 +241,7 @@ async fn collect(
                     format_args!("Resolver: {event:?}")
                 )));
             poll_fn(|cx| {
-                if let Poll::Ready(result) = control.poll(cx) {
+                if let Poll::Ready(result) = control.poll(cx).map_err(io::Error::other) {
                     return Poll::Ready(InputTurn::Stop(result));
                 }
                 for offset in 0..2 {
@@ -341,7 +339,7 @@ async fn active(
                 // Both original native guards precede any canonical sample,
                 // resolver effect, new publisher admission or ordinary host IO.
                 let mut turn = native_guards(runtime, statistics, cx, reporter);
-                if let Poll::Ready(result) = control.poll(cx) {
+                if let Poll::Ready(result) = control.poll(cx).map_err(io::Error::other) {
                     turn.stop = Some(result);
                 }
                 if turn.ready() {
@@ -738,7 +736,7 @@ pub(super) async fn run(inputs: Inputs) -> Result<Report, Cause> {
                 if index % 32 == 0 {
                     let turn = poll_fn(|cx| {
                         let mut turn = native_guards(&mut runtime, &mut statistics, cx, &reporter);
-                        if let Poll::Ready(result) = control.poll(cx) {
+                        if let Poll::Ready(result) = control.poll(cx).map_err(io::Error::other) {
                             turn.stop = Some(result);
                         }
                         Poll::Ready(turn)

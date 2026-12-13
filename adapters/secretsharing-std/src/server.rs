@@ -4,7 +4,7 @@ use crate::{Error, Event, Limits, Progress, Report, Sources};
 use gnunet_service_runtime::{
     accepted::{AcceptState, AcceptedConnection, SocketEvent},
     credentials::UnixAccess,
-    framing::{Accounting, Budget, Framed, Limits as Framing, ReceiveLayout, ReceiveStorage},
+    framing::{Framed, Limits as Framing, ReceiveLayout, ReceiveStorage},
     service::{Listener, PeerAddress, ServiceOptions, ShutdownMode},
 };
 use gnunet_types::Error as Fault;
@@ -142,16 +142,7 @@ impl Server {
         let control = Rc::new(Control::new());
         let io = Framed::with_receive_storage(
             connection,
-            Framing {
-                frame_bytes: self.limits.frame_bytes,
-                ordinary: Budget {
-                    frames: 1,
-                    bytes: self.limits.frame_bytes,
-                },
-                reserved: Budget::default(),
-                accounting: Accounting::Retained,
-                io_slice_bytes: self.limits.io_slice_bytes,
-            },
+            Framing::single_frame(self.limits.frame_bytes, self.limits.io_slice_bytes),
             RECEIVE_STORAGE,
         )?;
         let future = crate::run::session(

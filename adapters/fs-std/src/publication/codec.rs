@@ -6,12 +6,15 @@ use super::{
     plan::{self, Artifact, Payload, Plan, Position, Put},
     registration,
 };
+pub(super) use crate::record::Reader;
+use crate::record::copy;
 use crate::{OwnedKeywords, network::BlockOptions};
 use gnunet_datastore_host::{Interruption, Outcome};
 use gnunet_fs::{Content, metadata, ublock};
 use gnunet_wire::official::AbsoluteTime;
 /// Hard private body cap, independent of the caller's stricter physical Store.
 pub const MAX_EVENT_BYTES: usize = 64 * 1024 * 1024;
+pub(super) type Writer = crate::record::Writer<MAX_EVENT_BYTES>;
 /// One actual complete native response/diagnostic frame.
 pub const MAX_RESPONSE_BYTES: usize = u16::MAX as usize;
 pub(super) const VERSION: u16 = 6;
@@ -44,7 +47,7 @@ impl CheckedManifest {
 
 pub(super) fn encode_manifest(manifest: &CheckedManifest) -> Result<(u16, Vec<u8>), ModelError> {
     let manifest = manifest.get();
-    let mut w = Writer(Vec::new());
+    let mut w = Writer::new();
     w.u16(VERSION)?;
     w.raw(MAGIC)?;
     put_limits(&mut w, manifest.limits)?;
@@ -53,7 +56,7 @@ pub(super) fn encode_manifest(manifest: &CheckedManifest) -> Result<(u16, Vec<u8
     w.nested(manifest.limits.max_plan_bytes, |w| {
         put_plan(w, &manifest.plan, manifest.limits)
     })?;
-    Ok((MANIFEST, w.0))
+    Ok((MANIFEST, w.finish()))
 }
 
 fn read_manifest(kind: u16, bytes: &[u8]) -> Result<Manifest, ModelError> {
@@ -67,11 +70,10 @@ fn read_manifest(kind: u16, bytes: &[u8]) -> Result<Manifest, ModelError> {
     let limits = get_limits(&mut r)?;
     let blocks = get_blocks(&mut r)?;
     let graph = graph_state::get_target(&mut r)?;
-    let mut plan_reader = Reader(r.blob(limits.max_plan_bytes)?);
+    let mut plan_reader = Reader::new(r.blob(limits.max_plan_bytes)?);
     let plan = get_plan(&mut plan_reader, limits)?;
-    if !plan_reader.0.is_empty() || !r.0.is_empty() {
-        return Err(ModelError::Format);
-    }
+    plan_reader.finish()?;
+    r.finish()?;
     Ok(Manifest {
         plan,
         blocks,
@@ -96,7 +98,7 @@ pub fn encode_event(event: &Event<'_>) -> Result<(u16, Vec<u8>), ModelError> {
     if let Event::Index(event) = event {
         return registration::encode_event(event);
     }
-    let mut w = Writer(Vec::new());
+    let mut w = Writer::new();
     w.u16(VERSION)?;
     let kind = match event {
         Event::Index(_) => return Err(ModelError::Format),
@@ -165,13 +167,13 @@ pub fn encode_event(event: &Event<'_>) -> Result<(u16, Vec<u8>), ModelError> {
             PHASE
         }
     };
-    Ok((kind, w.0))
+    Ok((kind, w.finish()))
 }
 fn event_body(bytes: &[u8]) -> Result<Reader<'_>, ModelError> {
     if bytes.len() > MAX_EVENT_BYTES {
         return Err(ModelError::Limit);
     }
-    let mut r = Reader(bytes);
+    let mut r = Reader::new(bytes);
     if r.u16()? != VERSION {
         return Err(ModelError::Version);
     }
@@ -243,9 +245,7 @@ pub fn decode_event(kind: u16, bytes: &[u8]) -> Result<Event<'_>, ModelError> {
         },
         _ => return Err(ModelError::Version),
     };
-    if !r.0.is_empty() {
-        return Err(ModelError::Format);
-    }
+    r.finish()?;
     Ok(event)
 }
 /// Borrow only the actual accepted receipt fields from its original WAL record.
@@ -378,7 +378,7 @@ fn get_plan(r: &mut Reader<'_>, limits: plan::Limits) -> Result<Plan, ModelError
                 || u64::try_from(count)
                     .ok()
                     .is_none_or(|n| n > limits.tree.max_entries.saturating_add(1))
-                || count > r.0.len() / 158
+                || count > r.remaining() / 158
                 || count
                     .checked_mul(std::mem::size_of::<plan::tree::TreeObject>())
                     .is_none_or(|n| n > limits.max_plan_bytes)
@@ -413,7 +413,7 @@ fn get_plan(r: &mut Reader<'_>, limits: plan::Limits) -> Result<Plan, ModelError
             }
             let count = r.usize()?;
             if count > limits.max_puts
-                || count > r.0.len() / 124
+                || count > r.remaining() / 124
                 || count
                     .checked_mul(std::mem::size_of::<plan::indexed::Source>())
                     .is_none_or(|n| n > limits.max_plan_bytes)
@@ -438,7 +438,7 @@ fn get_plan(r: &mut Reader<'_>, limits: plan::Limits) -> Result<Plan, ModelError
     let count = r.usize()?;
     if count == 0
         || count > limits.max_puts
-        || count > r.0.len() / 141
+        || count > r.remaining() / 141
         || count
             .checked_mul(std::mem::size_of::<Put>())
             .is_none_or(|n| n > limits.max_plan_bytes)
@@ -537,7 +537,7 @@ fn get_limits(r: &mut Reader<'_>) -> Result<plan::Limits, ModelError> {
 fn put_content(w: &mut Writer, content: Content) -> Result<(), ModelError> {
     w.raw(&content.key)?;
     w.raw(&content.query)?;
-    w.u64(content.size)
+    w.u64(content.size).map_err(ModelError::from)
 }
 fn get_content(r: &mut Reader<'_>) -> Result<Content, ModelError> {
     Ok(Content {
@@ -611,7 +611,7 @@ fn put_tree_limits(w: &mut Writer, l: crate::TreeLimits) -> Result<(), ModelErro
         w.u64(n)?;
     }
     w.u128(l.max_encoded_bytes)?;
-    w.u128(l.max_stored_bytes)
+    w.u128(l.max_stored_bytes).map_err(ModelError::from)
 }
 fn get_tree_limits(r: &mut Reader<'_>) -> Result<crate::TreeLimits, ModelError> {
     Ok(crate::TreeLimits {
@@ -638,7 +638,7 @@ fn put_blocks(w: &mut Writer, blocks: BlockOptions) -> Result<(), ModelError> {
     w.u64(blocks.expiration.as_micros())?;
     w.u32(blocks.priority)?;
     w.u32(blocks.anonymity)?;
-    w.u32(blocks.replication)
+    w.u32(blocks.replication).map_err(ModelError::from)
 }
 fn get_blocks(r: &mut Reader<'_>) -> Result<BlockOptions, ModelError> {
     Ok(BlockOptions {
@@ -651,7 +651,7 @@ fn get_blocks(r: &mut Reader<'_>) -> Result<BlockOptions, ModelError> {
 pub(super) fn put_attempt(w: &mut Writer, attempt: Attempt) -> Result<(), ModelError> {
     w.usize(attempt.index)?;
     w.raw(&attempt.request_hash)?;
-    w.usize(attempt.intent_record)
+    w.usize(attempt.intent_record).map_err(ModelError::from)
 }
 pub(super) fn get_attempt(r: &mut Reader<'_>) -> Result<Attempt, ModelError> {
     Ok(Attempt {
@@ -669,6 +669,7 @@ pub(super) fn put_interruption(
         Some(Interruption::Cancelled) => 1,
         Some(Interruption::TimedOut) => 2,
     })
+    .map_err(ModelError::from)
 }
 pub(super) fn get_interruption(r: &mut Reader<'_>) -> Result<Option<Interruption>, ModelError> {
     match r.u8()? {
@@ -767,132 +768,12 @@ fn get_phase(tag: u8) -> Result<Phase, ModelError> {
         _ => Err(ModelError::Format),
     }
 }
-fn copy(input: &[u8]) -> Result<Vec<u8>, ModelError> {
-    let mut output = Vec::new();
-    output
-        .try_reserve_exact(input.len())
-        .map_err(|_| ModelError::Limit)?;
-    output.extend_from_slice(input);
-    Ok(output)
-}
-pub(super) struct Writer(pub(super) Vec<u8>);
-impl Writer {
-    pub(super) fn raw(&mut self, bytes: &[u8]) -> Result<(), ModelError> {
-        if self
-            .0
-            .len()
-            .checked_add(bytes.len())
-            .is_none_or(|n| n > MAX_EVENT_BYTES)
-        {
-            return Err(ModelError::Limit);
-        }
-        self.0
-            .try_reserve(bytes.len())
-            .map_err(|_| ModelError::Limit)?;
-        self.0.extend_from_slice(bytes);
-        Ok(())
-    }
-    pub(super) fn blob(&mut self, bytes: &[u8], cap: usize) -> Result<(), ModelError> {
-        if bytes.len() > cap {
-            return Err(ModelError::Limit);
-        }
-        self.u32(u32::try_from(bytes.len()).map_err(|_| ModelError::Limit)?)?;
-        self.raw(bytes)
-    }
-    pub(super) fn optional_blob(
-        &mut self,
-        bytes: Option<&[u8]>,
-        cap: usize,
-    ) -> Result<(), ModelError> {
-        self.u8(u8::from(bytes.is_some()))?;
-        if let Some(bytes) = bytes {
-            self.blob(bytes, cap)?;
-        }
-        Ok(())
-    }
-    pub(super) fn nested(
-        &mut self,
-        cap: usize,
-        write: impl FnOnce(&mut Self) -> Result<(), ModelError>,
-    ) -> Result<(), ModelError> {
-        let prefix = self.0.len();
-        self.u32(0)?;
-        let start = self.0.len();
-        write(self)?;
-        let length = self.0.len() - start;
-        if length > cap {
-            return Err(ModelError::Limit);
-        }
-        let value = u32::try_from(length).map_err(|_| ModelError::Limit)?;
-        self.0[prefix..start].copy_from_slice(&value.to_be_bytes());
-        Ok(())
-    }
-    pub(super) fn u8(&mut self, n: u8) -> Result<(), ModelError> {
-        self.raw(&[n])
-    }
-    pub(super) fn u16(&mut self, n: u16) -> Result<(), ModelError> {
-        self.raw(&n.to_be_bytes())
-    }
-    pub(super) fn u32(&mut self, n: u32) -> Result<(), ModelError> {
-        self.raw(&n.to_be_bytes())
-    }
-    pub(super) fn u64(&mut self, n: u64) -> Result<(), ModelError> {
-        self.raw(&n.to_be_bytes())
-    }
-    pub(super) fn u128(&mut self, n: u128) -> Result<(), ModelError> {
-        self.raw(&n.to_be_bytes())
-    }
-    pub(super) fn usize(&mut self, n: usize) -> Result<(), ModelError> {
-        self.u64(u64::try_from(n).map_err(|_| ModelError::Limit)?)
-    }
-}
-pub(super) struct Reader<'a>(pub(super) &'a [u8]);
-impl<'a> Reader<'a> {
-    pub(super) fn raw(&mut self, n: usize) -> Result<&'a [u8], ModelError> {
-        let (head, tail) = self.0.split_at_checked(n).ok_or(ModelError::Format)?;
-        self.0 = tail;
-        Ok(head)
-    }
-    pub(super) fn array<const N: usize>(&mut self) -> Result<[u8; N], ModelError> {
-        self.raw(N)?.try_into().map_err(|_| ModelError::Format)
-    }
-    pub(super) fn u8(&mut self) -> Result<u8, ModelError> {
-        Ok(self.array::<1>()?[0])
-    }
-    pub(super) fn u16(&mut self) -> Result<u16, ModelError> {
-        Ok(u16::from_be_bytes(self.array()?))
-    }
-    pub(super) fn u32(&mut self) -> Result<u32, ModelError> {
-        Ok(u32::from_be_bytes(self.array()?))
-    }
-    pub(super) fn u64(&mut self) -> Result<u64, ModelError> {
-        Ok(u64::from_be_bytes(self.array()?))
-    }
-    pub(super) fn u128(&mut self) -> Result<u128, ModelError> {
-        Ok(u128::from_be_bytes(self.array()?))
-    }
-    pub(super) fn usize(&mut self) -> Result<usize, ModelError> {
-        usize::try_from(self.u64()?).map_err(|_| ModelError::Limit)
-    }
-    pub(super) fn boolean(&mut self) -> Result<bool, ModelError> {
-        match self.u8()? {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(ModelError::Format),
-        }
-    }
-    pub(super) fn blob(&mut self, cap: usize) -> Result<&'a [u8], ModelError> {
-        let length = usize::try_from(self.u32()?).map_err(|_| ModelError::Limit)?;
-        if length > cap {
-            return Err(ModelError::Limit);
-        }
-        self.raw(length)
-    }
-    pub(super) fn optional_blob(&mut self, cap: usize) -> Result<Option<&'a [u8]>, ModelError> {
-        if self.boolean()? {
-            self.blob(cap).map(Some)
-        } else {
-            Ok(None)
+
+impl From<crate::record::Error> for ModelError {
+    fn from(error: crate::record::Error) -> Self {
+        match error {
+            crate::record::Error::Format => Self::Format,
+            crate::record::Error::Limit => Self::Limit,
         }
     }
 }

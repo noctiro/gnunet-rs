@@ -163,6 +163,7 @@ async fn convert(
     let mut incoming = [0u8; RETAINED];
     let mut outgoing = [0u8; OUTPUT];
     let mut retained = 0;
+    let unit = if decode { 8 } else { 5 };
     loop {
         let n = read(
             input,
@@ -172,39 +173,22 @@ async fn convert(
         )
         .await?;
         let total = retained + n;
-        if n == 0 {
-            if retained != 0 {
-                let produced = if decode {
-                    decode_base32(&incoming[..retained], &mut outgoing)
-                        .map_err(|e| Problem::new(3, e))?
-                } else {
-                    encode_base32(&incoming[..retained], &mut outgoing)
-                        .map_err(|e| Problem::new(1, e))?
-                };
-                if decode {
-                    spooled(spool, signals, facts, &outgoing[..produced]).await?;
-                } else {
-                    output(out, signals, facts, &outgoing[..produced]).await?;
-                }
-            }
-            facts.validated = true;
-            break;
-        }
-        let unit = if decode { 8 } else { 5 };
-        let complete = total / unit * unit;
+        let complete = if n == 0 { total } else { total / unit * unit };
         if complete != 0 {
-            let produced = if decode {
-                decode_base32(&incoming[..complete], &mut outgoing)
-                    .map_err(|e| Problem::new(3, e))?
-            } else {
-                encode_base32(&incoming[..complete], &mut outgoing)
-                    .map_err(|e| Problem::new(1, e))?
-            };
+            let chunk = &incoming[..complete];
             if decode {
+                let produced =
+                    decode_base32(chunk, &mut outgoing).map_err(|error| Problem::new(3, error))?;
                 spooled(spool, signals, facts, &outgoing[..produced]).await?;
             } else {
+                let produced =
+                    encode_base32(chunk, &mut outgoing).map_err(|error| Problem::new(1, error))?;
                 output(out, signals, facts, &outgoing[..produced]).await?;
             }
+        }
+        if n == 0 {
+            facts.validated = true;
+            break;
         }
         incoming.copy_within(complete..total, 0);
         retained = total - complete;
@@ -220,7 +204,7 @@ async fn convert(
         loop {
             let n = poll_fn(|cx| {
                 signals.check(cx, facts)?;
-                match spool.read(&mut incoming[..INPUT]) {
+                match spool.read(&mut outgoing) {
                     Ok(n) => Poll::Ready(Ok(n)),
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {
                         cx.waker().wake_by_ref();
@@ -234,7 +218,7 @@ async fn convert(
                 break;
             }
             count(&mut delivered, n)?;
-            output(out, signals, facts, &incoming[..n]).await?;
+            output(out, signals, facts, &outgoing[..n]).await?;
             tokio::task::yield_now().await;
         }
         if delivered != facts.spool_bytes {

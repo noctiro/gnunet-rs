@@ -2,6 +2,7 @@
 
 mod decode;
 
+use super::super::split_nul;
 use super::{Dimensions, Input, Properties, Property, Rational, Section, words};
 use decode::Encoding;
 
@@ -139,8 +140,7 @@ impl<'a> Entry<'a> {
         if name_at < ENTRY_HEADER_BYTES || values_at > bytes.len() {
             return None;
         }
-        let name = bytes.get(name_at..values_at)?;
-        let name = &name[..name.iter().position(|&byte| byte == 0)?];
+        let (name, _) = split_nul(bytes.get(name_at..values_at)?)?;
         Some(Self {
             kind,
             name,

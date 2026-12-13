@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+base64ct.workspace = true
 gnunet-rustls-provider = { workspace = true, features = ["tls12"] }
 gnunet-types.workspace = true
 gnunet-client-host.workspace = true

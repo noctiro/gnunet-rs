@@ -99,6 +99,33 @@ fn publish_helper_refuses_a_file_changed_after_counting() -> Result<(), Box<dyn 
 }
 
 #[test]
+fn publish_helper_rechecks_the_last_file_after_delivery() -> Result<(), Box<dyn StdError>> {
+    let directory = Directory::new()?;
+    let file = directory.0.join("source");
+    fs::write(&file, b"original")?;
+    let mut delivered = false;
+    let settings = MetadataSettings::new(true, None, None)?;
+    let result = scan_publish_helper(&directory.0, settings, |event| {
+        match event {
+            PublishHelperEvent::Metadata { path, .. } => {
+                assert_eq!(path, file);
+                delivered = true;
+                fs::write(path, b"changed during delivery")?;
+            }
+            PublishHelperEvent::Finished => return Err(std::io::Error::other("unexpected finish")),
+            _ => {}
+        }
+        Ok(())
+    });
+    assert!(delivered);
+    assert!(matches!(
+        result,
+        Err(Error::Source(source::SourceError::Changed))
+    ));
+    Ok(())
+}
+
+#[test]
 fn id3_tail_follows_the_detected_media_family() -> Result<(), Box<dyn StdError>> {
     let directory = Directory::new()?;
     let mut tail = [0; 128];

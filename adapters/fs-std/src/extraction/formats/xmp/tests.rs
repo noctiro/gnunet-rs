@@ -5,6 +5,17 @@ use super::{Profile, parse_guid, visit};
 const RDF_WRAPPER: &str = r#"<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#">"#;
 const XMP_NAMESPACE: &str = r#"xmlns:m="http://ns.adobe.com/xap/1.0/""#;
 
+#[test]
+fn extension_guid_is_exactly_sixteen_hex_bytes() {
+    assert_eq!(
+        parse_guid(b"aBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaB"),
+        Some([0xab; 16])
+    );
+    assert_eq!(parse_guid(&[b'0'; 30]), None);
+    assert_eq!(parse_guid(&[b'0'; 34]), None);
+    assert_eq!(parse_guid(&[0xff; 32]), None);
+}
+
 fn rdf(properties: &str) -> String {
     format!("{RDF_WRAPPER}<r:Description {XMP_NAMESPACE}>{properties}</r:Description></r:RDF>")
 }

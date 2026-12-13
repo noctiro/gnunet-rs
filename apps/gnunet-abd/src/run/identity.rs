@@ -69,7 +69,7 @@ impl Drop for Original<'_> {
     }
 }
 pub(super) async fn lookup(
-    control: &mut Control,
+    control: &mut Control<'_>,
     source: id::EndpointSource,
     name: &[u8],
 ) -> Result<id::Identity, Failure> {

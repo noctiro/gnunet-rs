@@ -42,13 +42,19 @@ for retention and publication guarantees.
 [Input roots](src/input_tree.rs) share original-handle child opening on Unix
 and Windows. Bounded extraction snapshots live in
 [input_tree/frame.rs](src/input_tree/frame.rs) and consume native enumeration,
-full identities and change fences. Local names remain native; publication
+full identities and change fences. Each active directory owns one original
+handle for all child opens. Enumeration uses an independent cursor; reopening
+a child checks the parent before and after selection and compares the child
+with its recorded identity, size and times. Local names remain native; publication
 metadata checks protocol encoding separately. Source fingerprints and automatic
 sharing catalogs use tagged complete identities. Automatic sharing rechecks the
 original catalog before acting on a scan or admitting a publication task.
 
 The [extraction API](API.md#metadata-and-automatic-keywords) documents format
-coverage, optional GNU libextractor and publication keyword selection.
+coverage, optional GNU libextractor and publication keyword selection. Format
+dispatch borrows the reader and field sink as trait objects, so callers share
+the same parser code. Nested formats borrow the remaining read allowance
+rather than starting a new budget.
 
 See the API for [downloads and ranges](API.md#downloads-and-ranges),
 [task recovery](API.md#private-task-storage),

@@ -6,7 +6,7 @@ use gnunet_service_runtime::{
     accepted::{AcceptState, AcceptedConnection},
     clock::ClockSubscription,
     framing::{Accounting, Budget, Class, Framed, Limits as FrameLimits, OwnedFrame, ReadStep},
-    service::{Listener, PeerAddress, ShutdownMode},
+    service::{ActivityBudget, Listener, PeerAddress, ShutdownMode},
 };
 use gnunet_types::Error as Fault;
 use gnunet_wire::official::identity::Request;
@@ -61,7 +61,7 @@ pub struct Server<'worker> {
     versions: Versions,
     report: Report,
     shutdown: Option<ShutdownMode>,
-    yield_due: bool,
+    activities: ActivityBudget,
 }
 impl Limits {
     fn framing(self) -> FrameLimits {
@@ -142,7 +142,7 @@ impl<'worker> Server<'worker> {
             versions,
             report: Report::default(),
             shutdown: None,
-            yield_due: false,
+            activities: ActivityBudget::default(),
         })
     }
     /// Public current source/mutation counters; no key/name/snapshot diagnostics.
@@ -869,17 +869,12 @@ impl<'worker> Server<'worker> {
         until: Option<Instant>,
         observe: &mut impl FnMut(Event),
     ) -> Poll<Result<Progress, Error>> {
-        if self.yield_due {
-            self.yield_due = false;
-            cx.waker().wake_by_ref();
-            return Poll::Pending;
-        }
+        std::task::ready!(self.activities.poll_turn(cx));
         let result = self.poll_inner(cx, listeners, until, observe);
-        if matches!(&result, Poll::Ready(Err(_))) {
-            self.close_all(observe);
-        }
-        if matches!(&result, Poll::Ready(Ok(Progress::Activity))) {
-            self.yield_due = true;
+        match &result {
+            Poll::Ready(Err(_)) => self.close_all(observe),
+            Poll::Ready(Ok(Progress::Activity)) => {}
+            Poll::Ready(Ok(_)) | Poll::Pending => self.activities.reset(),
         }
         result
     }

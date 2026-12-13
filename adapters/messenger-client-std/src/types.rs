@@ -1,6 +1,6 @@
 use crate::{Epoch, Error, Operation, Profile, ipc};
 use gnunet_service_runtime::framing::{
-    Accounting, Budget, HEADER_LEN, Limits as Framing, MAX_MESSAGE_SIZE, OwnedFrame,
+    HEADER_LEN, Limits as Framing, MAX_MESSAGE_SIZE, OwnedFrame,
 };
 use gnunet_types::Error as Fault;
 use std::{fmt, time::Duration};
@@ -57,16 +57,7 @@ impl Limits {
         self.framing().validate()
     }
     pub(crate) fn framing(self) -> Framing {
-        Framing {
-            frame_bytes: self.frame_bytes,
-            ordinary: Budget {
-                frames: 1,
-                bytes: self.frame_bytes,
-            },
-            reserved: Budget::default(),
-            accounting: Accounting::Retained,
-            io_slice_bytes: self.io_slice_bytes,
-        }
+        Framing::single_frame(self.frame_bytes, self.io_slice_bytes)
     }
 }
 /// Actual active outgoing frame family. This is not a remote operation ID.

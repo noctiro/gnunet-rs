@@ -1,6 +1,6 @@
 //! Parse official DNS settings and local resource bounds before acquiring sockets.
 use super::{GatewayLimits, ServerLimits};
-use gnunet_config::Configuration;
+use gnunet_config::{Configuration, usize_or};
 use gnunet_dns_interception as core;
 use gnunet_service_runtime::{
     credentials::UnixAccess,
@@ -23,10 +23,7 @@ pub type Failure = Box<dyn std::error::Error>;
 /// Configuration section for Rust DNS host resource policy.
 pub const LOCAL: &[u8] = b"dns-rust";
 fn number(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(c.get_optional_number(LOCAL, key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(c.get_optional_number(LOCAL, key)?, default)?)
 }
 
 /// Read a positive, finite, representable DNS duration.

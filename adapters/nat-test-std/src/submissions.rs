@@ -6,7 +6,7 @@ use gnunet_client_host::{
     channel::{Channel, ConnectionStep},
 };
 use gnunet_resources::try_reserve_bounded;
-use gnunet_service_runtime::framing::{Accounting, Budget, Class, Limits};
+use gnunet_service_runtime::framing::{Class, Limits};
 use gnunet_types::Error as Fault;
 use gnunet_wire::official::nat::TestRequest;
 use std::task::{Context, Poll};
@@ -33,16 +33,7 @@ impl Submission {
     fn new(index: usize, source: &EndpointSource, packet: Packet) -> Result<Self, Failure> {
         let channel = Channel::new(
             source.duplicate()?,
-            Limits {
-                frame_bytes: TestRequest::LEN,
-                ordinary: Budget {
-                    frames: 1,
-                    bytes: TestRequest::LEN,
-                },
-                reserved: Budget::default(),
-                accounting: Accounting::Retained,
-                io_slice_bytes: TestRequest::LEN,
-            },
+            Limits::single_frame(TestRequest::LEN, TestRequest::LEN),
         )?;
         Ok(Self {
             index,

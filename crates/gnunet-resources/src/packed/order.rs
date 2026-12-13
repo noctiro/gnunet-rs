@@ -1,39 +1,9 @@
 //! A slot bitmap with summaries for searches across empty or full words.
 
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 use gnunet_types::Error;
 
 pub(super) const WIDTH: usize = u64::BITS as usize;
-
-#[derive(Clone, Copy, Default)]
-struct Coverage {
-    marked: u64,
-    full: u64,
-}
-
-impl Coverage {
-    // Padding matches neither marked nor unmarked searches.
-    const PADDING: Self = Self {
-        marked: 0,
-        full: u64::MAX,
-    };
-
-    const fn leaf(marked: u64) -> Self {
-        Self {
-            marked,
-            full: if marked == u64::MAX { u64::MAX } else { 0 },
-        }
-    }
-
-    fn flags(self) -> (bool, bool) {
-        (self.marked != 0, self.full == u64::MAX)
-    }
-
-    fn set(&mut self, bit: usize, (any_marked, all_marked): (bool, bool)) {
-        self.marked = replace(self.marked, bit, any_marked);
-        self.full = replace(self.full, bit, all_marked);
-    }
-}
 
 fn replace(word: u64, bit: usize, set: bool) -> u64 {
     let mask = 1 << bit;
@@ -42,9 +12,99 @@ fn replace(word: u64, bit: usize, set: bool) -> u64 {
 
 enum Index {
     Inline(u64),
-    // The first layer holds membership; each subsequent bit summarizes one
-    // word in the preceding layer.
-    Layered(Vec<Vec<Coverage>>),
+    Layered(Layers),
+}
+
+struct Layers {
+    leaves: usize,
+    words: Box<[u64]>,
+}
+
+impl Layers {
+    fn new(leaves: usize, previous: &[u64]) -> Result<Self, Error> {
+        let mut count = leaves;
+        let mut width = leaves;
+        while width > 1 {
+            width = width.div_ceil(WIDTH);
+            count += 2 * width;
+        }
+        let mut words = Vec::new();
+        words
+            .try_reserve_exact(count)
+            .map_err(|_| Error::Capacity)?;
+        words.extend_from_slice(&previous[..previous.len().min(leaves)]);
+        words.resize(count, 0);
+        let (membership, summaries) = words.split_at_mut(leaves);
+        let (marked, unmarked) = summaries.split_at_mut(summaries.len() / 2);
+        Self::summarize(membership, marked, 0);
+        Self::summarize(membership, unmarked, u64::MAX);
+        Ok(Self {
+            leaves,
+            words: words.into_boxed_slice(),
+        })
+    }
+
+    fn summarize<'a>(mut children: &'a [u64], mut levels: &'a mut [u64], mut empty: u64) {
+        while !levels.is_empty() {
+            let (parents, rest) = levels.split_at_mut(children.len().div_ceil(WIDTH));
+            for (group, parent) in children.chunks(WIDTH).zip(parents.iter_mut()) {
+                let mut mask = 0;
+                for (bit, &word) in group.iter().enumerate() {
+                    mask |= u64::from(word != empty) << bit;
+                }
+                *parent = mask;
+            }
+            children = parents;
+            levels = rest;
+            empty = 0;
+        }
+    }
+
+    fn update(&mut self, slot: usize, marked: bool) {
+        let mut child = slot / WIDTH;
+        let old = self.words[child];
+        let new = replace(old, slot % WIDTH, marked);
+        self.words[child] = new;
+        let summaries = &mut self.words[self.leaves..];
+        let (any_marked, any_unmarked) = summaries.split_at_mut(summaries.len() / 2);
+        let (mut levels, mut present) = if (old == 0) != (new == 0) {
+            (any_marked, new != 0)
+        } else if (old == u64::MAX) != (new == u64::MAX) {
+            (any_unmarked, new != u64::MAX)
+        } else {
+            return;
+        };
+        let mut width = self.leaves;
+        while width > 1 {
+            let parent = child / WIDTH;
+            let old = levels[parent];
+            let new = replace(old, child % WIDTH, present);
+            levels[parent] = new;
+            if (old == 0) == (new == 0) {
+                break;
+            }
+            present = new != 0;
+            child = parent;
+            width = width.div_ceil(WIDTH);
+            levels = &mut levels[width..];
+        }
+    }
+
+    fn matching_word(&self, from: usize, search: Search) -> Option<(usize, u64)> {
+        let word = from / WIDTH;
+        let (leaves, summaries) = self.words.split_at(self.leaves);
+        let bits = search.leaf(*leaves.get(word)?) & search.including(from % WIDTH);
+        if bits != 0 {
+            return Some((word * WIDTH, bits));
+        }
+        let (marked, unmarked) = summaries.split_at(summaries.len() / 2);
+        let levels = match search {
+            Search::NextMarked => marked,
+            Search::NextUnmarked | Search::PreviousUnmarked => unmarked,
+        };
+        let child = search.sibling(levels, leaves.len(), word)?;
+        Some((child * WIDTH, search.leaf(leaves[child])))
+    }
 }
 
 pub(super) struct Order {
@@ -75,17 +135,17 @@ impl Order {
         slot < self.reserved_extent
     }
 
-    fn words(&self) -> usize {
+    fn leaves(&self) -> &[u64] {
         match &self.index {
-            Index::Inline(_) => 1,
-            Index::Layered(layers) => layers[0].len(),
+            Index::Inline(marked) => core::slice::from_ref(marked),
+            Index::Layered(layers) => &layers.words[..layers.leaves],
         }
     }
 
     pub(super) fn reserve(&mut self, capacity: u32) -> Result<(), Error> {
         let words = (capacity as usize).div_ceil(WIDTH);
-        if words > self.words() {
-            self.index = self.rebuild(words)?;
+        if words > self.leaves().len() {
+            self.index = Index::Layered(Layers::new(words, self.leaves())?);
         }
         self.reserved_extent = capacity;
         Ok(())
@@ -93,49 +153,14 @@ impl Order {
 
     pub(super) fn reclaim(&mut self, capacity: u32) {
         let words = (capacity as usize).div_ceil(WIDTH).max(1);
-        if words < self.words()
-            && let Ok(compact) = self.rebuild(words)
-        {
-            self.index = compact;
+        if words < self.leaves().len() {
+            if words == 1 {
+                self.index = Index::Inline(self.leaves()[0]);
+            } else if let Ok(compact) = Layers::new(words, self.leaves()) {
+                self.index = Index::Layered(compact);
+            }
         }
         self.reserved_extent = self.reserved_extent.min(capacity);
-    }
-
-    fn rebuild(&self, words: usize) -> Result<Index, Error> {
-        if words == 1 {
-            let marked = match &self.index {
-                Index::Inline(marked) => *marked,
-                Index::Layered(layers) => layers[0][0].marked,
-            };
-            return Ok(Index::Inline(marked));
-        }
-        let mut depth = 1;
-        let mut width = words;
-        while width > 1 {
-            width = width.div_ceil(WIDTH);
-            depth += 1;
-        }
-        let mut layers = empty_vec(depth)?;
-        let mut leaves = empty_vec(words)?;
-        match &self.index {
-            Index::Inline(marked) => leaves.push(Coverage::leaf(*marked)),
-            Index::Layered(old) => leaves.extend_from_slice(&old[0][..words.min(old[0].len())]),
-        }
-        leaves.resize(words, Coverage::default());
-        layers.push(leaves);
-        for at in 0..depth - 1 {
-            let children = &layers[at];
-            let mut parent = empty_vec(children.len().div_ceil(WIDTH))?;
-            for group in children.chunks(WIDTH) {
-                let mut summary = Coverage::PADDING;
-                for (bit, child) in group.iter().enumerate() {
-                    summary.set(bit, child.flags());
-                }
-                parent.push(summary);
-            }
-            layers.push(parent);
-        }
-        Ok(Index::Layered(layers))
     }
 
     pub(super) fn unmark(&mut self, slot: usize) {
@@ -149,33 +174,29 @@ impl Order {
         self.update(slot, true);
     }
 
+    #[inline]
     fn update(&mut self, slot: usize, marked: bool) {
         match &mut self.index {
             Index::Inline(bits) => *bits = replace(*bits, slot, marked),
-            Index::Layered(layers) => {
-                let mut word = slot / WIDTH;
-                let leaf = &mut layers[0][word];
-                let before = leaf.flags();
-                *leaf = Coverage::leaf(replace(leaf.marked, slot % WIDTH, marked));
-                let mut flags = leaf.flags();
-                if flags == before {
-                    return;
-                }
-                for layer in &mut layers[1..] {
-                    let coverage = &mut layer[word / WIDTH];
-                    let before = coverage.flags();
-                    coverage.set(word % WIDTH, flags);
-                    flags = coverage.flags();
-                    if flags == before {
-                        break;
-                    }
-                    word /= WIDTH;
-                }
-            }
+            Index::Layered(layers) => layers.update(slot, marked),
         }
     }
 
+    pub(super) fn is_marked(&self, slot: usize) -> bool {
+        if slot >= self.reserved_extent as usize {
+            return false;
+        }
+        let word = match &self.index {
+            Index::Inline(marked) => *marked,
+            Index::Layered(layers) => layers.words[slot / WIDTH],
+        };
+        word & (1 << (slot % WIDTH)) != 0
+    }
+
     pub(super) fn first_marked_from(&self, from: usize) -> Option<usize> {
+        if from >= self.marked_until as usize {
+            return None;
+        }
         let search = Search::NextMarked;
         let (base, bits) = self.matching_word(from, search)?;
         Some(base + search.pick(bits)?)
@@ -196,35 +217,15 @@ impl Order {
         (bits != 0).then_some((base, bits))
     }
 
+    #[inline]
     fn matching_word(&self, from: usize, search: Search) -> Option<(usize, u64)> {
-        let (mut word, bit) = (from / WIDTH, from % WIDTH);
-        let (leaves, layers) = match &self.index {
+        match &self.index {
             Index::Inline(marked) => {
-                let bits = search.leaf(*marked) & search.including(bit);
-                return (word == 0 && bits != 0).then_some((0, bits));
+                let bits = search.leaf(*marked) & search.including(from % WIDTH);
+                (from < WIDTH && bits != 0).then_some((0, bits))
             }
-            Index::Layered(layers) => layers.split_first()?,
-        };
-        let marked = leaves.get(word)?.marked;
-        let bits = search.leaf(marked) & search.including(bit);
-        if bits != 0 {
-            return Some((word * WIDTH, bits));
+            Index::Layered(layers) => layers.matching_word(from, search),
         }
-        for (level, layer) in layers.iter().enumerate() {
-            let (group, bit) = (word / WIDTH, word % WIDTH);
-            // The child containing the starting offset has no further matches.
-            let siblings = search.including(bit) & !(1 << bit);
-            let bits = search.summary(layer[group]) & siblings;
-            if let Some(bit) = search.pick(bits) {
-                let mut child = group * WIDTH + bit;
-                for summary in layers[..level].iter().rev() {
-                    child = child * WIDTH + search.pick(search.summary(summary[child]))?;
-                }
-                return Some((child * WIDTH, search.leaf(leaves[child].marked)));
-            }
-            word = group;
-        }
-        None
     }
 }
 
@@ -243,11 +244,29 @@ impl Search {
         }
     }
 
-    fn summary(self, coverage: Coverage) -> u64 {
-        match self {
-            Self::NextMarked => coverage.marked,
-            Self::NextUnmarked | Self::PreviousUnmarked => !coverage.full,
+    fn sibling(self, levels: &[u64], mut width: usize, mut child: usize) -> Option<usize> {
+        const DEPTH: usize = u32::BITS.div_ceil(WIDTH.ilog2()) as usize - 1;
+        let mut starts = [0; DEPTH];
+        let mut start = 0;
+        for depth in 0..DEPTH {
+            let (group, bit) = (child / WIDTH, child % WIDTH);
+            let siblings = levels[start + group] & self.including(bit) & !(1 << bit);
+            if let Some(next) = self.pick(siblings) {
+                child = group * WIDTH + next;
+                for &lower in starts[..depth].iter().rev() {
+                    child = child * WIDTH + self.pick(levels[lower + child])?;
+                }
+                return Some(child);
+            }
+            width = width.div_ceil(WIDTH);
+            if width == 1 {
+                break;
+            }
+            starts[depth] = start;
+            start += width;
+            child = group;
         }
+        None
     }
 
     fn including(self, bit: usize) -> u64 {
@@ -265,9 +284,63 @@ impl Search {
     }
 }
 
-fn empty_vec<T>(capacity: usize) -> Result<Vec<T>, Error> {
-    let mut vec = Vec::new();
-    vec.try_reserve_exact(capacity)
-        .map_err(|_| Error::Capacity)?;
-    Ok(vec)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn storage_tracks_membership_words_and_returns_to_inline() -> Result<(), Error> {
+        let mut order = Order::default();
+        order.reserve(WIDTH as u32)?;
+        order.mark(WIDTH - 1);
+        assert!(matches!(order.index, Index::Inline(_)));
+
+        for (capacity, leaves, summaries) in [
+            (WIDTH + 1, 2, 1),
+            (WIDTH * WIDTH, WIDTH, 1),
+            (WIDTH * WIDTH + 1, WIDTH + 1, 3),
+        ] {
+            order.reserve(capacity as u32)?;
+            let Index::Layered(layers) = &order.index else {
+                return Err(Error::Capacity);
+            };
+            assert_eq!(layers.leaves, leaves);
+            assert_eq!(layers.words.len(), leaves + 2 * summaries);
+        }
+
+        order.reclaim(WIDTH as u32);
+        assert!(matches!(order.index, Index::Inline(_)));
+        assert_eq!(order.first_marked_from(0), Some(WIDTH - 1));
+        Ok(())
+    }
+
+    #[test]
+    fn searches_skip_whole_subtrees_in_both_directions_after_rebuild() -> Result<(), Error> {
+        const BOUNDARY: usize = WIDTH * WIDTH * WIDTH;
+        let mut order = Order::default();
+        order.reserve(BOUNDARY as u32)?;
+        order.mark(1);
+        order.reserve((BOUNDARY + 3) as u32)?;
+        order.mark(BOUNDARY + 2);
+        assert_eq!(order.first_marked_from(2), Some(BOUNDARY + 2));
+        assert_eq!(order.first_marked_from(BOUNDARY + 3), None);
+        for slot in 2..BOUNDARY + 2 {
+            order.mark(slot);
+        }
+        assert_eq!(order.last_live_before(BOUNDARY + 3), Some(0));
+        assert_eq!(order.live_word_from(1, BOUNDARY + 3), None);
+        order.unmark(BOUNDARY + 1);
+        assert_eq!(order.live_word_from(1, BOUNDARY + 3), Some((BOUNDARY, 2)));
+        assert_eq!(order.last_live_before(BOUNDARY + 3), Some(BOUNDARY + 1));
+        order.reclaim((WIDTH + 1) as u32);
+        order.reserve((BOUNDARY + 3) as u32)?;
+        assert_eq!(order.first_marked_from(0), Some(1));
+        assert_eq!(order.last_live_before(WIDTH + 1), Some(0));
+        assert_eq!(order.first_marked_from(2 * WIDTH), None);
+        assert_eq!(
+            order.live_word_from(2 * WIDTH, BOUNDARY),
+            Some((2 * WIDTH, u64::MAX))
+        );
+        Ok(())
+    }
 }

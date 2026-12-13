@@ -1,36 +1,21 @@
 //! Pure Rust Ogg version0 framing/checksum. No codec/device/library is invoked.
 use crate::{Error, Limits};
+use crc::{CRC_32_MPEG_2, Crc, Table};
 use gnunet_types::Error as Fault;
 use zeroize::Zeroizing;
-const fn table() -> [u32; 256] {
-    let mut t = [0; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut r = (i as u32) << 24;
-        let mut j = 0;
-        while j < 8 {
-            r = if r & 0x80000000 != 0 {
-                (r << 1) ^ 0x04c11db7
-            } else {
-                r << 1
-            };
-            j += 1;
-        }
-        t[i] = r;
-        i += 1;
-    }
-    t
-}
-const CRC: [u32; 256] = table();
+
+static CRC: Crc<u32, Table<16>> = Crc::<u32, Table<16>>::new(&CRC_32_MPEG_2);
+
 /// Actual non-reflected Ogg CRC, initial0/no final xor, with bytes22..26 zeroed.
 /// This is an integrity checksum, never authentication or GNUnet's CRC32_N.
 pub fn checksum(page: &[u8]) -> u32 {
-    let mut crc = 0u32;
-    for (at, b) in page.iter().enumerate() {
-        let byte = if (22..26).contains(&at) { 0 } else { *b };
-        crc = (crc << 8) ^ CRC[usize::from(((crc >> 24) as u8) ^ byte)];
-    }
-    crc
+    let (header, rest) = page.split_at(page.len().min(22));
+    let masked = rest.len().min(4);
+    let mut digest = CRC.digest_with_initial(0);
+    digest.update(header);
+    digest.update(&[0; 4][..masked]);
+    digest.update(&rest[masked..]);
+    digest.finalize()
 }
 fn le32(b: &[u8], at: usize) -> Result<u32, Error> {
     Ok(u32::from_le_bytes(
@@ -48,6 +33,27 @@ fn le64(b: &[u8], at: usize) -> Result<u64, Error> {
             .map_err(|_| Fault::Truncated)?,
     ))
 }
+fn check_header(bytes: &[u8]) -> Result<(), Error> {
+    if bytes.len() < 27 {
+        return Err(Fault::Truncated.into());
+    }
+    if bytes.get(..4) != Some(b"OggS") || bytes[4] != 0 || bytes[5] & !7 != 0 {
+        return Err(Error::Ogg("capture/version/flags"));
+    }
+    Ok(())
+}
+
+fn page_len(laces: &[u8]) -> usize {
+    27 + laces.len() + laces.iter().copied().map(usize::from).sum::<usize>()
+}
+
+fn check_checksum(bytes: &[u8]) -> Result<(), Error> {
+    if checksum(bytes) != le32(bytes, 22)? {
+        return Err(Error::Checksum);
+    }
+    Ok(())
+}
+
 /// An exact checksum-checked borrowed original Ogg page.
 pub struct Page<'a> {
     bytes: &'a [u8],
@@ -56,28 +62,17 @@ pub struct Page<'a> {
 impl<'a> Page<'a> {
     /// Validate one whole original page before exposing its lacing/body.
     pub fn decode(bytes: &'a [u8], limits: Limits) -> Result<Self, Error> {
-        if bytes.len() < 27 {
-            return Err(Fault::Truncated.into());
-        }
-        if bytes.get(..4) != Some(b"OggS") || bytes[4] != 0 || bytes[5] & !7 != 0 {
-            return Err(Error::Ogg("capture/version/flags"));
-        }
-        let header = 27usize
-            .checked_add(usize::from(bytes[26]))
-            .ok_or(Fault::Overflow)?;
+        check_header(bytes)?;
+        let header = 27 + usize::from(bytes[26]);
         let laces = bytes.get(27..header).ok_or(Fault::Truncated)?;
-        let len = laces.iter().try_fold(header, |n, b| {
-            n.checked_add(usize::from(*b)).ok_or(Fault::Overflow)
-        })?;
+        let len = page_len(laces);
         if len > limits.page_bytes {
             return Err(Fault::Capacity.into());
         }
         if len != bytes.len() {
             return Err(Fault::Malformed.into());
         }
-        if checksum(bytes) != le32(bytes, 22)? {
-            return Err(Error::Checksum);
-        }
+        check_checksum(bytes)?;
         Ok(Self { bytes, header })
     }
     /// Exact actual header flags (continued1/BOS2/EOS4).
@@ -115,11 +110,18 @@ pub enum Status {
     /// One bad capture-prefix byte was discarded within the finite budget.
     Resynchronized,
 }
+#[derive(Clone, Copy)]
+enum Phase {
+    Header,
+    Body { end: usize },
+    Ready,
+}
+
 /// Incremental byte-stream page owner, independent of helper-frame boundaries.
 pub struct Pages {
     bytes: Zeroizing<Vec<u8>>,
     limits: Limits,
-    ready: bool,
+    phase: Phase,
     skipped: usize,
 }
 impl Pages {
@@ -128,7 +130,7 @@ impl Pages {
         Ok(Self {
             bytes: Zeroizing::new(Vec::new()),
             limits: limits.validate()?,
-            ready: false,
+            phase: Phase::Header,
             skipped: 0,
         })
     }
@@ -136,22 +138,12 @@ impl Pages {
     /// empty input when internal header/lacing state can advance. A Ready page
     /// must be consumed before any more bytes are admitted.
     pub fn feed(&mut self, input: &[u8]) -> Result<(usize, Status), Error> {
-        if self.ready {
-            return Err(Fault::NotReady.into());
-        }
-        let target = if self.bytes.len() < 4 {
-            4
-        } else if self.bytes.len() < 27 {
-            27
-        } else {
-            let header = 27 + usize::from(self.bytes[26]);
-            if self.bytes.len() < header {
-                header
-            } else {
-                self.bytes[27..header].iter().try_fold(header, |n, b| {
-                    n.checked_add(usize::from(*b)).ok_or(Fault::Overflow)
-                })?
-            }
+        let target = match self.phase {
+            Phase::Header if self.bytes.len() < 4 => 4,
+            Phase::Header if self.bytes.len() < 27 => 27,
+            Phase::Header => 27 + usize::from(self.bytes[26]),
+            Phase::Body { end } => end,
+            Phase::Ready => return Err(Fault::NotReady.into()),
         };
         if target > self.limits.page_bytes {
             return Err(Fault::Capacity.into());
@@ -167,7 +159,10 @@ impl Pages {
             return Err(Fault::Capacity.into());
         }
         self.bytes.extend_from_slice(&input[..used]);
-        if self.bytes.len() >= 4 && self.bytes.get(..4) != Some(b"OggS") {
+        if self.bytes.len() != target {
+            return Ok((used, Status::NeedInput));
+        }
+        if target == 4 && self.bytes.get(..4) != Some(b"OggS") {
             self.bytes.copy_within(1.., 0);
             let n = self.bytes.len() - 1;
             self.bytes[n] = 0;
@@ -178,28 +173,27 @@ impl Pages {
             }
             return Ok((used, Status::Resynchronized));
         }
-        if self.bytes.len() >= 27 {
-            let header = 27 + usize::from(self.bytes[26]);
-            if self.bytes.len() >= header {
-                let n = self.bytes[27..header].iter().try_fold(header, |n, b| {
-                    n.checked_add(usize::from(*b)).ok_or(Fault::Overflow)
-                })?;
-                if n == self.bytes.len() {
-                    Page::decode(&self.bytes, self.limits)?;
-                    self.ready = true;
-                    self.skipped = 0;
-                    return Ok((used, Status::Ready));
-                }
+        if matches!(self.phase, Phase::Header) {
+            if target < 27 || target < 27 + usize::from(self.bytes[26]) {
+                return Ok((used, Status::NeedInput));
+            }
+            let end = page_len(&self.bytes[27..]);
+            self.phase = Phase::Body { end };
+            if end != target {
+                return Ok((used, Status::NeedInput));
             }
         }
-        Ok((used, Status::NeedInput))
+        check_header(&self.bytes)?;
+        check_checksum(&self.bytes)?;
+        self.phase = Phase::Ready;
+        self.skipped = 0;
+        Ok((used, Status::Ready))
     }
     /// Borrow the actual original verified page until consume.
     pub fn page(&self) -> Result<Page<'_>, Error> {
-        if !self.ready {
+        if !matches!(self.phase, Phase::Ready) {
             return Err(Fault::NotReady.into());
         }
-        // Ready was established by exact decode/CRC over this immutable buffer.
         Ok(Page {
             bytes: &self.bytes,
             header: 27 + usize::from(self.bytes[26]),
@@ -207,12 +201,12 @@ impl Pages {
     }
     /// Release exactly the original handled page and erase its retained bytes.
     pub fn consume(&mut self) -> Result<(), Error> {
-        if !self.ready {
+        if !matches!(self.phase, Phase::Ready) {
             return Err(Fault::NotReady.into());
         }
         self.bytes.fill(0);
         self.bytes.clear();
-        self.ready = false;
+        self.phase = Phase::Header;
         Ok(())
     }
     /// EOF is clean only at a real page boundary, never at a partial capture.

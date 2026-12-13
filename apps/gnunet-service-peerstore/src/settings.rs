@@ -1,6 +1,6 @@
 //! Exact original PEERSTORE resource/configuration policy; no command-line storage override.
 use crate::Failure;
-use gnunet_config::{Configuration, ProcessEnvironment, ProjectData};
+use gnunet_config::{Configuration, ProcessEnvironment, ProjectData, usize_or};
 use gnunet_peerstore as core;
 use gnunet_peerstore_host::{backend, server};
 use gnunet_service_runtime::{
@@ -24,10 +24,10 @@ pub(crate) fn configuration(selected: Option<&Path>) -> Result<Configuration, Fa
     Ok(cfg)
 }
 fn number(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(c.get_optional_number(b"peerstore-rust", key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(
+        c.get_optional_number(b"peerstore-rust", key)?,
+        default,
+    )?)
 }
 fn size(c: &Configuration, key: &[u8], default: u64) -> Result<u64, Failure> {
     Ok(c.get_optional_size(b"peerstore-rust", key)?

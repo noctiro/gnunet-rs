@@ -1,5 +1,6 @@
 //! One source-only aggregate PUBLIC MOCK model. No real credential, private key,
 //! signature/proof/crypto, issuer network, store, plugin ABI or native process.
+use base64ct::{Base64UrlUnpadded, Encoding};
 use gnunet_reclaim::{
     AttributeList, AttributeType, Credential, CredentialType, Identifier, Name,
     PresentationRequest, Sensitive,
@@ -10,31 +11,54 @@ use gnunet_reclaim_credentials::{
 };
 use gnunet_types::Error;
 
-fn jwt(json: &[u8]) -> Vec<u8> {
-    // Only source for encoding a public mock JSON document; not executed here.
-    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+fn jwt(json: &[u8]) -> Result<Vec<u8>, Error> {
     let mut out = b"e30.".to_vec();
-    let mut acc = 0u32;
-    let mut bits = 0;
-    for byte in json {
-        acc = (acc << 8) | u32::from(*byte);
-        bits += 8;
-        while bits >= 6 {
-            bits -= 6;
-            out.push(alphabet[((acc >> bits) & 63) as usize]);
-        }
-        acc &= (1 << bits) - 1;
-    }
-    if bits > 0 {
-        out.push(alphabet[((acc << (6 - bits)) & 63) as usize]);
-    }
+    let start = out.len();
+    out.resize(start + Base64UrlUnpadded::encoded_len(json), 0);
+    Base64UrlUnpadded::encode(json, &mut out[start..]).map_err(|_| Error::Capacity)?;
     out.extend_from_slice(b".NOT-SIGNED\0");
-    out
+    Ok(out)
 }
+
+#[test]
+fn jwt_padding_and_decode_failure_clear_workspace() -> Result<(), Box<dyn std::error::Error>> {
+    let mut payload = [0x55; 2];
+    let mut tokens = [Token::EMPTY; 4];
+    let mut stack = [Nest::EMPTY; 4];
+    let mut workspace = Workspace::new(&mut payload, &mut tokens, &mut stack);
+    for input in [b"x.e30".as_slice(), b"x.e30="] {
+        let claims = workspace.parse(
+            CredentialType::JWT,
+            Sensitive::new(input),
+            Limits::default(),
+        )?;
+        assert_eq!(claims.expose_payload().expose(), b"{}");
+    }
+    for (input, cause) in [
+        (b"x.e30==".as_slice(), Error::Malformed),
+        (b"x.e31=", Error::Malformed),
+        (b"x.e30!", Error::Capacity),
+        (b"x.e+0", Error::Malformed),
+    ] {
+        let error = workspace
+            .parse(
+                CredentialType::JWT,
+                Sensitive::new(input),
+                Limits::default(),
+            )
+            .err()
+            .ok_or(Error::NotFound)?;
+        assert_eq!((error.stage, error.cause), (Stage::Decode, cause));
+    }
+    drop(workspace);
+    assert_eq!(payload, [0; 2]);
+    Ok(())
+}
+
 #[test]
 fn public_claims_presentation_capacities_and_erasure() -> Result<(), Box<dyn std::error::Error>> {
     let body=br#"{"iss":"issuer.example","exp":9,"iat":1,"aud":"mock","Name":"A\n\u00e9","sub":"42","roles":["a",1],"address":{"Street":"Main","nested":{"x":[true,null,2,1.0]}},"\u00c9\u03a3":"z"}"#;
-    let raw = jwt(body);
+    let raw = jwt(body)?;
     let credential = Credential::new(
         Identifier::new([3; 32]),
         CredentialType::JWT,
@@ -139,7 +163,7 @@ fn public_claims_presentation_capacities_and_erasure() -> Result<(), Box<dyn std
             br#"{"x":"\ud800"}"#.as_slice(),
             br#"{"x":[1,]}"#.as_slice(),
         ] {
-            let raw = jwt(invalid);
+            let raw = jwt(invalid)?;
             let error = workspace
                 .parse(CredentialType::JWT, Sensitive::new(&raw), Limits::default())
                 .err()
@@ -164,8 +188,8 @@ fn public_claims_presentation_capacities_and_erasure() -> Result<(), Box<dyn std
                 .parse(CredentialType::JWT, Sensitive::new(&raw), tiny)
                 .is_err()
         );
-        let negative = jwt(br#"{"exp":-1}"#);
-        let whitespace = jwt(b"                                {}");
+        let negative = jwt(br#"{"exp":-1}"#)?;
+        let whitespace = jwt(b"                                {}")?;
         let exhausted = workspace
             .parse(
                 CredentialType::JWT,
@@ -198,7 +222,7 @@ fn public_claims_presentation_capacities_and_erasure() -> Result<(), Box<dyn std
 #[test]
 fn public_real_and_control_attribute_text() -> Result<(), Box<dyn std::error::Error>> {
     let body = br#"{"numbers":[0.1,1.0,-0.0,1e17,1e16,1e-4,1e-5,5e-324,1.7976931348623157e308],"escaped":"\u001b/\u000b"}"#;
-    let raw = jwt(body);
+    let raw = jwt(body)?;
     let credential = Credential::new(
         Identifier::new([5; 32]),
         CredentialType::JWT,

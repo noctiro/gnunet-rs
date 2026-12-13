@@ -1,9 +1,10 @@
 //! Original client, Resolver, stop subscriptions and immutable record budgets.
 use super::outcome::{Close, Interrupted, Lost, Meta, Report};
-use crate::{Failure, control::Signals};
+use crate::Failure;
 use gnunet_datastore_host::{self as host, Client, Operation, Request};
 use gnunet_program_host::reporting::Reporter;
 use gnunet_service_runtime::clock::{Deadline, RuntimeClock};
+use gnunet_service_startup::StopSignals;
 use gnunet_types::{AbsoluteTime, Duration as Timeout, Error};
 use std::{
     cell::Cell,
@@ -50,7 +51,7 @@ impl Budget {
 pub(crate) struct Driver<'r, 'id, 'slots> {
     pub(super) client: Client<'id, 'slots>,
     pub(super) resolver: &'r mut gnunet_resolver_broker::Driver<4, 256>,
-    pub(super) signals: Signals,
+    pub(super) signals: StopSignals,
     pub(super) source: Arc<dyn RuntimeClock>,
     pub(super) reports: Reporter,
     pub(super) stop: Rc<Cell<bool>>,
@@ -80,7 +81,7 @@ impl<'id> Driver<'_, 'id, '_> {
             )
             .into());
         }
-        if let Poll::Ready(signal) = self.signals.poll(cx) {
+        if let Poll::Ready(signal) = self.signals.poll_stop(cx) {
             signal?;
             self.stop.set(true);
             return Err(io::Error::new(

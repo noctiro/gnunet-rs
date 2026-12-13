@@ -1,5 +1,5 @@
 //! POSIX directory descriptors; no reconstructed child paths or symlink fallback.
-use super::{CreateDirectoryError, FileIdentity};
+use super::{CreateDirectoryError, FileIdentity, FileInfo};
 use crate::DirectorySync;
 use nix::{
     errno::Errno,
@@ -108,13 +108,23 @@ impl Directory {
     }
     /// Duplicate the original directory descriptor; no path is reopened.
     pub fn from_file(file: &File) -> io::Result<Self> {
+        Self::validate_handle(file)?;
+        Ok(Self(file.try_clone()?))
+    }
+    /// Validate and take ownership of the original directory descriptor without
+    /// duplicating it or changing its access rights.
+    pub fn from_owned_file(file: File) -> io::Result<Self> {
+        Self::validate_handle(&file)?;
+        Ok(Self(file))
+    }
+    fn validate_handle(file: &File) -> io::Result<()> {
         if !file.metadata()?.is_dir() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "directory handle required",
             ));
         }
-        Ok(Self(file.try_clone()?))
+        Ok(())
     }
     /// Borrow the original directory without granting a pathname binding.
     pub fn as_file(&self) -> &File {
@@ -240,19 +250,24 @@ impl Directory {
     /// Open one ordinary child for reading. Nonblocking admission refuses FIFOs
     /// without waiting for a writer; ordinary filesystem I/O can still block.
     pub fn open_file(&self, name: &OsStr) -> io::Result<File> {
+        self.open_file_with_info(name).map(|(file, _)| file)
+    }
+    /// Open an ordinary child for reading and return the handle observation
+    /// used for admission. It does not guarantee a later name or content match.
+    pub fn open_file_with_info(&self, name: &OsStr) -> io::Result<(File, FileInfo)> {
         self.open_regular(name, OFlag::O_RDONLY)
     }
     /// Open an existing ordinary stream for data synchronization and updates.
     /// This never creates or truncates the file.
     pub fn open_file_for_update(&self, name: &OsStr) -> io::Result<File> {
-        self.open_regular(name, OFlag::O_RDWR)
+        self.open_regular(name, OFlag::O_RDWR).map(|(file, _)| file)
     }
     /// Open with the access needed for file-data synchronization. Unix supports
     /// synchronization on its ordinary read handle.
     pub fn open_file_for_sync(&self, name: &OsStr) -> io::Result<File> {
         self.open_file(name)
     }
-    fn open_regular(&self, name: &OsStr, access: OFlag) -> io::Result<File> {
+    fn open_regular(&self, name: &OsStr, access: OFlag) -> io::Result<(File, FileInfo)> {
         leaf(name)?;
         let file = File::from(openat(
             &self.0,
@@ -260,13 +275,14 @@ impl Directory {
             access | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
             Mode::empty(),
         )?);
-        if !file.metadata()?.is_file() {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "ordinary file required",
             ));
         }
-        Ok(file)
+        Ok((file, FileInfo::from_metadata(&metadata)))
     }
     /// Compare a current ordinary file entry with a still-held original object.
     pub fn same_file(&self, name: &OsStr, original: &File) -> io::Result<bool> {

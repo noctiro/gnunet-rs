@@ -1,7 +1,7 @@
 //! TRANSPORT IPC framing and retained UDP effect budgets.
 use gnunet_service_runtime::{
     connection::Connection,
-    framing::{Accounting, Budget, Framed, Limits},
+    framing::{Framed, Limits},
 };
 use gnunet_types::Error;
 use gnunet_udp_communicator_core::wire;
@@ -67,16 +67,7 @@ impl CheckedCapacity {
     ) -> Result<Framed<T>, Error> {
         Framed::new(
             connection,
-            Limits {
-                frame_bytes: MAX_MESSAGE_SIZE,
-                ordinary: Budget {
-                    frames: 1,
-                    bytes: MAX_MESSAGE_SIZE,
-                },
-                reserved: Budget::default(),
-                accounting: Accounting::Retained,
-                io_slice_bytes: self.0.io_slice,
-            },
+            Limits::single_frame(MAX_MESSAGE_SIZE, self.0.io_slice),
         )
     }
 }

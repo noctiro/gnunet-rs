@@ -8,7 +8,7 @@ use crate::{Error, Event, Limits, Progress, Report, Sources};
 use gnunet_service_runtime::{
     accepted::{AcceptState, AcceptedConnection, SocketEvent},
     credentials::UnixAccess,
-    framing::{Accounting, Budget, Framed, Limits as Framing},
+    framing::{Framed, Limits as Framing},
     service::{Listener, PeerAddress, ServiceOptions, ShutdownMode},
 };
 use gnunet_types::Error as Fault;
@@ -155,16 +155,7 @@ impl Server {
         let control = startup.control();
         let io = Framed::new(
             connection,
-            Framing {
-                frame_bytes: self.limits.frame_bytes,
-                ordinary: Budget {
-                    frames: 1,
-                    bytes: self.limits.frame_bytes,
-                },
-                reserved: Budget::default(),
-                accounting: Accounting::Retained,
-                io_slice_bytes: self.limits.io_slice_bytes,
-            },
+            Framing::single_frame(self.limits.frame_bytes, self.limits.io_slice_bytes),
         )?;
         let events = Rc::new(Events::new(
             self.limits

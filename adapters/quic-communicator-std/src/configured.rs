@@ -1,7 +1,7 @@
 //! Official communicator configuration plus explicit finite Rust resource policy.
 use crate::{Limits, Nat, Profile, Sources, bindings::BindPlan, profile::section};
 use gnunet_client_host::EndpointSource;
-use gnunet_config::{Configuration, Environment, ProcessEnvironment};
+use gnunet_config::{Configuration, Environment, ProcessEnvironment, usize_or};
 use gnunet_nat_client_host as nat;
 use std::{error::Error, path::PathBuf, time::Duration};
 mod bind;
@@ -70,10 +70,7 @@ fn rust_section(profile: Profile) -> &'static [u8] {
     }
 }
 fn number(c: &Configuration, s: &[u8], k: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(c.get_optional_number(s, k)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(c.get_optional_number(s, k)?, default)?)
 }
 fn time(c: &Configuration, s: &[u8], k: &[u8], default: Duration) -> Result<Duration, Failure> {
     let value = c

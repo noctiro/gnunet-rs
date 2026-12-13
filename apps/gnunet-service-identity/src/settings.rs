@@ -1,6 +1,6 @@
 //! Official listener/ACL keys and explicit finite private Rust resources.
 use crate::Failure;
-use gnunet_config::{Configuration, ProcessEnvironment};
+use gnunet_config::{Configuration, ProcessEnvironment, usize_or};
 use gnunet_identity_host::{backend, database, server};
 use gnunet_service_runtime::{
     credentials::UnixAccess,
@@ -10,16 +10,10 @@ use gnunet_service_runtime::{
 use std::{path::PathBuf, time::Duration};
 const LOCAL: &[u8] = b"identity-rust";
 fn n(c: &Configuration, key: &[u8], d: usize) -> Result<usize, Failure> {
-    Ok(c.get_optional_number(LOCAL, key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(d))
+    Ok(usize_or(c.get_optional_number(LOCAL, key)?, d)?)
 }
 fn size(c: &Configuration, key: &[u8], d: usize) -> Result<usize, Failure> {
-    Ok(c.get_optional_size(LOCAL, key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(d))
+    Ok(usize_or(c.get_optional_size(LOCAL, key)?, d)?)
 }
 fn yes(c: &Configuration, key: &[u8]) -> Result<bool, Failure> {
     Ok(c.get_optional_yesno(b"identity", key)?.unwrap_or(false))

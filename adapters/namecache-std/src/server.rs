@@ -11,7 +11,7 @@ use gnunet_service_runtime::{
         ReceiveStorage,
     },
     readiness::FramedSources,
-    service::{Listener, PeerAddress, ShutdownMode},
+    service::{ActivityBudget, Listener, PeerAddress, ShutdownMode},
 };
 use gnunet_types::{Duration as LogicalDuration, Error as Fault};
 use gnunet_wire::official::{
@@ -92,7 +92,7 @@ pub struct Server {
     shutdown: Option<ShutdownMode>,
     report: Report,
     metrics: Metrics,
-    yield_due: bool,
+    activities: ActivityBudget,
 }
 
 fn sweep_deadline(now: AbsoluteTime, interval: Duration) -> Result<AbsoluteTime, Fault> {
@@ -178,7 +178,7 @@ impl Server {
             shutdown: None,
             report: Report::default(),
             metrics: Metrics::default(),
-            yield_due: false,
+            activities: ActivityBudget::default(),
         })
     }
     /// Recover the selected backend before serving any request. Persistent
@@ -706,13 +706,7 @@ impl Server {
         Poll::Pending
     }
     fn next_storage_waiter(&mut self) -> Option<PackedSlot> {
-        let slot = self
-            .storage_waiters
-            .first_from(self.waiter_cursor)
-            .or_else(|| self.storage_waiters.first())?;
-        self.storage_waiters.remove(slot);
-        self.waiter_cursor = slot.after();
-        Some(slot)
+        self.storage_waiters.pop_rotating(&mut self.waiter_cursor)
     }
 
     fn poll_peers(
@@ -878,17 +872,12 @@ impl Server {
         until: Option<Instant>,
         observe: &mut impl FnMut(Event),
     ) -> Poll<Result<Progress, Error>> {
-        if self.yield_due {
-            self.yield_due = false;
-            cx.waker().wake_by_ref();
-            return Poll::Pending;
-        }
+        std::task::ready!(self.activities.poll_turn(cx));
         let result = self.poll_inner(cx, listeners, until, observe);
-        if matches!(&result, Poll::Ready(Err(_))) {
-            self.close_all(observe);
-        }
-        if matches!(&result, Poll::Ready(Ok(Progress::Activity))) {
-            self.yield_due = true;
+        match &result {
+            Poll::Ready(Err(_)) => self.close_all(observe),
+            Poll::Ready(Ok(Progress::Activity)) => {}
+            Poll::Ready(Ok(_)) | Poll::Pending => self.activities.reset(),
         }
         result
     }

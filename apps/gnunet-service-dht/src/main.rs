@@ -8,12 +8,11 @@ use std::{
 type Cause = Box<dyn Error>;
 #[cfg(unix)]
 mod early;
-mod lifecycle;
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            if error.downcast_ref::<lifecycle::Reported>().is_some() {
+            if error.is::<gnunet_program_host::reporting::Reported>() {
                 return ExitCode::FAILURE;
             }
             let _actual = writeln!(io::stderr().lock(), "gnunet-service-dht: {error}");
@@ -33,13 +32,5 @@ fn finish(
     result: Result<(), Cause>,
     reports: &gnunet_program_host::reporting::Reporter,
 ) -> Result<(), Cause> {
-    if let Err(error) = &result {
-        reports.message(
-            gnunet_program_host::policy::Level::ERROR,
-            "dht.failure",
-            format_args!("gnunet-service-dht: {error}"),
-        );
-    }
-    gnunet_program_host::service::retain_diagnostic(result, reports.take_error())
-        .map_err(|error| Box::new(lifecycle::Reported(error)) as Cause)
+    reports.finish_service("dht.failure", "gnunet-service-dht", result)
 }

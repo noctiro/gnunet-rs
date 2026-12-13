@@ -3,7 +3,7 @@ use crate::{
     coordinator::{ConfiguredExit, DiscoveryMode, Limits as Coordination, Network},
     server,
 };
-use gnunet_config::Configuration;
+use gnunet_config::{Configuration, usize_or};
 use gnunet_service_runtime::{
     credentials::UnixAccess,
     service::{ServiceOptions, ShutdownMode},
@@ -28,16 +28,10 @@ fn text<'a>(c: &'a Configuration, section: &[u8], key: &[u8]) -> Result<Option<&
         .map_err(Into::into)
 }
 fn n(c: &Configuration, section: &[u8], key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(c.get_optional_number(section, key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(c.get_optional_number(section, key)?, default)?)
 }
 fn size(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(c.get_optional_size(LOCAL, key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(c.get_optional_size(LOCAL, key)?, default)?)
 }
 fn yes(c: &Configuration, section: &[u8], key: &[u8], default: bool) -> Result<bool, Failure> {
     Ok(c.get_optional_yesno(section, key)?.unwrap_or(default))

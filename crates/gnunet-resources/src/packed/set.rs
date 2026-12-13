@@ -60,6 +60,13 @@ impl PackedSlotSet {
         Ok(())
     }
 
+    /// Test membership without searching for a later slot. Unreserved slots
+    /// and slots beyond the set's limit are not members.
+    #[must_use]
+    pub fn contains(&self, slot: PackedSlot) -> bool {
+        self.order.is_marked(slot.offset())
+    }
+
     /// The smallest member, if any.
     #[must_use]
     pub const fn first(&self) -> Option<PackedSlot> {
@@ -74,6 +81,16 @@ impl PackedSlotSet {
             return Some(first);
         }
         PackedSlot::from_offset(self.order.first_marked_from(offset)?)
+    }
+
+    /// Remove the first member at or after the cursor, wrapping once. Advance
+    /// past the selected slot even if its owner immediately queues it again.
+    /// Leave the caller's cursor unchanged when the set is empty.
+    pub fn pop_rotating(&mut self, cursor: &mut usize) -> Option<PackedSlot> {
+        let slot = self.first_from(*cursor).or(self.first)?;
+        self.remove(slot);
+        *cursor = slot.after();
+        Some(slot)
     }
 
     /// Add a reserved slot without allocating. Repeated insertion is harmless.
@@ -128,6 +145,32 @@ impl PackedSlotSet {
 mod tests {
     use super::{PackedSlot, PackedSlotSet, WIDTH};
     use gnunet_types::Error;
+
+    #[test]
+    fn rotating_pop_preserves_order_across_requeue_wrap_and_reclaim() -> Result<(), Error> {
+        let near = PackedSlot::from_offset(0).ok_or(Error::Capacity)?;
+        let far = PackedSlot::from_offset(WIDTH * WIDTH).ok_or(Error::Capacity)?;
+        let mut waiting = PackedSlotSet::new(far.after())?;
+        let mut cursor = 0;
+        waiting.reserve(near)?;
+        waiting.insert_reserved(near);
+        assert!(waiting.contains(near));
+        assert!(!waiting.contains(far));
+        waiting.reserve(far)?;
+        waiting.insert_reserved(far);
+        assert!(waiting.contains(far));
+        assert_eq!(waiting.pop_rotating(&mut cursor), Some(near));
+        assert!(!waiting.contains(near));
+        waiting.insert_reserved(near);
+        assert_eq!(waiting.pop_rotating(&mut cursor), Some(far));
+        waiting.reclaim(near.after());
+        assert!(!waiting.contains(far));
+        assert!(waiting.contains(near));
+        assert_eq!(waiting.pop_rotating(&mut cursor), Some(near));
+        assert_eq!(waiting.pop_rotating(&mut cursor), None);
+        assert_eq!(cursor, near.after());
+        Ok(())
+    }
 
     #[test]
     fn first_crosses_empty_words_and_survives_reclaim() -> Result<(), Error> {

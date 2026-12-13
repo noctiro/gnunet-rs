@@ -107,6 +107,54 @@ fn marker(error: gnunet_core_client_host::Error) -> Result<PortError, Failure> {
         Err("wrong error class".into())
     }
 }
+
+#[test]
+fn overflowing_output_budget_is_rejected_before_clock_subscription() -> Result<(), Failure> {
+    let ports = ports();
+    let mut instance = Instance::new();
+    let mut limits = Limits::default();
+    limits.output.bytes = usize::MAX;
+    ports.clock.active.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        gnunet_core_client_host::Monitor::new(&mut instance, source(ports.clone())?, limits),
+        Err(gnunet_core_client_host::Error::Protocol(Error::Capacity))
+    ));
+    assert!(ports.clock.active.load(Ordering::SeqCst));
+    Ok(())
+}
+
+#[test]
+fn monitor_retries_on_the_original_timer_without_replacing_its_clock() -> Result<(), Failure> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            use gnunet_core_client_host::{Monitor, MonitorProgress};
+
+            let ports = ports();
+            let mut instance = Instance::new();
+            let mut monitor =
+                Monitor::new(&mut instance, source(ports.clone())?, Limits::default())?;
+            for millis in [0, 1, 2, 4] {
+                assert!(matches!(
+                    monitor.drive(None).await?,
+                    MonitorProgress::ConnectRetry { retry_after, .. }
+                        if retry_after == Duration::from_millis(millis)
+                ));
+            }
+            assert_eq!(ports.timers.load(Ordering::SeqCst), 3);
+            assert!(ports.clock.active.load(Ordering::SeqCst));
+            assert!(monitor.close()?.is_none());
+            assert!(!ports.clock.active.load(Ordering::SeqCst));
+            assert!(matches!(
+                monitor.drive(None).await?,
+                MonitorProgress::Closed
+            ));
+            assert_eq!(ports.timers.load(Ordering::SeqCst), 3);
+            Ok(())
+        })
+}
+
 #[test]
 fn clock_refusal_does_not_repeat_sampling_or_start_hidden_io() -> Result<(), Failure> {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -127,6 +175,8 @@ fn clock_refusal_does_not_repeat_sampling_or_start_hidden_io() -> Result<(), Fai
                 ..Limits::default()
             },
         )?;
+        let clock: Arc<dyn RuntimeClock> = ports.clock.clone();
+        assert!(Arc::ptr_eq(&client.clock(), &clock));
         let first = match client.drive(None).await {
             Err(error) => marker(error)?,
             Ok(_) => return Err("clock refusal lost".into()),

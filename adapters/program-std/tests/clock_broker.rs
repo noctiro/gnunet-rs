@@ -4,10 +4,15 @@
 mod tests {
     use gnunet_config::Configuration;
     use gnunet_program_host::{
+        broker::ResolverCleanup,
+        logging::Logger,
+        reporting::Reporter,
         runtime::run_tasks_fallible,
         shared_clock::{SharedClock, WallClock},
     };
-    use gnunet_resolver_broker::{BrokerError, FamilyProfile, Limits, LiveConfiguration, broker};
+    use gnunet_resolver_broker::{
+        BrokerError, Family, FamilyProfile, Limits, LiveConfiguration, Progress, broker,
+    };
     use gnunet_types::Error;
     use std::{
         future::Future,
@@ -68,6 +73,76 @@ mod tests {
             Arc::new(clock.clone()),
         )
     }
+    #[test]
+    fn service_deadline_and_close_release_the_original_subscription_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let clock = clock(1)?;
+        let (_context, driver) = broker_for(&clock)?;
+        let reports = Reporter::new(
+            Logger::new(b"broker", std::process::id(), false)?,
+            clock.clone(),
+        );
+        let mut cleanup = ResolverCleanup::default();
+        let mut resolver = cleanup.attach(driver, "broker.activity");
+        let mut task = Context::from_waker(Waker::noop());
+        let deadline = Some(tokio::time::Instant::now());
+        assert!(matches!(
+            resolver.poll(&mut task, &reports, deadline),
+            Poll::Ready(Ok(Progress::WaitDeadline))
+        ));
+        assert_eq!(clock.listeners()?, 1);
+        resolver.close();
+        assert_eq!(clock.listeners()?, 0);
+        assert!(resolver.poll(&mut task, &reports, deadline).is_pending());
+        assert!(resolver.retire().is_none());
+        cleanup.finish("TEST", Ok(()))
+    }
+
+    #[test]
+    fn disconnect_refusal_is_collected_once_or_propagated_on_early_exit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let clock = clock(1)?;
+        for explicit in [true, false] {
+            let (context, driver) = broker_for(&clock)?;
+            let mut config = Configuration::default();
+            config.set_value(b"resolver", b"HOSTNAME", Some(b"127.0.0.1"))?;
+            context.connect(config)?;
+            let _pending =
+                context.ip_get(b"remote", Family::Any, gnunet_types::Duration(1_000_000))?;
+            let mut cleanup = ResolverCleanup::default();
+            let mut resolver = cleanup.attach(driver, "broker.activity");
+            if explicit {
+                resolver.close();
+                let error = resolver.retire().ok_or("disconnect refusal lost")?;
+                assert!(matches!(
+                    error.downcast_ref::<BrokerError>(),
+                    Some(BrokerError::Core(Error::WouldBlock))
+                ));
+                cleanup.finish("TEST", Ok(()))?;
+            } else {
+                drop(resolver);
+                let original = io::Error::other("startup failed");
+                let error = cleanup
+                    .finish::<()>("TEST", Err(original.into()))
+                    .err()
+                    .ok_or("early exit succeeded")?;
+                assert_eq!(
+                    error
+                        .source()
+                        .and_then(|cause| cause.downcast_ref::<io::Error>())
+                        .map(io::Error::kind),
+                    Some(io::ErrorKind::Other)
+                );
+                assert!(error.to_string().contains(&format!(
+                    "independent Resolver close={}",
+                    BrokerError::Core(Error::WouldBlock)
+                )));
+            }
+            assert_eq!(clock.listeners()?, 0);
+        }
+        Ok(())
+    }
+
     #[test]
     fn actual_driver_and_two_provider_timers_all_wake_across_both_poll_orders()
     -> Result<(), Box<dyn std::error::Error>> {

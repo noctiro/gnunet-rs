@@ -4,7 +4,7 @@ use gnunet_peerstore::{Client, Loss, Output, OutputFrame, Service};
 use gnunet_resources::{PackedSlot, PackedSlotSet, PackedSlots};
 use gnunet_service_runtime::{
     connection::Connection,
-    framing::{Accounting, Budget, Class, Framed, Limits, ReceiveLayout, ReceiveStorage},
+    framing::{Class, Framed, Limits, ReceiveLayout, ReceiveStorage},
     readiness::ReadySlots,
 };
 use gnunet_types::Error;
@@ -117,16 +117,7 @@ impl<'id> Peers<'id> {
         let frame_bytes = core.record_capacity();
         let mut io = Framed::with_receive_storage(
             connection,
-            Limits {
-                frame_bytes,
-                ordinary: Budget {
-                    frames: 1,
-                    bytes: frame_bytes,
-                },
-                reserved: Budget::default(),
-                accounting: Accounting::Retained,
-                io_slice_bytes,
-            },
+            Limits::single_frame(frame_bytes, io_slice_bytes),
             STORE_STORAGE,
         )?;
         let entry = self.rows.reserve_entry()?;
@@ -223,13 +214,7 @@ impl<'id> Peers<'id> {
     }
 
     pub(super) fn wake_storage_waiter(&mut self) {
-        let next = self
-            .waiting
-            .first_from(self.waiting_cursor)
-            .or_else(|| self.waiting.first());
-        if let Some(slot) = next {
-            self.waiting_cursor = slot.after();
-            self.waiting.remove(slot);
+        if let Some(slot) = self.waiting.pop_rotating(&mut self.waiting_cursor) {
             self.schedule(slot);
         }
     }

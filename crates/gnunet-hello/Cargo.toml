@@ -16,4 +16,5 @@ alloc = []
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
 gnunet-eddsa.workspace = true
+itoa.workspace = true
 sha2.workspace = true

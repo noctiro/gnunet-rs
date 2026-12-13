@@ -19,6 +19,11 @@ use std::{
     time::Duration,
 };
 use tokio::time::{Instant, Sleep};
+#[cfg(feature = "runtime-clock")]
+mod stdout;
+#[cfg(feature = "runtime-clock")]
+pub use stdout::StdoutRecord;
+
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 /// Bounded scoped task identity, unusable after execution/cancellation or reuse.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -563,6 +568,18 @@ impl Prepared {
         capacity: usize,
         observer: Option<gnunet_config::diagnostic::BorrowedObserver<'_>>,
         task: impl for<'a> FnOnce(Main<'a>, Scope<'a>),
+    ) -> Result<i32, Failure> {
+        self.run_scoped(resolver, clock, capacity, observer, task)
+            .await
+    }
+
+    pub(crate) async fn run_scoped<'scope>(
+        &'scope self,
+        resolver: &mut impl ResolverConnect,
+        clock: SharedClock,
+        capacity: usize,
+        observer: Option<gnunet_config::diagnostic::BorrowedObserver<'scope>>,
+        task: impl FnOnce(Main<'scope>, Scope<'scope>),
     ) -> Result<i32, Failure> {
         let (run, _stop) = speedup_run(clock, capacity, self.main().config, observer)?;
         resolver.connect(self.main().config.duplicate()?)?;

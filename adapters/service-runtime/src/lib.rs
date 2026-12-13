@@ -21,6 +21,7 @@ pub mod connection;
 pub mod credentials;
 /// Persistent secure framing and original immutable FIFO ownership.
 pub mod framing;
+mod index;
 mod listeners;
 /// Native AF_UNIX reactor streams and listeners; filesystem/peer policy is separate.
 pub mod local;
@@ -60,6 +61,7 @@ pub use activation::{
     ActivatedSocket, Activation, PrivateListener, bind_private, bind_private_with_backlog,
     bind_private_with_permissions, capture,
 };
+pub use index::reclaim_sparse_index;
 pub use listeners::BoundListeners;
 #[cfg(unix)]
 pub use listeners::ListenerPreparation;

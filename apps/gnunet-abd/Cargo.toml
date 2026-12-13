@@ -18,8 +18,6 @@ gnunet-wire.workspace = true
 gnunet-types.workspace = true
 gnunet-config.workspace = true
 gnunet-program-host = { workspace = true, features = ["resolver-broker"] }
-gnunet-client-host.workspace = true
-gnunet-resolver-broker.workspace = true
 gnunet-service-runtime.workspace = true
 gnunet-service-startup.workspace = true
 tokio = { workspace = true, features = ["rt", "time", "net", "signal"] }

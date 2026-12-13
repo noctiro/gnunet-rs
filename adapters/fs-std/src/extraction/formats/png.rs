@@ -5,7 +5,7 @@ mod profile;
 use super::{
     Dimensions, Field, FieldLimits, Input,
     compression::{Decompression, Encoding as Compression},
-    icc, tiff, xmp,
+    icc, split_nul, tiff, xmp,
 };
 use std::ops::Range;
 
@@ -99,7 +99,7 @@ fn visit_chunks<E>(
             b"iCCP" if accepts_icc => {
                 accepts_icc = false;
                 if let Some(chunk) = header.read_body(&mut input)?
-                    && let Some((name, [0, encoded @ ..])) = split_string(chunk.data)
+                    && let Some((name, [0, encoded @ ..])) = split_nul(chunk.data)
                     && valid_keyword(name)
                     && let Some(bytes) =
                         compressed.decode_limited(Compression::Zlib, encoded, limits.icc)
@@ -336,7 +336,7 @@ struct Text<'a> {
 
 impl<'a> Text<'a> {
     fn parse(chunk: Chunk<'a>) -> Option<Self> {
-        let (keyword, remainder) = split_string(chunk.data)?;
+        let (keyword, remainder) = split_nul(chunk.data)?;
         if !valid_keyword(keyword) {
             return None;
         }
@@ -372,8 +372,8 @@ impl<'a> Text<'a> {
                     (1, 0) => true,
                     _ => return None,
                 };
-                let (language, after_language) = split_string(after_method)?;
-                let (translation, bytes) = split_string(after_language)?;
+                let (language, after_language) = split_nul(after_method)?;
+                let (translation, bytes) = split_nul(after_language)?;
                 if !language
                     .iter()
                     .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
@@ -390,11 +390,6 @@ impl<'a> Text<'a> {
         }
         Some(value)
     }
-}
-
-fn split_string(input: &[u8]) -> Option<(&[u8], &[u8])> {
-    let end = input.iter().position(|byte| *byte == 0)?;
-    Some((&input[..end], &input[end + 1..]))
 }
 
 fn valid_keyword(keyword: &[u8]) -> bool {
@@ -425,28 +420,8 @@ fn metadata_type(keyword: &[u8]) -> Option<u32> {
     })
 }
 
-const CRC_TABLE: [u32; 256] = {
-    let mut table = [0; 256];
-    let mut index = 0;
-    while index < 256 {
-        let mut value = index as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            value = (value >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(value & 1));
-            bit += 1;
-        }
-        table[index] = value;
-        index += 1;
-    }
-    table
-};
-
 fn checksum(kind: &[u8; 4], bytes: &[u8]) -> u32 {
-    let mut crc = u32::MAX;
-    for &byte in kind.iter().chain(bytes) {
-        crc = (crc >> 8) ^ CRC_TABLE[usize::from((crc as u8) ^ byte)];
-    }
-    !crc
+    gnunet_crypto::crc32_parts(&[kind, bytes])
 }
 
 #[cfg(test)]

@@ -36,7 +36,7 @@ impl Drop for Original {
 /// Each signed leaf is checked intact before its official plural encoding.
 /// Subject roles are explicitly unsupported by that transport, not discarded.
 async fn leaves(
-    control: &mut Control,
+    control: &mut Control<'_>,
     input: &[u8],
     buffers: &mut Buffers,
 ) -> Result<(Zeroizing<Vec<u8>>, u32), Failure> {
@@ -84,7 +84,7 @@ async fn leaves(
 }
 
 pub(super) async fn verify(
-    control: &mut Control,
+    control: &mut Control<'_>,
     source: abd::EndpointSource,
     subject: Principal,
     scope: &QueryScope,
@@ -107,7 +107,7 @@ pub(super) async fn verify(
 }
 
 pub(super) async fn collect(
-    control: &mut Control,
+    control: &mut Control<'_>,
     source: abd::EndpointSource,
     secret: gnunet_identity::SecretKey,
     scope: &QueryScope,
@@ -129,7 +129,7 @@ pub(super) async fn collect(
 }
 
 async fn terminal(
-    control: &mut Control,
+    control: &mut Control<'_>,
     buffers: &mut Buffers,
     observation: &abd::Observation,
 ) -> Result<(), Failure> {
@@ -193,7 +193,7 @@ async fn terminal(
 }
 
 async fn drive(
-    control: &mut Control,
+    control: &mut Control<'_>,
     client: abd::Client,
     buffers: &mut Buffers,
 ) -> Result<(), Failure> {

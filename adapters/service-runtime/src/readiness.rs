@@ -14,7 +14,7 @@ mod table;
 pub use gnunet_native::network::{SocketEvents, SocketInterest};
 pub use listener::RegisteredListener;
 pub use slots::ReadySlots;
-pub use sources::FramedSources;
+pub use sources::{FramedSources, OutputDeadline};
 pub use table::ReadySources;
 /// Actual level-ready flags, preserved independently rather than inferred from a hint.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

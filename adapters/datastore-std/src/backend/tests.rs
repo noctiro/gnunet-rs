@@ -378,6 +378,83 @@ fn quota_is_atomic_expiry_and_low_priority_reclaim_and_writer_fence() -> TestRes
 }
 
 #[test]
+fn full_expiry_keeps_the_original_wal_boundary_and_uid_highwater() -> TestResult {
+    let directory = Directory::new()?;
+    let mut store = Store::open(&directory.0, Limits::default())?;
+    for key in 1..=4 {
+        store.put(input(&[key; 64], &[key], 9, 0, 1, 0, 10), policy())?;
+    }
+    store.remove(&[2; 64], &[2])?;
+    let expiration = MaintenancePolicy {
+        now: AbsoluteTime::from_micros(10),
+        ceiling_bytes: 4096,
+        target_bytes: 0,
+        max_evictions: 3,
+    };
+    let before = store.usage();
+    store.test_fault = Some(TestFault::BeforeWal);
+    let refused = store
+        .maintain(expiration)
+        .err()
+        .ok_or(ProtocolError::Conflict)?;
+    assert_eq!(refused.certainty(), Failure::BeforeCommit);
+    assert_eq!(store.usage(), before);
+    for key in [1, 3, 4] {
+        assert!(store.select(get(&[key; 64], 9, 0), 0)?.is_some());
+    }
+    let report = store.maintain(expiration)?;
+    assert_eq!(report.removed_entries, 3);
+    assert_eq!(report.removed_bytes, before.charged()?);
+    assert_eq!(report.min_expiration, Some(expiration.now));
+    assert!(!report.more);
+    assert_eq!(store.usage(), Usage::default());
+    assert!(fs::read_dir(directory.0.join("values"))?.next().is_none());
+    drop(store);
+    let mut reopened = Store::open(&directory.0, Limits::default())?;
+    assert_eq!(reopened.usage(), Usage::default());
+    reopened.put(input(&[1; 64], b"again", 9, 0, 1, 0, 20), policy())?;
+    let selected = reopened
+        .select(get(&[1; 64], 9, 0), 0)?
+        .ok_or(ProtocolError::NotFound)?;
+    assert_eq!(selected.metadata().uid, 5);
+    Ok(())
+}
+
+#[test]
+fn sparse_heap_reclaims_maps_and_preserves_duplicate_key_members() -> TestResult {
+    let mut heap = Heap::new(RowLimits::default())?;
+    for key in 1..=128 {
+        heap.put(input(&[key; 64], &[key], 9, 0, 1, 0, 10), policy())?;
+    }
+    let surviving_key = [42; 64];
+    for value in [201, 202] {
+        heap.put(input(&surviving_key, &[value], 9, 0, 1, 0, 20), policy())?;
+    }
+    let report = heap.maintain(MaintenancePolicy {
+        now: AbsoluteTime::from_micros(10),
+        ceiling_bytes: 65536,
+        target_bytes: 65536,
+        max_evictions: 128,
+    })?;
+    assert_eq!(report.removed_entries, 128);
+    assert!(!report.more);
+    for (uid, expected) in [(129, 201), (130, 202)] {
+        let selected = heap
+            .select(get(&surviving_key, 9, uid), 0)?
+            .ok_or(ProtocolError::NotFound)?;
+        assert_eq!(selected.metadata().uid, uid);
+        let mut output = [0];
+        selected.read(&mut output)?;
+        assert_eq!(output, [expected]);
+    }
+    assert!(!heap.remove(&surviving_key, &[42])?);
+    assert!(heap.remove(&surviving_key, &[201])?);
+    assert!(heap.remove(&surviving_key, &[202])?);
+    assert_eq!(heap.usage(), Usage::default());
+    Ok(())
+}
+
+#[test]
 fn reclamation_uses_only_committed_orders_and_counts_each_record_once() -> TestResult {
     let directory = Directory::new()?;
     let mut store = Store::open(&directory.0, Limits::default())?;

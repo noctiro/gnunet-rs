@@ -12,7 +12,7 @@ use gnunet_service_runtime::local::{Listener as LocalListener, Stream};
 use gnunet_service_runtime::{
     clock::SystemClock,
     credentials::UnixAccess,
-    service::{Listener, ServiceOptions},
+    service::{Listener, ServiceOptions, ShutdownMode},
 };
 use gnunet_wire::official::{
     identity::KeyType,
@@ -921,9 +921,21 @@ async fn notification_backpressure(
     let store_result = |event: &Event| matches!(event, Event::Result { client, request: 3, .. } if *client == writer);
     assert!(!events.iter().any(store_result));
 
+    let (mut waiting, waiting_id) = connect(server, listener, path).await?;
+    store(&mut waiting, 6, key, &[], true).await?;
+    let (mut next, _) = connect(server, listener, path).await?;
+    store(&mut next, 7, key, &[], true).await?;
+    let waiting_result = |event: &Event| matches!(event, Event::Result { client, request: 6, .. } if *client == waiting_id);
+
     server.close(&retired_id, &mut |e| events.push(e))?;
     drop(retired);
     let (mut replacement, replacement_id) = connect(server, listener, path).await?;
+    assert!(matches!(
+        server.close(&retired_id, &mut |_| {}),
+        Err(gnunet_namestore_host::Error::Protocol(
+            gnunet_types::Error::Stale
+        ))
+    ));
     send(&mut replacement, start(0)).await?;
     let sync = drive_alongside(server, &[], frame(&mut replacement), |e| events.push(e)).await?;
     assert!(matches!(Response::decode(&sync)?, Response::MonitorSync));
@@ -948,6 +960,7 @@ async fn notification_backpressure(
     )
     .await?;
     assert!(!events.iter().any(store_result));
+    assert!(!events.iter().any(waiting_result));
 
     send(&mut survivor, credit).await?;
     drive_alongside(
@@ -955,7 +968,9 @@ async fn notification_backpressure(
         &[],
         async {
             record(&frame(&mut survivor).await?, b"alpha", 2)?;
-            code(&frame(&mut rpc).await?, 3, 0)
+            code(&frame(&mut rpc).await?, 3, 0)?;
+            code(&frame(&mut waiting).await?, 6, 0)?;
+            code(&frame(&mut next).await?, 7, 0)
         },
         |e| events.push(e),
     )
@@ -971,6 +986,13 @@ async fn notification_backpressure(
         .position(store_result)
         .ok_or("missing STORE result")?;
     assert!(queued < result);
+    assert!(
+        result
+            < events
+                .iter()
+                .position(waiting_result)
+                .ok_or("missing resumed STORE")?
+    );
 
     // The replacement has credit for the next revision and no old records.
     send(&mut survivor, credit).await?;
@@ -1003,7 +1025,23 @@ async fn notification_backpressure(
         },
         |_| {},
     )
-    .await
+    .await?;
+
+    server.request_shutdown(ShutdownMode::Soft);
+    let mut closed = false;
+    let mut observe = |event| {
+        closed |= matches!(event, Event::Closed { client, cause: CloseCause::Shutdown } if client == waiting_id);
+    };
+    loop {
+        match server.drive(&[], None, &mut observe).await? {
+            Progress::Activity => continue,
+            Progress::Stopped => break,
+            Progress::WaitDeadline => return Err("unexpected shutdown deadline".into()),
+        }
+    }
+    assert!(closed);
+    assert_eq!(server.report().accepted, server.report().closed);
+    Ok(())
 }
 
 #[test]
@@ -1025,7 +1063,7 @@ fn full_monitor_backlog_retries_only_for_the_original_sources() -> Result<(), Fa
                 &mut worker,
                 generation,
                 Limits {
-                    clients: 3,
+                    clients: 5,
                     frame_bytes: 512,
                     output_bytes: 512,
                     streams: gnunet_namestore::StreamLimits {

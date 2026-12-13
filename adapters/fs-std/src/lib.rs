@@ -39,6 +39,8 @@ mod payload;
 pub mod probe_task;
 #[cfg(feature = "network")]
 pub mod publication;
+#[cfg(feature = "service")]
+mod record;
 #[cfg(all(feature = "network", feature = "extraction"))]
 pub mod unindex_task;
 

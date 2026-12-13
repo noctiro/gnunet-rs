@@ -1,12 +1,25 @@
 //! Standalone UDP process preparation, signals and privilege setup.
-use crate::{Cause, control, early, identity};
-use gnunet_program_host::{policy::Level, reporting::Reporter};
+use crate::{Cause, early, identity};
+use gnunet_program_host::{foreground, policy::Level, reporting::Reporter};
 use gnunet_udp_communicator_runtime::{Bound, Diagnostics, Severity, Stop};
 use std::{
     error::Error,
     io::{self, Write},
     process::ExitCode,
+    task::{Context, Poll},
 };
+
+struct ProgramStop(foreground::Stop);
+
+impl Stop for ProgramStop {
+    fn stopped(&self) -> bool {
+        self.0.stopped()
+    }
+
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.0.poll(cx).map_err(io::Error::other)
+    }
+}
 
 struct ProgramDiagnostics(Reporter);
 
@@ -54,7 +67,6 @@ pub(super) fn main() -> ExitCode {
 }
 fn execute() -> Result<u8, Cause> {
     use gnunet_program_host::{
-        foreground,
         getopt::Options,
         logging::Logger,
         program::{self, Defaults, Invocation, Preparation},
@@ -97,21 +109,22 @@ fn execute() -> Result<u8, Cause> {
             .build()?
             .block_on(async {
                 let stop = Rc::new(Cell::new(false));
-                let mut control =
-                    control::Control::new(early.parent, stop.clone(), reporter.clone())?;
+                let mut control = ProgramStop(foreground::Stop::new(
+                    early.parent,
+                    Rc::clone(&stop),
+                    reporter.clone(),
+                )?);
                 let diagnostics = ProgramDiagnostics(reporter.clone());
                 let bound = Bound::configured(prepared.main().config, &diagnostics)?;
-                if let std::task::Poll::Ready(result) =
-                    std::future::poll_fn(|cx| std::task::Poll::Ready(control.poll(cx))).await
+                if let Poll::Ready(result) =
+                    std::future::poll_fn(|cx| Poll::Ready(control.poll(cx))).await
                 {
                     result?;
                     return Ok(0);
                 }
                 // Finish identity setup after binds, before workers/private state.
                 identity::apply(prepared.main().config)?;
-                let actual: Arc<dyn gnunet_service_runtime::clock::RuntimeClock> =
-                    Arc::new(clock.clone());
-                let (mut context, foreground) = bound.attach(actual)?;
+                let (mut context, foreground) = bound.attach(Arc::new(clock.clone()))?;
                 foreground::run(
                     prepared,
                     &mut context,

@@ -275,12 +275,7 @@ impl<'p, 'q> Calls<'p, 'q> {
 
     fn forget_query(&mut self, query: QueryId<'_>) {
         self.resolving.remove(&query_slot(query));
-        let len = self.resolving.len();
-        if len == 0 {
-            self.resolving = HashMap::new();
-        } else if len <= self.resolving.capacity() / 4 {
-            self.resolving.shrink_to(2 * len);
-        }
+        gnunet_service_runtime::reclaim_sparse_index(&mut self.resolving, 0);
     }
 
     fn remove(&mut self, slot: PackedSlot) -> Result<(), Fault> {

@@ -187,11 +187,7 @@ impl<F: Future + Unpin> Queries<F> {
         drop(self.rows.remove_retaining_initial_capacity(slot));
         self.rows.reclaim_sparse_capacity();
         self.schedule.remove(slot, self.rows.extent());
-        let len = self.by_lookup.len();
-        let capacity = self.by_lookup.capacity();
-        if capacity > 4 && len <= capacity / 4 {
-            self.by_lookup.shrink_to(len.saturating_mul(2).max(4));
-        }
+        gnunet_service_runtime::reclaim_sparse_index(&mut self.by_lookup, 4);
     }
 
     pub(crate) fn stop(&mut self) {

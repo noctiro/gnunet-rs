@@ -2,6 +2,51 @@
 use core::task::Poll;
 use gnunet_transport_quic::{Instance, Role, frame, h3, raw, tx};
 use gnunet_types::{Error, MonoInstant};
+
+#[test]
+fn address_ports_are_unsigned_decimal_with_optional_zero_padding() -> Result<(), Error> {
+    use gnunet_transport_quic::address::Address;
+
+    for endpoint in ["quic-192.0.2.1:", "http3-[2001:db8::1]:"] {
+        for (port, expected) in [("0", 0), ("0000000000000000065535", 65535)] {
+            let address = Address::decode(format!("{endpoint}{port}").as_bytes())?;
+            assert_eq!(address.socket().port(), expected);
+        }
+        for invalid in ["", "+1", "-0", " 1", "65536", "42x", "１２"] {
+            assert_eq!(
+                Address::decode(format!("{endpoint}{invalid}").as_bytes()),
+                Err(Error::Malformed)
+            );
+        }
+    }
+    assert_eq!(
+        Address::decode(b"other-127.0.0.1:80"),
+        Err(Error::Unsupported)
+    );
+    for invalid in [
+        "quic-[::1%0]:80",
+        "http3-[fe80::1%3]:443",
+        "quic-::1:80",
+        "quic-192.0.2.1:1\0",
+        "quic-127.0.0.1:1\0x",
+        "other-\0",
+    ] {
+        assert_eq!(Address::decode(invalid.as_bytes()), Err(Error::Malformed));
+    }
+    Ok(())
+}
+
+#[test]
+fn content_length_is_canonical_and_short_buffers_are_untouched() -> Result<(), Error> {
+    let mut bytes = [0x55; 5];
+    assert_eq!(h3::decimal(65535, &mut bytes[..4]), Err(Error::Capacity));
+    assert_eq!(bytes, [0x55; 5]);
+    assert_eq!(h3::decimal(65535, &mut bytes)?, b"65535");
+    assert_eq!(h3::decimal(0, &mut bytes)?, b"0");
+    assert_eq!(&bytes, b"05535");
+    Ok(())
+}
+
 #[test]
 fn raw_frames_and_original_leases() -> Result<(), Error> {
     let original = Instance::new();

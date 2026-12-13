@@ -1,6 +1,19 @@
-use super::{RequestTarget, request_uri};
+use super::{RequestTarget, basic, request_uri};
 use crate::{Error, Proxy, ProxyKind};
 use url::Url;
+
+#[test]
+fn basic_auth_encodes_the_separator_across_block_boundaries() -> Result<(), Error> {
+    assert_eq!(&**basic(b"", b"")?, b"Basic Og==");
+    assert_eq!(&**basic(b"a", b"")?, b"Basic YTo=");
+    assert_eq!(&**basic(b"ab", b"")?, b"Basic YWI6");
+    assert_eq!(&**basic(b"abc", b"\xfb\xff")?, b"Basic YWJjOvv/");
+    assert_eq!(
+        &**basic(b"Aladdin", b"open sesame")?,
+        b"Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="
+    );
+    Ok(())
+}
 
 #[test]
 fn only_forward_proxy_receives_the_absolute_target() -> Result<(), Error> {

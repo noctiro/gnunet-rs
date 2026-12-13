@@ -300,7 +300,7 @@ impl Sources {
 /// Explicit scheduler/run bounds, separate from original task resource policies.
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
-    /// Maximum enabled entries admitted from the catalog.
+    /// Maximum enabled entries admitted from the catalog, capped at `u32::MAX` slots.
     pub max_jobs: usize,
     /// Maximum simultaneously polled task runs and their bounded buffers/WALs.
     pub max_running: usize,

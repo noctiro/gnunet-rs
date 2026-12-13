@@ -1947,6 +1947,9 @@ fn start_zone_longest_suffix_ztld_priority_and_ambiguous_mappings() -> Result<()
     let mut out = [0; 58];
     let name = format!("www.{}", a.write_ztld(&mut out)?);
     assert_eq!(select_start_zone(&name, &mappings)?.zone, a);
+    let nonzero = ZoneKey::new(ZoneKeyType::Pkey, [0xff; 32]);
+    let label = nonzero.write_ztld(&mut out)?.replace('0', "o");
+    assert_eq!(select_start_zone(&label, &mappings)?.zone, nonzero);
     let bad = "www.000G050invalid";
     assert!(
         select_start_zone(

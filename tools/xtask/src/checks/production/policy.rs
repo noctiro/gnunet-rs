@@ -113,6 +113,8 @@ pub(super) fn boundaries() -> impl Iterator<Item = ProductionBoundary> {
 }
 
 const BOUNDARIES: &[ProductionBoundary] = &[
+    ProductionBoundary::inactive("gnunet-scalarproduct", TargetScope::Combined).with_features(""),
+    ProductionBoundary::inactive("gnunet-compression", TargetScope::Combined).with_features(""),
     ProductionBoundary::new(
         "gnunet-conversation",
         &["gnunet-wire/alloc"],

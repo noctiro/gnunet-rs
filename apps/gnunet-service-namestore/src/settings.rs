@@ -1,6 +1,6 @@
 //! Official SERVICE keys plus finite resources for an independent Rust store.
 use crate::Failure;
-use gnunet_config::Configuration;
+use gnunet_config::{Configuration, usize_or};
 use gnunet_namestore_host::{database, server};
 use gnunet_service_runtime::{
     credentials::UnixAccess,
@@ -10,16 +10,10 @@ use gnunet_service_runtime::{
 use std::time::Duration;
 const LOCAL: &[u8] = b"namestore-rust";
 fn n(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(c.get_optional_number(LOCAL, key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(c.get_optional_number(LOCAL, key)?, default)?)
 }
 fn size(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(c.get_optional_size(LOCAL, key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(c.get_optional_size(LOCAL, key)?, default)?)
 }
 fn yes(c: &Configuration, key: &[u8]) -> Result<bool, Failure> {
     Ok(c.get_optional_yesno(b"namestore", key)?.unwrap_or(false))

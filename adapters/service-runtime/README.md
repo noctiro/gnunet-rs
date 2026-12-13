@@ -112,7 +112,10 @@ are charged separately.
 Exact reads stop at the current frame. `ReceiveAhead<N>` can keep up to `N`
 additional bytes inline while exposing only one frame at a time. Count only
 bytes read from the stream as native progress. The reader validates length
-before allocating; incomplete input stays with the original stream.
+before allocating; incomplete input stays with the original stream. For a
+service with its own send queue, `FramedRx::with_read_ahead` keeps the same
+staging and cursor together. `poll_read_bounded` checks the owner's current
+allocation allowance when a validated header needs more storage.
 
 | Receive operation | Ownership |
 | --- | --- |
@@ -132,6 +135,11 @@ shutdown does not establish peer delivery. Retire the stream after shutdown
 or a terminal native failure.
 
 ## Clocks and waits
+
+`service::ActivityBudget` lets IDENTITY, NAMECACHE and NAMESTORE yield once
+after eight consecutive activities. Each poll still runs at most one turn.
+A native wait or caller deadline ends the run; dropping a wait does not reset
+the service's budget.
 
 The service supplies its logical clock. A wait deadline bounds one poll loop;
 the original operation deadline bounds the work itself. `clock::Bounds`

@@ -10,7 +10,7 @@ mod tests {
     use gnunet_service_runtime::{
         clock::{RuntimeClock, SystemClock},
         connection::{Connection, ConnectionLease},
-        framing::{Accounting, Budget, Limits, ReadStep, ReceiveStorage},
+        framing::{Limits, ReadStep, ReceiveStorage},
     };
     use std::{
         future::{Future, poll_fn},
@@ -141,19 +141,7 @@ mod tests {
                         Arc::new(LoopbackResolution(Arc::new(SystemClock))),
                     )?;
                     let len = usize::from(FRAME_BYTES);
-                    let mut channel = Channel::<()>::new(
-                        source,
-                        Limits {
-                            frame_bytes: len,
-                            ordinary: Budget {
-                                frames: 1,
-                                bytes: len,
-                            },
-                            reserved: Budget::default(),
-                            accounting: Accounting::Retained,
-                            io_slice_bytes: len,
-                        },
-                    )?;
+                    let mut channel = Channel::<()>::new(source, Limits::single_frame(len, len))?;
                     assert!(
                         channel
                             .poll_connect_with_receive_storage(

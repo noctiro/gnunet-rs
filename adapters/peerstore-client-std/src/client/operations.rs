@@ -43,14 +43,7 @@ impl Indexes {
         self.work.remove(slot);
         self.work.reclaim(rows.extent());
         self.deadlines.remove(rows, slot, State::deadline);
-        let capacity = self.rids.capacity();
-        if capacity > 7 && rows.len() <= capacity / 4 {
-            let mut compact = HashMap::new();
-            if compact.try_reserve((rows.len() * 2).max(4)).is_ok() {
-                compact.extend(self.rids.drain());
-                self.rids = compact;
-            }
-        }
+        gnunet_service_runtime::reclaim_sparse_index(&mut self.rids, 4);
     }
 }
 

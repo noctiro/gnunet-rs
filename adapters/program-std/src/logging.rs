@@ -643,7 +643,7 @@ impl<'a> Logger<'a> {
             }
             if let Some(scope) = self.scope.current() {
                 line.push(b'(');
-                line.extend_from_slice(&base32(&scope));
+                gnunet_types::base32::encode_chunks(&scope, |chunk| line.extend_from_slice(chunk));
                 line.extend_from_slice(b") ");
             } else if !journal {
                 line.push(b' ');
@@ -852,21 +852,9 @@ fn c_prefix(input: &[u8]) -> &[u8] {
 /// Official Crockford byte encoding used in diagnostic IDs.
 #[must_use]
 pub fn base32(input: &[u8]) -> Vec<u8> {
-    let alphabet = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-    let mut out = Vec::new();
-    let mut bits = 0u16;
-    let mut available = 0;
-    for byte in input {
-        bits = (bits << 8) | u16::from(*byte);
-        available += 8;
-        while available >= 5 {
-            available -= 5;
-            out.push(alphabet[usize::from((bits >> available) & 31)]);
-        }
-    }
-    if available > 0 {
-        out.push(alphabet[usize::from((bits << (5 - available)) & 31)]);
-    }
+    let capacity = gnunet_types::base32::encoded_len(input.len()).unwrap_or(input.len());
+    let mut out = Vec::with_capacity(capacity);
+    gnunet_types::base32::encode_chunks(input, |chunk| out.extend_from_slice(chunk));
     out
 }
 

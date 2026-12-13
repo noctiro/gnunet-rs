@@ -88,9 +88,54 @@ pub struct Framed<Origin: Copy, Ahead = ()> {
     receive_bounds: ReadBounds,
 }
 
-struct FramedRx<Ahead> {
+/// One connection and its receive state, for owners with a separate send queue.
+pub struct FramedRx<Ahead> {
     reader: FrameReader,
     ahead: Ahead,
+}
+
+impl<const N: usize> FramedRx<ReceiveAhead<N>> {
+    /// Bind inline staging to this connection. Each read is limited by both
+    /// `N` and the checked read slice, even for frame limits smaller than `N`.
+    ///
+    /// # Errors
+    /// Returns [`Error::Capacity`] for staging outside the wire size range.
+    pub fn with_read_ahead(connection: Connection, bounds: ReadBounds) -> Result<Self, Error> {
+        Ok(Self {
+            reader: bounds.bind(connection),
+            ahead: ReceiveAhead::new(MAX_MESSAGE_SIZE)?,
+        })
+    }
+
+    /// Advance one frame with at most one native read. A staged successor waits
+    /// for release and uses the allocation allowance at its own header boundary.
+    /// Only positive native byte counts indicate new transport activity.
+    ///
+    /// # Errors
+    /// As for [`FrameReader::poll_read_bounded`]. Retire on EOF or terminal error.
+    pub fn poll_read_bounded<E: From<FrameReadError>>(
+        &mut self,
+        cx: &mut Context<'_>,
+        storage_limit: impl FnOnce() -> Result<usize, E>,
+    ) -> Poll<Result<BufferedReadStep, E>> {
+        self.ahead.poll_bounded(&mut self.reader, cx, storage_limit)
+    }
+
+    /// Inspect the current frame and heap usage without detaching the cursor.
+    #[must_use]
+    pub fn reader(&self) -> &FrameReader {
+        &self.reader
+    }
+
+    /// Wipe a completed frame, preserving any staged successor.
+    pub fn release(&mut self) -> bool {
+        self.reader.release()
+    }
+
+    /// Poll one write without disturbing the receive cursor.
+    pub fn poll_write(&mut self, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+        self.reader.poll_write(cx, bytes)
+    }
 }
 
 impl<Origin: Copy> Framed<Origin> {
@@ -199,7 +244,7 @@ impl<Origin: Copy, const N: usize> Framed<Origin, ReceiveAhead<N>> {
         let Some(rx) = self.rx.as_mut().filter(|rx| rx.reader.is_reading()) else {
             return Poll::Pending;
         };
-        match rx.ahead.poll(&mut rx.reader, cx) {
+        match rx.poll_read_bounded(cx, || Ok(usize::MAX)) {
             Poll::Pending => {
                 self.tx.trim_idle();
                 Poll::Pending

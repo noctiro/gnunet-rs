@@ -137,11 +137,7 @@ impl<R: Request> Requests<R> {
         self.ranks.truncate(self.rows.extent());
         reclaim_sparse(&mut self.ranks);
         self.rows.reclaim_sparse_capacity();
-        let len = self.rows.len();
-        let capacity = self.by_id.capacity();
-        if capacity > 7 && len <= capacity / 4 {
-            self.by_id.shrink_to((len * 2).max(4));
-        }
+        gnunet_service_runtime::reclaim_sparse_index(&mut self.by_id, 4);
         Ok(row)
     }
 

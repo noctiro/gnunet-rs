@@ -1,6 +1,22 @@
 use super::*;
 use gnunet_types::Error;
 
+#[test]
+fn crc32_preserves_the_stream_across_parts() {
+    assert_eq!(crc32_parts(&[]), 0);
+    assert_eq!(crc32_n(b"123456789"), 0xcbf4_3926);
+    for split in 0..=9 {
+        let (first, last) = b"123456789".split_at(split);
+        assert_eq!(crc32_parts(&[first, b"", last]), 0xcbf4_3926);
+    }
+    let input = core::array::from_fn::<_, 256, _>(|index| index as u8);
+    assert_eq!(crc32_n(&input), 0x2905_8c73);
+    for split in 0..=input.len() {
+        let (first, last) = input.split_at(split);
+        assert_eq!(crc32_parts(&[first, b"", last]), 0x2905_8c73);
+    }
+}
+
 pub(super) fn hex<const N: usize>(text: &str) -> Result<[u8; N], Error> {
     let (pairs, tail) = text.as_bytes().as_chunks::<2>();
     if !tail.is_empty() || pairs.len() != N {

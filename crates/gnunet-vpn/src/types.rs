@@ -289,28 +289,20 @@ pub struct Prefix {
     /// Actual configured TUN interface address excluded from leases.
     pub interface: Address,
 }
+pub(crate) fn prefix_mask(family: Family, bits: u8) -> Result<u128, Error> {
+    let shift = u32::from(bits);
+    match family {
+        Family::V4 if shift <= u32::BITS => Ok(u128::from(!u32::MAX.unbounded_shr(shift))),
+        Family::V6 if shift <= u128::BITS => Ok(!u128::MAX.unbounded_shr(shift)),
+        _ => Err(Error::InvalidInput),
+    }
+}
 impl Prefix {
     pub(crate) fn mask(self) -> Result<u128, Error> {
-        let width = if self.network.family() == Family::V4 {
-            32
-        } else {
-            128
-        };
-        if usize::from(self.bits) > width || self.interface.family() != self.network.family() {
+        if self.interface.family() != self.network.family() {
             return Err(Error::InvalidInput);
         }
-        let host = width - usize::from(self.bits);
-        let low = if host == 128 {
-            u128::MAX
-        } else {
-            (1u128 << host) - 1
-        };
-        let all = if width == 32 {
-            u128::from(u32::MAX)
-        } else {
-            u128::MAX
-        };
-        Ok(all ^ low)
+        prefix_mask(self.network.family(), self.bits)
     }
     /// Whether an address is in this validated prefix.
     pub fn contains(self, a: Address) -> Result<bool, Error> {
@@ -320,8 +312,7 @@ impl Prefix {
         Ok((number(a) & self.mask()?) == number(self.network))
     }
     pub(crate) fn validate(self) -> Result<(), Error> {
-        let mask = self.mask()?;
-        if number(self.network) & mask != number(self.network) || !self.contains(self.interface)? {
+        if !self.contains(self.interface)? {
             return Err(Error::InvalidInput);
         }
         Ok(())

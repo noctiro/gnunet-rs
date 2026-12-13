@@ -3,6 +3,7 @@
 //! Network classification and record expiry are unsigned hints. A verified
 //! certificate binds only its original native address and generation timestamp
 //! to the verifying peer; it grants no listener, resource or reachability lease.
+use base64ct::{Base64, Encoding};
 use gnunet_eddsa::{EddsaPublicKey, EddsaSignature};
 use gnunet_hash::hash512;
 use gnunet_types::Error;
@@ -15,7 +16,6 @@ pub const REGION_BYTES: usize = 80;
 pub const SUBSYSTEM: &[u8] = b"transport";
 /// Official public own-address key, without its wire NUL.
 pub const KEY: &[u8] = b"transport-peer-hello";
-const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Construct the complete immutable signed region. `native` excludes its NUL.
 pub fn signed_region(native: &[u8], generated: u64) -> Result<[u8; REGION_BYTES], Error> {
@@ -63,7 +63,8 @@ impl AddressRecord<'_> {
     pub fn encode(&self, output: &mut [u8]) -> Result<usize, Error> {
         let needed = self.encoded_len()?;
         let output = output.get_mut(..needed).ok_or(Error::Capacity)?;
-        encode_signature(self.signature.as_bytes(), &mut output[..88]);
+        Base64::encode(self.signature.as_bytes(), &mut output[..88])
+            .map_err(|_| Error::Capacity)?;
         output[88] = b';';
         let mut offset = 89;
         offset += decimal(self.generated, &mut output[offset..]);
@@ -112,21 +113,14 @@ fn check_native(native: &[u8]) -> Result<(), Error> {
     }
     Ok(())
 }
-fn digits(mut value: u64) -> usize {
-    let mut count = 1;
-    while value >= 10 {
-        value /= 10;
-        count += 1;
-    }
-    count
+fn digits(value: u64) -> usize {
+    value.checked_ilog10().unwrap_or(0) as usize + 1
 }
-fn decimal(mut value: u64, output: &mut [u8]) -> usize {
-    let count = digits(value);
-    for i in (0..count).rev() {
-        output[i] = b'0' + (value % 10) as u8;
-        value /= 10;
-    }
-    count
+fn decimal(value: u64, output: &mut [u8]) -> usize {
+    let mut buffer = itoa::Buffer::new();
+    let digits = buffer.format(value).as_bytes();
+    output[..digits.len()].copy_from_slice(digits);
+    digits.len()
 }
 fn parse_decimal(input: &[u8]) -> Result<u64, Error> {
     if input.is_empty() || input.len() > 20 || (input.len() > 1 && input[0] == b'0') {
@@ -142,54 +136,12 @@ fn parse_decimal(input: &[u8]) -> Result<u64, Error> {
             .ok_or(Error::Overflow)
     })
 }
-fn encode_signature(input: &[u8; 64], out: &mut [u8]) {
-    for (source, output) in input[..63]
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .zip(out[..84].as_chunks_mut::<4>().0.iter_mut())
-    {
-        output[0] = BASE64[usize::from(source[0] >> 2)];
-        output[1] = BASE64[usize::from((source[0] & 3) << 4 | source[1] >> 4)];
-        output[2] = BASE64[usize::from((source[1] & 15) << 2 | source[2] >> 6)];
-        output[3] = BASE64[usize::from(source[2] & 63)];
-    }
-    out[84] = BASE64[usize::from(input[63] >> 2)];
-    out[85] = BASE64[usize::from((input[63] & 3) << 4)];
-    out[86..88].copy_from_slice(b"==");
-}
-fn sextet(byte: u8) -> Result<u8, Error> {
-    BASE64
-        .iter()
-        .position(|b| *b == byte)
-        .map(|i| i as u8)
-        .ok_or(Error::Malformed)
-}
 fn decode_signature(input: &[u8]) -> Result<[u8; 64], Error> {
     if input.len() != 88 || &input[86..] != b"==" {
         return Err(Error::Malformed);
     }
     let mut out = [0; 64];
-    for (source, output) in input[..84]
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(out[..63].as_chunks_mut::<3>().0.iter_mut())
-    {
-        let a = sextet(source[0])?;
-        let b = sextet(source[1])?;
-        let c = sextet(source[2])?;
-        let d = sextet(source[3])?;
-        output[0] = a << 2 | b >> 4;
-        output[1] = b << 4 | c >> 2;
-        output[2] = c << 6 | d;
-    }
-    let a = sextet(input[84])?;
-    let b = sextet(input[85])?;
-    if b & 15 != 0 {
-        return Err(Error::Malformed);
-    }
-    out[63] = a << 2 | b >> 4;
+    Base64::decode(input, &mut out).map_err(|_| Error::Malformed)?;
     Ok(out)
 }
 

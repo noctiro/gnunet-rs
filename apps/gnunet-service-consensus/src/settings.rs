@@ -1,6 +1,6 @@
 //! Ordinary endpoint policy and explicit finite core/native resource settings.
 use crate::{Cause, Mode};
-use gnunet_config::Configuration;
+use gnunet_config::{Configuration, usize_or};
 use gnunet_consensus_host::{Limits, ServerLimits};
 use gnunet_service_runtime::{
     credentials::UnixAccess,
@@ -11,16 +11,10 @@ use gnunet_wire::official::set::{Abi, Order};
 use std::time::Duration;
 const POLICY: &[u8] = b"consensus-service-rust";
 fn number(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Cause> {
-    Ok(c.get_optional_number(POLICY, key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(c.get_optional_number(POLICY, key)?, default)?)
 }
 fn bytes(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Cause> {
-    Ok(c.get_optional_size(POLICY, key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(c.get_optional_size(POLICY, key)?, default)?)
 }
 fn time(c: &Configuration, key: &[u8], default: Duration) -> Result<Duration, Cause> {
     let us = c

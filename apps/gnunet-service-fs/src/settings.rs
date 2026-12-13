@@ -1,6 +1,6 @@
 //! Actual FS policy from existing official/Rust-owned configuration keys.
 use crate::peer;
-use gnunet_config::{Configuration, ProcessEnvironment};
+use gnunet_config::{Configuration, ProcessEnvironment, usize_or};
 use gnunet_fs::service as pure;
 use gnunet_fs_host::{
     index,
@@ -84,11 +84,10 @@ impl CadetServing {
         if !flag_default(config, b"fs-rust", b"SERVE_CADET", true)? {
             return Ok(None);
         }
-        let official_cadet_clients = config
-            .get_optional_number(b"fs", b"MAX_CADET_CLIENTS")?
-            .map(usize::try_from)
-            .transpose()?
-            .unwrap_or(128);
+        let official_cadet_clients = usize_or(
+            config.get_optional_number(b"fs", b"MAX_CADET_CLIENTS")?,
+            128,
+        )?;
         if official_cadet_clients == 0 {
             return Ok(None);
         }

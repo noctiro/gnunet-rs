@@ -883,12 +883,17 @@ See the [format readers](src/extraction/formats/) for exact layout support.
 
 | Container or carrier | Metadata |
 | --- | --- |
-| HTML and audio | HTML fields; ID3 audio tags |
+| [HTML](src/extraction/text.rs) | Title, author, description, keywords and subject, in that priority order |
+| Audio | ID3 tags |
 | JPEG, EXV, TIFF, BigTIFF, PNG, PSD/PSB and JPEG 2000 | Dimensions, comments or EXIF (including supported MakerNotes), IPTC and XMP as carried by the format |
 | Camera RAW | Camera identity, image geometry, exposure, GPS and white balance from supported native directories, notes and previews |
 | PGF, WebP, GIF and JPEG XL | Container geometry and supported EXIF, XMP or embedded profiles |
 | HEIF, AVIF and Canon CR3 | Image geometry and orientation, EXIF/XMP and supported timed metadata; samples are selected by decode time |
 | PDF | Version, page count, document information, dates and XMP, subject to document protection |
+
+HTML detection operates on bytes. Only a valid UTF-8 probe prefix contributes
+text fields. The first `meta` tag for each supported name takes precedence,
+even when it lacks a `content` attribute.
 
 IPTC text is projected into logical UTF-8, with direction and page breaks
 preserved where defined. ICC profiles are binary metadata. Nested containers,

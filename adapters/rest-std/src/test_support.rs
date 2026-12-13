@@ -121,7 +121,6 @@ impl Setup {
             idna: MissingIdna,
         })
     }
-    #[cfg(feature = "oidc")]
     pub fn directory(&self) -> &std::path::Path {
         &self.directory
     }

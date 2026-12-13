@@ -4,7 +4,7 @@ use crate::Failure;
 use gnunet_service_runtime::{
     accepted::AcceptState,
     credentials::UnixAccess,
-    framing::{Accounting, Budget, Framed, Limits as FrameLimits, ReadStep},
+    framing::{FrameReadError, FrameReader, HEADER_LEN, MAX_MESSAGE_SIZE, ReadBounds, ReadStep},
     service::{Listener, PeerAddress, ServiceOptions},
 };
 use std::{
@@ -32,15 +32,15 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             clients: 128,
-            frame_bytes: 65535,
-            io_slice_bytes: 65535,
+            frame_bytes: MAX_MESSAGE_SIZE,
+            io_slice_bytes: MAX_MESSAGE_SIZE,
             idle: Duration::from_secs(60),
             partial: Duration::from_secs(10),
         }
     }
 }
 struct Client {
-    framed: Framed<()>,
+    reader: FrameReader,
     idle: Instant,
     partial: Option<Instant>,
 }
@@ -74,7 +74,10 @@ pub enum Event {
 pub struct Server {
     clients: Vec<Client>,
     accept: AcceptState,
-    limits: Limits,
+    client_limit: usize,
+    read_bounds: ReadBounds,
+    idle: Duration,
+    partial: Duration,
     options: ServiceOptions,
     unix: UnixAccess,
     alarm: Option<Pin<Box<Sleep>>>,
@@ -84,17 +87,15 @@ pub struct Server {
 impl Server {
     /// Reserve finite metadata; bind/accept/permission work belongs to foreground.
     pub fn new(limits: Limits, options: ServiceOptions, unix: UnixAccess) -> Result<Self, Failure> {
-        if limits.clients == 0
-            || !(4..=65535).contains(&limits.frame_bytes)
-            || limits.io_slice_bytes == 0
-            || limits.idle.is_zero()
-            || limits.partial.is_zero()
-        {
-            return Err("invalid empty zonemaster SERVICE limits".into());
+        const INVALID_LIMITS: &str = "invalid empty zonemaster SERVICE limits";
+        if limits.clients == 0 || limits.idle.is_zero() || limits.partial.is_zero() {
+            return Err(INVALID_LIMITS.into());
         }
-        for d in [limits.idle, limits.partial] {
+        let read_bounds = ReadBounds::new(HEADER_LEN..=limits.frame_bytes, limits.io_slice_bytes)
+            .map_err(|_| INVALID_LIMITS)?;
+        for duration in [limits.idle, limits.partial] {
             Instant::now()
-                .checked_add(d)
+                .checked_add(duration)
                 .ok_or("SERVICE native deadline overflow")?;
         }
         let mut clients = Vec::new();
@@ -104,7 +105,10 @@ impl Server {
         Ok(Self {
             clients,
             accept: Default::default(),
-            limits,
+            client_limit: limits.clients,
+            read_bounds,
+            idle: limits.idle,
+            partial: limits.partial,
             options,
             unix,
             alarm: None,
@@ -112,10 +116,8 @@ impl Server {
             stopped: false,
         })
     }
-    fn remove(&mut self, i: usize) {
-        let mut client = self.clients.remove(i);
-        client.framed.retire();
-        drop(client);
+    fn remove(&mut self, index: usize) {
+        self.clients.remove(index);
         self.accept.client_closed();
     }
     /// Check/register only original native client bounds; no clock/IO/decode.
@@ -161,36 +163,34 @@ impl Server {
         if self.stopped {
             return Poll::Pending;
         }
-        for i in 0..self.clients.len() {
-            let result = self.clients[i].framed.poll_read(cx);
-            match result {
+        for (index, client) in self.clients.iter_mut().enumerate() {
+            match client.reader.poll_read(cx) {
+                Poll::Ready(Err(FrameReadError::Io(error)))
+                    if error.kind() == std::io::ErrorKind::Interrupted =>
+                {
+                    cx.waker().wake_by_ref();
+                }
                 Poll::Ready(Err(_)) | Poll::Ready(Ok(ReadStep::Eof)) => {
-                    self.remove(i);
+                    self.remove(index);
                     return Poll::Ready(Ok(Event::Closed));
                 }
                 Poll::Ready(Ok(ReadStep::Progress { complete, bytes: _ })) => {
-                    let c = &mut self.clients[i];
                     if complete {
-                        let bytes = c.framed.frame().ok_or(gnunet_types::Error::NotReady)?;
-                        if gnunet_wire::official::Frame::decode(bytes).is_err() {
-                            self.remove(i);
-                            return Poll::Ready(Ok(Event::Closed));
-                        }
                         if !self.options.tolerant {
-                            self.remove(i);
+                            self.remove(index);
                             return Poll::Ready(Ok(Event::Closed));
                         }
-                        c.framed.release_frame();
-                        c.partial = None;
-                        c.idle = Instant::now()
-                            .checked_add(self.limits.idle)
+                        client.reader.release();
+                        client.partial = None;
+                        client.idle = Instant::now()
+                            .checked_add(self.idle)
                             .ok_or(gnunet_types::Error::Overflow)?;
-                    } else if c.partial.is_none() {
-                        c.partial = Some(
+                    } else if client.partial.is_none() {
+                        client.partial = Some(
                             Instant::now()
-                                .checked_add(self.limits.partial)
+                                .checked_add(self.partial)
                                 .ok_or(gnunet_types::Error::Overflow)?
-                                .min(c.idle),
+                                .min(client.idle),
                         );
                     }
                     return Poll::Ready(Ok(Event::Activity));
@@ -198,7 +198,7 @@ impl Server {
                 Poll::Pending => {}
             }
         }
-        if self.clients.len() < self.limits.clients && self.accept.ready() {
+        if self.clients.len() < self.client_limit && self.accept.ready() {
             for offset in 0..listeners.len() {
                 let index = (self.cursor + offset) % listeners.len();
                 match listeners[index].poll_canonical_connection(cx) {
@@ -227,28 +227,10 @@ impl Server {
                             return Poll::Ready(Ok(Event::Rejected { diagnostics }));
                         }
                         let (connection, _, diagnostics) = accepted.into_parts();
-                        let framed = match Framed::new(
-                            connection,
-                            FrameLimits {
-                                frame_bytes: self.limits.frame_bytes,
-                                ordinary: Budget::default(),
-                                reserved: Budget::default(),
-                                accounting: Accounting::Retained,
-                                io_slice_bytes: self.limits.io_slice_bytes,
-                            },
-                        ) {
-                            Ok(framed) => framed,
-                            Err(error) => {
-                                return Poll::Ready(Ok(Event::Admission {
-                                    error: error.into(),
-                                    diagnostics,
-                                }));
-                            }
-                        };
                         self.clients.push(Client {
-                            framed,
+                            reader: self.read_bounds.bind(connection),
                             idle: Instant::now()
-                                .checked_add(self.limits.idle)
+                                .checked_add(self.idle)
                                 .ok_or(gnunet_types::Error::Overflow)?,
                             partial: None,
                         });

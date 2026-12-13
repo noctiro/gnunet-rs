@@ -20,7 +20,7 @@ use gnunet_resources::{PackedSlot, PackedSlots};
 use gnunet_service_runtime::{
     accepted::{AcceptState, SocketEvent},
     clock::RuntimeClock,
-    framing::{Accounting, Budget, Framed, Limits as FrameLimits, ReadStep},
+    framing::{Framed, Limits as FrameLimits, ReadStep},
     readiness::ReadySlots,
     service::{Listener, PeerAddress, ServiceOptions, ShutdownMode},
 };
@@ -136,16 +136,7 @@ impl Limits {
         Ok(())
     }
     fn framing(self) -> FrameLimits {
-        FrameLimits {
-            frame_bytes: MAX_MESSAGE_SIZE,
-            ordinary: Budget {
-                frames: 1,
-                bytes: MAX_MESSAGE_SIZE,
-            },
-            reserved: Budget::default(),
-            accounting: Accounting::Retained,
-            io_slice_bytes: self.io_slice_bytes,
-        }
+        FrameLimits::single_frame(MAX_MESSAGE_SIZE, self.io_slice_bytes)
     }
 }
 /// Actual local service observations. Session numbers are diagnostics only;

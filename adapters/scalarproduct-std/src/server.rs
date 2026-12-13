@@ -4,7 +4,7 @@ use crate::{Error, Event, Limits, Profile, Progress, Report, Role, SessionReport
 use gnunet_service_runtime::{
     accepted::{AcceptState, AcceptedConnection, SocketEvent},
     credentials::UnixAccess,
-    framing::{Accounting, Budget, Framed, Limits as FrameLimits},
+    framing::{Framed, Limits as FrameLimits},
     service::{Listener, PeerAddress, ServiceOptions, ShutdownMode},
 };
 use gnunet_types::Error as Fault;
@@ -186,16 +186,7 @@ impl Server {
         let sources = self.sources.duplicate()?;
         let io = Framed::new(
             connection,
-            FrameLimits {
-                frame_bytes: self.limits.frame_bytes,
-                ordinary: Budget {
-                    frames: 1,
-                    bytes: self.limits.frame_bytes,
-                },
-                reserved: Budget::default(),
-                accounting: Accounting::Retained,
-                io_slice_bytes: self.limits.io_slice_bytes,
-            },
+            FrameLimits::single_frame(self.limits.frame_bytes, self.limits.io_slice_bytes),
         )?;
         let control = Rc::new(Control::new());
         let future = Box::pin(crate::run::session(

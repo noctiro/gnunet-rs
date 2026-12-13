@@ -1,8 +1,8 @@
 //! Original proxy owners and shared Resolver, retained through actual retirement.
-use crate::{Cause, control::Control, settings::Settings};
+use crate::{Cause, settings::Settings};
 use gnunet_client_host::{EndpointSource, LiveConfiguration};
 use gnunet_gns_proxy_host as proxy;
-use gnunet_program_host::reporting::Reporter;
+use gnunet_program_host::{foreground::Stop as Control, reporting::Reporter};
 use gnunet_resolver_broker::{BrokerError, Context as Broker, Driver, DriverEvent};
 use gnunet_service_runtime::clock::RuntimeClock;
 use gnunet_service_startup::ParentControl;
@@ -238,7 +238,8 @@ async fn drive(
                     turn.host = Some(Ok(observation));
                     return Poll::Ready(turn);
                 }
-                if !closing && let Poll::Ready(result) = control.poll(cx) {
+                if !closing && let Poll::Ready(result) = control.poll(cx).map_err(io::Error::other)
+                {
                     turn.signal = Some(result);
                     return Poll::Ready(turn);
                 }
@@ -315,7 +316,9 @@ pub(super) async fn run(inputs: Inputs) -> Result<Report, Cause> {
     let mut startup = None;
     let outcome = async {
         let mut original_control = Control::new(parent, stop, reporter.clone())?;
-        if let Poll::Ready(result) = poll_fn(|cx| Poll::Ready(original_control.poll(cx))).await {
+        if let Poll::Ready(result) =
+            poll_fn(|cx| Poll::Ready(original_control.poll(cx).map_err(io::Error::other))).await
+        {
             report.stopped = true;
             result?;
             return Ok::<(), Cause>(());
@@ -329,7 +332,9 @@ pub(super) async fn run(inputs: Inputs) -> Result<Report, Cause> {
         let guard = budget.tls_guard();
         let authority =
             proxy::tls::Authority::load(&settings.authority, 64, Duration::from_secs(300), &guard)?;
-        if let Poll::Ready(result) = poll_fn(|cx| Poll::Ready(original_control.poll(cx))).await {
+        if let Poll::Ready(result) =
+            poll_fn(|cx| Poll::Ready(original_control.poll(cx).map_err(io::Error::other))).await
+        {
             startup_stop.request();
             report.stopped = true;
             result?;
@@ -340,7 +345,9 @@ pub(super) async fn run(inputs: Inputs) -> Result<Report, Cause> {
             None => proxy::tls::TrustRoots::mozilla(&guard)?,
         };
         budget.check()?;
-        if let Poll::Ready(result) = poll_fn(|cx| Poll::Ready(original_control.poll(cx))).await {
+        if let Poll::Ready(result) =
+            poll_fn(|cx| Poll::Ready(original_control.poll(cx).map_err(io::Error::other))).await
+        {
             startup_stop.request();
             report.stopped = true;
             result?;

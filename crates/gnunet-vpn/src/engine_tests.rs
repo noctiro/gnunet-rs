@@ -1,6 +1,47 @@
 use super::*;
 use gnunet_types::{AbsoluteTime, Error, MonoInstant};
 use gnunet_wire::ip as packet;
+
+#[test]
+fn lease_and_discovery_masks_cover_every_prefix_length() -> Result<(), Error> {
+    use crate::discovery::policy::{Ports, Rule};
+
+    for (network, width) in [(Address::V4([0; 4]), 32), (Address::V6([0; 16]), 128)] {
+        for bits in 0..=width {
+            let prefix = Prefix {
+                network,
+                bits,
+                interface: network,
+            };
+            let rule = Rule::prefix(network, bits, Ports::Any)?;
+            for bit in 0..width {
+                let probe = address(network.family(), 1u128 << (width - bit - 1));
+                assert_eq!(prefix.contains(probe)?, bit >= bits);
+                assert_eq!(rule.contains(probe, 80)?, bit >= bits);
+            }
+        }
+        let invalid = Prefix {
+            network,
+            bits: width + 1,
+            interface: network,
+        };
+        assert_eq!(invalid.validate(), Err(Error::InvalidInput));
+        assert_eq!(
+            Rule::prefix(network, width + 1, Ports::Any),
+            Err(Error::InvalidInput)
+        );
+    }
+    let host = Address::V4([192, 0, 2, 1]);
+    let prefix = Prefix {
+        network: host,
+        bits: 24,
+        interface: host,
+    };
+    assert_eq!(prefix.validate(), Err(Error::InvalidInput));
+    assert_eq!(Rule::prefix(host, 24, Ports::Any)?.network, host);
+    Ok(())
+}
+
 fn settled<'id>(engine: &mut Engine<'id, '_, '_>, effect: Effect<'id>) -> Result<(), Error> {
     engine.queued(effect)?;
     engine.exposed(effect)?;

@@ -9,13 +9,12 @@ type Failure = Box<dyn Error>;
 mod authorization;
 mod early;
 mod foreground;
-mod lifecycle;
 mod settings;
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            if error.is::<lifecycle::Reported>() {
+            if error.is::<gnunet_program_host::reporting::Reported>() {
                 return ExitCode::FAILURE;
             }
             let _actual = writeln!(io::stderr().lock(), "gnunet-rest-server: {error}");
@@ -172,5 +171,5 @@ fn finish(
     };
     result
         .map(|_| ())
-        .map_err(|error| Box::new(lifecycle::Reported(error)) as Failure)
+        .map_err(gnunet_program_host::reporting::Reported::boxed)
 }

@@ -122,10 +122,11 @@ foreground = [
     "gnunet-program-host/resolver-broker",
 ]
 
-cadet = ["command", "dep:gnunet", "gnunet/official-cadet-client"]
-did = ["configured-client", "dep:gnunet-native", "dep:zeroize", "gnunet/official-did-client", "tokio/signal"]
+cadet = ["command", "base16ct/alloc", "dep:gnunet", "gnunet/official-cadet-client"]
+did = ["configured-client", "base16ct/alloc", "dep:gnunet-native", "dep:zeroize", "gnunet/official-did-client", "tokio/signal"]
 fs = [
     "configured-client",
+    "base16ct/alloc",
     "dep:gnunet-crypto",
     "dep:gnunet-native",
     "dep:zeroize",
@@ -141,6 +142,7 @@ fs = [
 ]
 identity = [
     "configured-client",
+    "base16ct/alloc",
     "dep:gnunet-native",
     "dep:zeroize",
     "gnunet-service-runtime/signals",
@@ -150,6 +152,7 @@ identity = [
 ]
 namestore = [
     "configured-client",
+    "base16ct/alloc",
     "dep:gnunet-native",
     "dep:zeroize",
     "gnunet-service-runtime/signals",
@@ -160,9 +163,16 @@ namestore = [
     "gnunet/official-namestore-client",
     "tokio/signal",
 ]
-peerstore = ["command", "gnunet/official-peerstore-client", "tokio/signal"]
+peerstore = [
+    "command",
+    "base16ct/alloc",
+    "dep:gnunet-native",
+    "gnunet/official-peerstore-client",
+    "tokio/signal",
+]
 reclaim = [
     "configured-client",
+    "base16ct/alloc",
     "dep:zeroize",
     "gnunet/gnsrecord",
     "gnunet/official-identity-client",
@@ -172,6 +182,7 @@ reclaim = [
 ]
 regex = [
     "configured-client",
+    "base16ct/alloc",
     "dep:gnunet-hash",
     "gnunet-service-runtime/signals",
     "gnunet/gnsrecord",
@@ -192,10 +203,11 @@ revocation = [
     "tokio/sync",
 ]
 statistics = ["foreground", "dep:gnunet-client", "dep:gnunet-statistics-host"]
-transport = ["foreground", "gnunet/official-transport-observation"]
-vpn = ["configured-client", "gnunet/official-vpn-client", "gnunet/vpn", "tokio/signal"]
+transport = ["foreground", "dep:base16ct", "gnunet/official-transport-observation"]
+vpn = ["configured-client", "dep:base16ct", "gnunet/official-vpn-client", "gnunet/vpn", "tokio/signal"]
 
 [dependencies]
+base16ct = { workspace = true, optional = true }
 gnunet = { path = "../../crates/gnunet", default-features = false, optional = true }
 gnunet-crypto = { workspace = true, features = ["zone-keys"], optional = true }
 gnunet-hash = { workspace = true, optional = true }
@@ -221,6 +233,9 @@ gnunet-types = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true, features = ["poll", "fs"], optional = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+nix = { workspace = true, features = ["fs"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 socket2.workspace = true

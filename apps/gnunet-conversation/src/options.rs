@@ -116,7 +116,6 @@ pub(super) struct Settings {
     pub launcher: PathBuf,
     pub native: gnunet_conversation_client_host::Limits,
     pub identity: gnunet_identity_client_host::Limits,
-    pub resolver: gnunet_resolver_broker::Limits,
 }
 impl Settings {
     pub fn read(c: &Configuration) -> Result<Self, Failure> {
@@ -183,7 +182,6 @@ impl Settings {
             launcher: paths.program((b"HELPER_LAUNCHER", "gnunet-arm-spawn-helper"))?,
             native,
             identity,
-            resolver: Default::default(),
         })
     }
 }

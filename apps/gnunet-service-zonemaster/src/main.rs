@@ -13,7 +13,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            if e.downcast_ref::<Reported>().is_some() {
+            if e.is::<gnunet_program_host::reporting::Reported>() {
                 return ExitCode::FAILURE;
             }
             diagnostic(format_args!("gnunet-service-zonemaster: {e}"));
@@ -101,27 +101,7 @@ fn run() -> Result<(), Failure> {
             reports.message(gnunet_program_host::policy::Level::INFO, "zonemaster.stopped", format_args!("ZONEMASTER stopped: {} original public notices, {} local submission notices; no remote-storage acknowledgement", report.publications.len(), local_written));
         })
     })();
-    if let Err(error) = &result {
-        reports.message(
-            gnunet_program_host::policy::Level::ERROR,
-            "zonemaster.failure",
-            format_args!("gnunet-service-zonemaster: {error}"),
-        );
-    }
-    gnunet_program_host::service::retain_diagnostic(result, reports.take_error())
-        .map_err(|error| Box::new(Reported(error)) as Failure)
-}
-#[derive(Debug)]
-struct Reported(Failure);
-impl std::fmt::Display for Reported {
-    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(out)
-    }
-}
-impl Error for Reported {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(self.0.as_ref())
-    }
+    reports.finish_service("zonemaster.failure", "gnunet-service-zonemaster", result)
 }
 #[cfg(windows)]
 #[expect(

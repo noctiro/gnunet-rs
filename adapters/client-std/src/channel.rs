@@ -105,6 +105,18 @@ impl<Origin: Copy> Channel<Origin> {
             closed: false,
         })
     }
+    /// Clone the clock selected at construction without acquiring a new subscription.
+    #[must_use]
+    pub fn clock(&self) -> Arc<dyn RuntimeClock> {
+        Arc::clone(&self.clock)
+    }
+
+    /// Whether this channel has been permanently closed rather than detached for retry.
+    #[must_use]
+    pub const fn is_closed(&self) -> bool {
+        self.closed
+    }
+
     /// Borrow only the current physical framing owner.
     #[must_use]
     pub fn framing(&self) -> Option<&Framed<Origin>> {
@@ -115,10 +127,15 @@ impl<Origin: Copy> Channel<Origin> {
         self.framed.as_mut()
     }
     /// Close the original native attempt/MQ before the domain retires its epoch.
-    /// Clock-port refusal remains explicit and is not silently cleared.
+    /// Drop the timer but retain the selected delay and any explicit port refusal.
     pub fn detach(&mut self) {
-        drop(self.attempt.take());
+        self.detach_preserving_retry();
         self.timer = None;
+    }
+    /// Retire native I/O without restarting the original retry timer. A suspended
+    /// source can resume against the same target or retained port refusal.
+    pub fn detach_preserving_retry(&mut self) {
+        drop(self.attempt.take());
         if let Some(mut framed) = self.framed.take() {
             framed.retire();
         }
@@ -126,8 +143,8 @@ impl<Origin: Copy> Channel<Origin> {
         self.round = 0;
         self.wait = None;
     }
-    /// Select a bounded retry after an actual domain/native loss. It creates
-    /// no timer until the next explicit connection poll.
+    /// Select a bounded retry after an actual domain/native loss. The next
+    /// connection poll acquires the timer unless explicitly reserved earlier.
     pub fn schedule_retry(&mut self) -> Result<Duration, Error> {
         if self.closed {
             return Err(ProtocolError::Closed.into());
@@ -140,6 +157,22 @@ impl<Origin: Copy> Channel<Origin> {
         };
         self.delay = Some(delay);
         Ok(delay)
+    }
+    /// Start a selected retry at the failure rather than the next connection poll.
+    /// Repeated calls never renew the timer. A refusal remains observable on the
+    /// next clock or connection poll without replacing the original loss event.
+    pub fn reserve_retry_timer(&mut self) {
+        if let Some(delay) = self.delay
+            && self.timer.is_none()
+            && self.port_error.is_none()
+        {
+            match self.source.timer(delay) {
+                Ok(timer) => self.timer = Some(timer),
+                Err(error) => {
+                    self.refuse(error);
+                }
+            }
+        }
     }
     /// Reset only the exponent used for a future reconnect after an actual
     /// source-matching successful observation. Existing retry delay/timer,
@@ -203,21 +236,14 @@ impl<Origin: Copy> Channel<Origin> {
         if self.framed.is_some() {
             return Poll::Ready(Err(ProtocolError::NotReady.into()));
         }
+        self.reserve_retry_timer();
         if let Some(error) = &self.port_error {
             return Poll::Ready(Err(Error::Io(error.to_io())));
-        }
-        if let Some(delay) = self.delay
-            && self.timer.is_none()
-        {
-            match self.source.timer(delay) {
-                Ok(timer) => self.timer = Some(timer),
-                Err(error) => return self.refuse(error),
-            }
         }
         if let Some(timer) = &mut self.timer {
             match timer.as_mut().poll(cx) {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => return self.refuse(error),
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(self.refuse(error))),
                 Poll::Ready(Ok(())) => {
                     self.timer = None;
                     self.delay = None;
@@ -250,7 +276,7 @@ impl<Origin: Copy> Channel<Origin> {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(error)) => {
                 if PortError::from_io(&error).is_some() {
-                    return self.refuse(error);
+                    return Poll::Ready(Err(self.refuse(error)));
                 }
                 drop(self.attempt.take());
                 let retry_after = self.schedule_retry()?;
@@ -268,10 +294,10 @@ impl<Origin: Copy> Channel<Origin> {
             }
         }
     }
-    fn refuse<T>(&mut self, error: io::Error) -> Poll<Result<T, Error>> {
+    fn refuse(&mut self, error: io::Error) -> Error {
         let error = PortError::mark(error);
         self.port_error = PortError::from_io(&error).cloned();
-        Poll::Ready(Err(Error::Io(error)))
+        Error::Io(error)
     }
     /// Drop only the original unattached connector. Existing stream cursors,
     /// retry targets and explicit port refusals remain unchanged. The caller's

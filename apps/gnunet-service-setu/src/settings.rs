@@ -1,6 +1,6 @@
 //! Standalone dependency policy for CADET endpoint discovery.
 
-use gnunet_config::Configuration;
+use gnunet_config::{Configuration, usize_or};
 use gnunet_setu_host::startup;
 use std::error::Error;
 
@@ -14,17 +14,15 @@ impl Settings {
         let service = startup::Settings::read(config)?;
         let default = gnunet_resolver_broker::Limits::default();
         let size = |key: &[u8], fallback| -> Result<usize, Box<dyn Error>> {
-            Ok(config
-                .get_optional_size(b"setu-rust", key)?
-                .map(usize::try_from)
-                .transpose()?
-                .unwrap_or(fallback))
+            Ok(usize_or(
+                config.get_optional_size(b"setu-rust", key)?,
+                fallback,
+            )?)
         };
-        let max_queued_frames = config
-            .get_optional_number(b"setu-rust", b"RESOLVER_OUTPUT_FRAMES")?
-            .map(usize::try_from)
-            .transpose()?
-            .unwrap_or(default.max_queued_frames);
+        let max_queued_frames = usize_or(
+            config.get_optional_number(b"setu-rust", b"RESOLVER_OUTPUT_FRAMES")?,
+            default.max_queued_frames,
+        )?;
         Ok(Self {
             service,
             resolver: gnunet_resolver_broker::Limits {

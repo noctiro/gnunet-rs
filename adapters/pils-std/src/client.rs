@@ -27,7 +27,7 @@ pub use gnunet_pils::{
 pub use gnunet_service_runtime::clock;
 use gnunet_service_runtime::{
     clock::{ClockSample, ClockSubscription, RuntimeClock},
-    framing::{Accounting, Budget, Class, Framed, Limits as FrameLimits, ReadStep, WriteProgress},
+    framing::{Class, Framed, Limits as FrameLimits, ReadStep, WriteProgress},
 };
 use gnunet_types::Error as ProtocolError;
 use gnunet_wire::official::{AbsoluteTime, pils::feed_request_len};
@@ -727,16 +727,10 @@ impl<'a, const O: usize> Client<'a, O> {
                     }
                     Poll::Ready(Ok(connection)) => {
                         self.connecting = None;
-                        let limits = FrameLimits {
-                            frame_bytes: self.limits.frame_bytes,
-                            ordinary: Budget {
-                                frames: 1,
-                                bytes: self.limits.frame_bytes,
-                            },
-                            reserved: Budget::default(),
-                            accounting: Accounting::Retained,
-                            io_slice_bytes: self.limits.io_slice_bytes,
-                        };
+                        let limits = FrameLimits::single_frame(
+                            self.limits.frame_bytes,
+                            self.limits.io_slice_bytes,
+                        );
                         match Framed::new(connection, limits) {
                             Ok(framed) => {
                                 self.framed = Some(framed);

@@ -19,28 +19,263 @@ type Core = Statistics<8, 64, 4, 8, 16>;
 type Completion<T> = Result<(Report, T, Vec<SessionClosed>), IpcError>;
 type Running<T> = (PathBuf, UnixStream, tokio::task::JoinHandle<Completion<T>>);
 fn bounded_state(core: &mut Core) -> Result<State<'_, 8, 64, 4, 8, 16>, IpcError> {
-    let limits = limits();
-    let sessions: Vec<Option<Session>> = std::iter::repeat_with(|| None).take(4).collect();
-    let baseline = core.external_retained_bytes();
-    let external = sessions
-        .capacity()
-        .checked_mul(core::mem::size_of::<Option<Session>>())
-        .and_then(|bytes| baseline.checked_add(bytes))
-        .ok_or(Error::Overflow)?;
-    core.set_external_retained_bytes(external)?;
-    Ok(State {
-        core,
-        sessions,
-        limits,
-        cursor: 0,
-        report: Report::default(),
-        accepting: AcceptState::default(),
-        tolerant: false,
-        unix_access: UnixAccess::default(),
-        external,
-        baseline,
+    State::new(core, limits(), false, UnixAccess::default())
+}
+
+#[test]
+fn rejected_core_admission_releases_the_original_wake_registration() -> Result<(), IpcError> {
+    use gnunet_statistics::AllocatedStatistics;
+
+    let mut profile = Core::new().limits();
+    let baseline = 17;
+    profile.max_retained_bytes = size_of::<AllocatedStatistics>()
+        + baseline
+        + size_of::<Option<Session>>()
+        + size_of::<slot_heap::Cell>()
+        + ReadySlots::storage_commitment_bytes(1)?;
+    let mut core = AllocatedStatistics::with_limits(profile)?;
+    core.set_external_retained_bytes(baseline)?;
+    let mut state = State::new(&mut core, limits(), false, UnixAccess::default())?;
+    let slot = state.session_slot()?;
+    let original = state.external;
+    for _ in 0..2 {
+        assert!(matches!(
+            state.connect(slot),
+            Err(IpcError::Protocol(Error::Capacity))
+        ));
+        assert_eq!(state.core.client_count(), 0);
+        assert!(!state.ready.is_pending());
+        assert_eq!(state.core.external_retained_bytes(), original);
+    }
+    drop(state);
+    assert_eq!(core.external_retained_bytes(), baseline);
+    Ok(())
+}
+
+#[test]
+fn burst_releases_idle_index_and_session_capacity_without_moving_live_sources()
+-> Result<(), Box<dyn std::error::Error>> {
+    runtime()?.block_on(async {
+        for timeout in [Duration::MAX, Duration::from_secs(60)] {
+            let mut core = Statistics::<0, 0, 32, 0, 0>::new();
+            let mut state = State::new(
+                &mut core,
+                Limits {
+                    max_connections: 32,
+                    idle_timeout: timeout,
+                    ..limits()
+                },
+                false,
+                UnixAccess::default(),
+            )?;
+            let mut peers = Vec::new();
+            for _ in 0..32 {
+                let (peer, stream) = UnixStream::pair()?;
+                peers.push(peer);
+                state.accept(
+                    Connection::from_unix(stream),
+                    PeerAddress::Unix,
+                    &AccessPolicy::default(),
+                    &mut |_| {},
+                )?;
+            }
+            let peak = state.slot_bytes();
+            assert_eq!(state.idle_ranks.capacity() == 0, timeout == Duration::MAX);
+            let survivor = state.sessions[2].as_ref().ok_or(Error::Stale)?.client;
+            let original = state.sessions[1].as_ref().ok_or(Error::Stale)?.client;
+            state.close(1, CloseReason::Shutdown, &mut |_| {})?;
+            for index in 3..32 {
+                state.close(index, CloseReason::Shutdown, &mut |_| {})?;
+            }
+            assert!(state.slot_bytes() < peak / 2);
+            assert_eq!(
+                state.external,
+                state.slot_bytes() + state.ready.retained_bytes()?
+            );
+            assert_eq!(state.core.external_retained_bytes(), state.external);
+            let (_peer, stream) = UnixStream::pair()?;
+            state.accept(
+                Connection::from_unix(stream),
+                PeerAddress::Unix,
+                &AccessPolicy::default(),
+                &mut |_| {},
+            )?;
+            assert_eq!(state.session_for(survivor)?, 2);
+            assert_eq!(state.session_for(original), Err(Error::StaleGeneration));
+            let replacement = state.sessions[1].as_ref().ok_or(Error::Stale)?.client;
+            assert_eq!(
+                replacement.resource_id().index,
+                original.resource_id().index
+            );
+            assert_ne!(replacement, original);
+            state.close_all(&mut |_| {})?;
+            assert_eq!(state.next_idle(), None);
+            assert!(state.sessions.is_empty());
+            assert_eq!(state.report.closed, 33);
+            assert_eq!(
+                state.external,
+                state.slot_bytes() + ReadySlots::storage_commitment_bytes(0)?
+            );
+        }
+        Ok(())
     })
 }
+
+#[test]
+fn staged_input_does_not_renew_idle_time_or_survive_slot_reuse()
+-> Result<(), Box<dyn std::error::Error>> {
+    runtime()?.block_on(async {
+        let mut core = Core::new();
+        let mut state = bounded_state(&mut core)?;
+        let mut peers = Vec::new();
+        for _ in 0..2 {
+            let (peer, stream) = UnixStream::pair()?;
+            peers.push(peer);
+            state.accept(
+                Connection::from_unix(stream),
+                PeerAddress::Unix,
+                &AccessPolicy::default(),
+                &mut |_| {},
+            )?;
+        }
+        assert_eq!(state.next_idle().map(|entry| entry.1), Some(0));
+        let watch = b"\0\x08\0\xacs\0a\0";
+        peers[0].write_all(&watch.repeat(3)).await?;
+        assert!(matches!(
+            poll_fn(|cx| state.poll_session(0, cx)).await,
+            Ok(true)
+        ));
+        state.dispatch(0)?;
+        assert_eq!(state.next_idle().map(|entry| entry.1), Some(1));
+        let deadline = state.sessions[0].as_ref().ok_or(Error::Stale)?.deadline;
+        assert!(matches!(
+            poll_fn(|cx| state.poll_session(0, cx)).await,
+            Ok(true)
+        ));
+        state.dispatch(0)?;
+        assert_eq!(
+            state.sessions[0].as_ref().ok_or(Error::Stale)?.deadline,
+            deadline
+        );
+        state.close(1, CloseReason::Shutdown, &mut |_| {})?;
+        assert_eq!(state.next_idle(), deadline.map(|at| (at, 0)));
+        state.close(0, CloseReason::Shutdown, &mut |_| {})?;
+        assert_eq!(state.next_idle(), None);
+        let (_peer, stream) = UnixStream::pair()?;
+        state.accept(
+            Connection::from_unix(stream),
+            PeerAddress::Unix,
+            &AccessPolicy::default(),
+            &mut |_| {},
+        )?;
+        let mut context = Context::from_waker(std::task::Waker::noop());
+        assert!(state.poll_session(0, &mut context).is_pending());
+        assert_eq!(state.next_idle().map(|entry| entry.1), Some(0));
+        assert_eq!(state.report.requests, 2);
+        Ok(())
+    })
+}
+
+#[test]
+fn parked_watch_uses_the_live_generation_even_when_host_slots_differ()
+-> Result<(), Box<dyn std::error::Error>> {
+    runtime()?.block_on(async {
+        let mut core = Core::new();
+        let mut state = bounded_state(&mut core)?;
+        let occupied = state.core.connect()?;
+        let (mut watcher, stream) = UnixStream::pair()?;
+        state.accept(
+            Connection::from_unix(stream),
+            PeerAddress::Unix,
+            &AccessPolicy::default(),
+            &mut |_| {},
+        )?;
+        state.core.disconnect(occupied)?;
+        let (_setter, stream) = UnixStream::pair()?;
+        state.accept(
+            Connection::from_unix(stream),
+            PeerAddress::Unix,
+            &AccessPolicy::default(),
+            &mut |_| {},
+        )?;
+        let receiver = state.sessions[0].as_ref().ok_or(Error::Stale)?.client;
+        let sender = state.sessions[1].as_ref().ok_or(Error::Stale)?.client;
+        assert_eq!(state.session_for(occupied), Err(Error::StaleGeneration));
+        assert_eq!(state.session_for(receiver)?, 0);
+        assert_eq!(state.session_for(sender)?, 1);
+        let selector = Selector {
+            subsystem: b"s",
+            name: b"n",
+        };
+        state.core.watch(receiver, selector)?;
+        let mut context = Context::from_waker(std::task::Waker::noop());
+        assert!(state.poll(&[], &mut context, false).is_pending());
+        assert!(!state.ready.is_pending());
+        state.core.set(
+            sender,
+            Set {
+                selector,
+                flags: 0,
+                value: 42,
+            },
+        )?;
+        state.notifications(&mut |_| {})?;
+        let event = tokio::time::timeout(
+            Duration::from_secs(2),
+            poll_fn(|cx| state.poll(&[], cx, false)),
+        )
+        .await?;
+        assert!(matches!(event, Event::Activity));
+        let mut expected = [0; Notification::ENCODED_LEN];
+        Notification {
+            client: receiver,
+            wid: 0,
+            value: 42,
+            persistent: false,
+        }
+        .encode(&mut expected)?;
+        assert_eq!(
+            read::<{ Notification::ENCODED_LEN }>(&mut watcher).await?,
+            expected
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn final_value_and_end_share_a_write_only_when_both_fit() -> Result<(), Box<dyn std::error::Error>>
+{
+    runtime()?.block_on(async {
+        let mut core = Core::new();
+        let mut state = bounded_state(&mut core)?;
+        let (_peer, stream) = UnixStream::pair()?;
+        state.accept(Connection::from_unix(stream), PeerAddress::Unix, &AccessPolicy::default(), &mut |_| {})?;
+        let client = state.sessions[0].as_ref().ok_or(Error::Stale)?.client;
+        let selector = Selector { subsystem: b"s", name: b"n" };
+        let update = Set { selector, flags: 0, value: 7 };
+        state.core.set(client, update)?;
+        let size = update.encoded_len()?;
+        state.limits.max_frame_bytes = size;
+        for extra in [HEADER_LEN, 0] {
+            state.limits.max_pending_bytes = size + extra;
+            let get = state.core.snapshot_with_frame_limit(client, selector, size)?;
+            state.sessions[0].as_mut().ok_or(Error::Stale)?.get = Some(get);
+            state.outbound(0)?;
+            let session = state.sessions[0].as_mut().ok_or(Error::Stale)?;
+            assert_eq!(session.output.pending().len(), size + extra);
+            assert!(matches!(Response::decode(&session.output.pending()[..size])?, Response::Value(value) if value.value == 7));
+            assert_eq!(session.get.is_some(), extra == 0);
+            session.output.advance(size);
+            state.outbound(0)?;
+            let session = state.sessions[0].as_mut().ok_or(Error::Stale)?;
+            assert_eq!(Response::decode(session.output.pending())?, Response::End);
+            assert!(session.get.is_none());
+            session.output.advance(HEADER_LEN);
+        }
+        Ok(())
+    })
+}
+
 #[test]
 fn accepted_tcp_is_canonical_before_statistics_core_admission()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -184,7 +419,7 @@ fn pending_budget_reserves_later_get_frames_and_transfers_watches_once()
         state.defer(0, second)?;
 
         for expected in [Some((shorter, 2)), Some((longer, 1)), None] {
-            assert!(state.outbound(0)?);
+            state.outbound(0)?;
             let output = &mut state.sessions[0].as_mut().ok_or(Error::Stale)?.output;
             match (Response::decode(output.pending())?, expected) {
                 (Response::Value(value), Some((key, count))) => {
@@ -199,14 +434,22 @@ fn pending_budget_reserves_later_get_frames_and_transfers_watches_once()
         // Three WATCH frames would exceed the budget. Moving the first
         // of the two already admitted frames must not charge it again.
         for notification in [first, second] {
-            assert!(state.outbound(0)?);
+            state.outbound(0)?;
             let output = &mut state.sessions[0].as_mut().ok_or(Error::Stale)?.output;
             let mut expected = [0; Notification::ENCODED_LEN];
             notification.encode(&mut expected)?;
             assert_eq!(output.pending(), expected);
             output.advance(expected.len());
         }
-        assert!(!state.outbound(0)?);
+        state.outbound(0)?;
+        assert!(
+            state.sessions[0]
+                .as_ref()
+                .ok_or(Error::Stale)?
+                .output
+                .pending()
+                .is_empty()
+        );
         Ok(())
     })
 }
@@ -228,9 +471,8 @@ fn receive_cache_returns_its_charge_to_the_service_when_the_peer_goes_idle()
             return Err("expected TCP acceptance".into());
         };
         let (stream, peer, _) = accepted.into_parts();
-        let base = state.external;
         state.accept(stream, peer, &AccessPolicy::default(), &mut |_| {})?;
-        assert_eq!(state.external, base);
+        let base = state.external;
 
         // Fragment an unsupported frame; the tolerant host drains the original
         // body before releasing it, then reclaims the allocation on native wait.
@@ -238,7 +480,14 @@ fn receive_cache_returns_its_charge_to_the_service_when_the_peer_goes_idle()
         gnunet_wire::official::MessageHeader::from_total_size(u16::MAX.into(), SIZE)?
             .encode(&mut header)?;
         sender.write_all(&header[..2]).await?;
-        while state.sessions[0].as_ref().ok_or(Error::Stale)?.input.used() < 2 {
+        while state.sessions[0]
+            .as_ref()
+            .ok_or(Error::Stale)?
+            .input
+            .reader()
+            .used()
+            < 2
+        {
             assert!(matches!(
                 poll_fn(|cx| state.poll_session(0, cx)).await,
                 Ok(false)
@@ -246,7 +495,14 @@ fn receive_cache_returns_its_charge_to_the_service_when_the_peer_goes_idle()
         }
         assert_eq!(state.external, base);
         sender.write_all(&header[2..]).await?;
-        while state.sessions[0].as_ref().ok_or(Error::Stale)?.input.used() < HEADER_LEN {
+        while state.sessions[0]
+            .as_ref()
+            .ok_or(Error::Stale)?
+            .input
+            .reader()
+            .used()
+            < HEADER_LEN
+        {
             assert!(matches!(
                 poll_fn(|cx| state.poll_session(0, cx)).await,
                 Ok(false)

@@ -202,6 +202,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "crc"
+version = "3.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5eb8a2a1cd12ab0d987a5d5e825195d372001a4094a0376319d5a0ad71c1ba0d"
+dependencies = [
+ "crc-catalog",
+]
+
+[[package]]
+name = "crc-catalog"
+version = "2.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853"
+
+[[package]]
 name = "crypto-bigint"
 version = "0.7.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -630,6 +645,7 @@ dependencies = [
  "gnunet-session-crypto",
  "gnunet-types",
  "gnunet-wire",
+ "itoa",
  "libm",
  "subtle",
  "zeroize",
@@ -656,6 +672,7 @@ name = "gnunet-fs-host"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "base16ct",
  "brotli-decompressor",
  "crypto-bigint",
  "crypto-primes",
@@ -677,6 +694,7 @@ dependencies = [
  "jpxl-decode",
  "jpxl-entropy",
  "md-5",
+ "memchr",
  "nix",
  "p256",
  "p384",
@@ -732,6 +750,7 @@ dependencies = [
 name = "gnunet-hash"
 version = "0.1.0"
 dependencies = [
+ "crc",
  "gnunet-types",
  "sha2",
  "zeroize",
@@ -744,6 +763,7 @@ dependencies = [
  "gnunet-eddsa",
  "gnunet-types",
  "gnunet-wire",
+ "itoa",
  "sha2",
 ]
 
@@ -878,6 +898,7 @@ name = "gnunet-transport"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "base64ct",
  "gnunet-client",
  "gnunet-eddsa",
  "gnunet-hash",
@@ -886,6 +907,7 @@ dependencies = [
  "gnunet-resources",
  "gnunet-types",
  "gnunet-wire",
+ "itoa",
  "zeroize",
 ]
 
@@ -896,6 +918,7 @@ dependencies = [
  "gnunet-resources",
  "gnunet-types",
  "gnunet-wire",
+ "itoa",
  "zeroize",
 ]
 
@@ -988,6 +1011,12 @@ checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
 dependencies = [
  "hybrid-array",
 ]
+
+[[package]]
+name = "itoa"
+version = "1.0.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jpxl-bitstream"

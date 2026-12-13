@@ -2,7 +2,10 @@
 use crate::acl::AccessPolicy;
 #[cfg(any(unix, windows))]
 use crate::local::Listener as UnixListener;
-use std::net::SocketAddr;
+use std::{
+    net::SocketAddr,
+    task::{Context, Poll},
+};
 use tokio::net::TcpListener;
 
 /// One caller-owned listening socket; no network protocol is added by this host.
@@ -61,4 +64,70 @@ pub struct ServiceOptions {
     pub tolerant: bool,
     /// Reference service lifetime after a shutdown request.
     pub shutdown: ShutdownMode,
+}
+
+/// Cooperative scheduling for services that return one bounded activity per turn.
+/// Keep this on the service, not on a cancellable wait or an individual peer.
+#[derive(Default)]
+pub struct ActivityBudget {
+    consecutive: u8,
+}
+
+impl ActivityBudget {
+    /// Admit a turn or yield once after eight consecutive activities. A yield
+    /// schedules another poll without relying on any socket or timer wake.
+    pub fn poll_turn(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if self.consecutive == 8 {
+            self.reset();
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        self.consecutive += 1;
+        Poll::Ready(())
+    }
+
+    /// End a run when an admitted turn waits or returns without activity.
+    pub fn reset(&mut self) {
+        self.consecutive = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        task::{Wake, Waker},
+    };
+
+    #[derive(Default)]
+    struct Counter(AtomicUsize);
+
+    impl Wake for Counter {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn only_consecutive_turns_trigger_a_single_cooperative_wake() {
+        let wakes = Arc::new(Counter::default());
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut context = Context::from_waker(&waker);
+        let mut budget = ActivityBudget::default();
+        for _ in 0..8 {
+            assert!(budget.poll_turn(&mut context).is_ready());
+        }
+        budget.reset();
+        for _ in 0..8 {
+            assert!(budget.poll_turn(&mut context).is_ready());
+        }
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
+        assert!(budget.poll_turn(&mut context).is_pending());
+        assert!(budget.poll_turn(&mut context).is_ready());
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+    }
 }

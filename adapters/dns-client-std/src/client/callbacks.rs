@@ -317,14 +317,7 @@ impl Callbacks {
         }
 
         reclaim_sparse(&mut self.rows);
-        let target = (self.by_id.len() * 2).max(4);
-        if self.by_id.capacity() >= target * 2 {
-            let mut compact = HashMap::with_hasher(self.by_id.hasher().clone());
-            if compact.try_reserve(target).is_ok() {
-                compact.extend(self.by_id.iter().map(|(id, position)| (*id, *position)));
-                self.by_id = compact;
-            }
-        }
+        gnunet_service_runtime::reclaim_sparse_index(&mut self.by_id, 4);
         Ok(())
     }
 }

@@ -1,12 +1,107 @@
 //! One pure aggregate record-format model. All bytes are fixed public mock
 //! addresses/names/keys/ciphertext, with no key generation/derivation, hash,
 //! crypto, files, sockets, private-key fixtures or running C implementation.
-use gnunet_gnsrecord::{ZoneKey, ZoneKeyType, encode_base32};
+use gnunet_gnsrecord::{RecordFlags, ZoneKey, ZoneKeyType, encode_base32};
 use gnunet_gnsrecord_text::{
     Codec, Error, Limits, Profile, RecordType as T, Workspace, is_critical, type_name,
     typename_to_number,
 };
 use gnunet_idna::{Backend, Limits as IdnaLimits, NativeProfile, Workspace as IdnaWorkspace};
+
+#[test]
+fn record_line_keeps_every_value_byte_after_one_separator() {
+    use gnunet_gnsrecord_text::recordline::{Line, parse};
+
+    assert_eq!(
+        parse("\tTXT\x0c+00018446744073709551615  []\t  café  "),
+        Ok(Line::Record {
+            record_type: T::TXT,
+            expiration_time: u64::MAX,
+            flags: RecordFlags::PRIVATE,
+            value: "  café  ",
+        })
+    );
+    assert!(matches!(
+        parse("TXT 0 [] "),
+        Ok(Line::Record { value: "", .. })
+    ));
+    assert_eq!(parse("TXT 0 []"), Err(Error::Malformed));
+    for invalid in ["+", "++1", "-0", "1\u{a0}", "１", "18446744073709551616"] {
+        assert_eq!(parse(&format!("TXT {invalid} [] x")), Err(Error::Malformed));
+    }
+}
+
+#[test]
+fn zonefile_trims_only_outer_ascii_space_and_distinguishes_ttl_failures()
+-> Result<(), gnunet_gnsrecord_text::zonefile::Failure> {
+    use gnunet_gnsrecord_text::zonefile::{Event, Failure, Limits, Parser, Record};
+
+    let mut scratch = [0; 128];
+    let limits = Limits {
+        record_bytes: scratch.len(),
+        ..Limits::default()
+    };
+    let input = concat!(
+        " \t\n $ORIGIN example. \r\n$TTL 00018446744073709\n",
+        "www IN TXT  café  界\u{a0} \t\n IN TXT  \n",
+        " IN TXT (first;ignored\r\n   second)"
+    );
+    let mut parser = Parser::new(input, None, &mut scratch, limits)?;
+    assert!(matches!(parser.next_event()?, Some(Event::Origin(_))));
+    for expected in ["café  界\u{a0}", "", "(first second)"] {
+        assert!(matches!(parser.next_event()?, Some(Event::Record(Record {
+            owner: "www", ttl_micros: 18_446_744_073_709_000_000, record_type: T::TXT, value, ..
+        })) if value == expected));
+    }
+    assert!(matches!(parser.next_event()?, Some(Event::End)));
+    let short = Limits {
+        line_bytes: 4,
+        ..limits
+    };
+    for (input, cause) in [
+        (";abcd\r\n", Error::Capacity),
+        (")abcd\n", Error::Malformed),
+        ("   é\n", Error::Capacity),
+        ("(\r\n", Error::Malformed),
+    ] {
+        let mut parser = Parser::new(input, None, &mut scratch, short)?;
+        assert_eq!(parser.next_event().err(), Some(Failure { line: 1, cause }));
+    }
+    for (token, cause) in [
+        ("+1", Error::Malformed),
+        ("1 2", Error::Malformed),
+        ("18446744073709551616x", Error::Malformed),
+        ("18446744073709551616", Error::Overflow),
+        ("18446744073710", Error::Overflow),
+    ] {
+        let input = format!("\n$TTL {token}\n");
+        let mut parser = Parser::new(&input, None, &mut scratch, limits)?;
+        assert_eq!(parser.next_event().err(), Some(Failure { line: 2, cause }));
+        assert_eq!(
+            parser.next_event().err().map(|error| error.cause),
+            Some(Error::Closed)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn record_line_reserves_the_entire_decimal_expiration_before_writing() -> Result<(), Error> {
+    use gnunet_gnsrecord_text::recordline::format_record;
+
+    const EXPECTED: &[u8] = b"  TXT 18446744073709551615 [] value\n";
+    let mut output = [0x55; EXPECTED.len()];
+    let short = &mut output[..EXPECTED.len() - 1];
+    assert_eq!(
+        format_record(T::TXT, u64::MAX, RecordFlags::PRIVATE, "value", short),
+        Err(Error::Capacity)
+    );
+    assert_eq!(output, [0x55; EXPECTED.len()]);
+    let written = format_record(T::TXT, u64::MAX, RecordFlags::PRIVATE, "value", &mut output)?;
+    assert_eq!(&output[..written], EXPECTED);
+    Ok(())
+}
+
 fn check(
     codec: &mut Codec<'_, impl gnunet_gnsrecord_text::Idna>,
     kind: T,
@@ -91,6 +186,23 @@ fn all_active_families_known_wire_layout_nested_limits_and_erasure() -> Result<(
     let mut alias = [0; 64];
     let n = codec.string_to_value(T::CERT, "PKIX 10 8 YQ==", &mut alias)?;
     assert_eq!(&alias[..n], &[0, 1, 0, 10, 8, b'a']);
+    let n = codec.string_to_value(T::CERT, "1 10 8 YR", &mut alias)?;
+    assert_eq!(&alias[..n], &[0, 1, 0, 10, 8, b'a']);
+    let n = codec.string_to_value(T::CERT, "+65535 00065535 +255 YQ==", &mut alias)?;
+    assert_eq!(&alias[..n], &[255, 255, 255, 255, 255, b'a']);
+    for invalid in [
+        "65536 1 1 YQ==",
+        "1 65536 1 YQ==",
+        "1 1 256 YQ==",
+        "1 1 ++1 YQ==",
+    ] {
+        let before = alias;
+        assert_eq!(
+            codec.string_to_value(T::CERT, invalid, &mut alias),
+            Err(Error::Malformed)
+        );
+        assert_eq!(alias, before);
+    }
     check(
         &mut codec,
         T::URI,

@@ -1,15 +1,15 @@
 //! Original NAMESTORE/worker owners under standard SERVICE startup.
-use crate::{
-    Failure,
-    lifecycle::{Cleanup, Resolver},
-    settings::Settings,
-};
+use crate::{Failure, settings::Settings};
 use gnunet_config::Configuration;
 use gnunet_namestore_host::{
     server::{self, Event, Progress, Server},
     worker::{self, Worker},
 };
-use gnunet_program_host::{reporting::Reporter, shared_clock::SharedClock};
+use gnunet_program_host::{
+    broker::{Resolver, ResolverCleanup},
+    reporting::Reporter,
+    shared_clock::SharedClock,
+};
 use gnunet_resolver_broker::LiveConfiguration;
 use gnunet_service_runtime::{
     BoundListeners,
@@ -211,7 +211,7 @@ impl std::error::Error for Failed {
 /// OS storage cannot be force-cancelled by socket deadlines or a failed logger.
 async fn settle<F: Future>(
     original: F,
-    resolver: &mut Resolver,
+    resolver: &mut Resolver<'_, 8, 256>,
     reports: &Reporter,
     drain_error: &mut Option<Failure>,
 ) -> F::Output {
@@ -260,7 +260,7 @@ enum Turn {
 }
 async fn turn(
     owners: &mut Owners<'_>,
-    resolver: &mut Resolver,
+    resolver: &mut Resolver<'_, 8, 256>,
     listeners: &[Listener<'_>],
     observations: &mut Observations,
     wait: Wait<'_>,
@@ -334,7 +334,7 @@ pub(super) struct Inputs<'a> {
     pub parent: Option<ControlReceiver>,
     pub clock: SharedClock,
     pub reports: Reporter,
-    pub cleanup: Cleanup,
+    pub cleanup: &'a mut ResolverCleanup,
 }
 
 #[expect(
@@ -377,7 +377,7 @@ pub(super) async fn run(
         gnunet_resolver_broker::native_profile()?,
         clock.clone(),
     )?;
-    let mut resolver = Resolver::new(original_resolver, cleanup.clone());
+    let mut resolver = cleanup.attach(original_resolver, "namestore.resolver.activity");
     // Main already finished every original listener under the target identity.
     let worker::Started {
         core,
@@ -466,10 +466,10 @@ pub(super) async fn run(
                     Ok(Turn::Signal | Turn::Server(Progress::Stopped | Progress::WaitDeadline)) => {
                         break;
                     }
-                    Ok(Turn::Resolver | Turn::Server(Progress::Activity)) => {}
+                    Ok(Turn::Resolver) => tokio::task::yield_now().await,
+                    Ok(Turn::Server(Progress::Activity)) => {}
                     Err(error) => return Err(error),
                 }
-                tokio::task::yield_now().await;
             }
             Ok(())
         }
@@ -518,8 +518,7 @@ pub(super) async fn run(
             Err(error) => fallback_error = Some(Box::new(error) as Failure),
         }
     }
-    resolver.close();
-    let resolver_close = cleanup.take_error();
+    let resolver_close = resolver.retire();
     let original = outcome.err();
     let worker_joined = shutdown
         .as_ref()

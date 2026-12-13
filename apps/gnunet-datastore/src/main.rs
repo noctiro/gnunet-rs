@@ -6,7 +6,6 @@ use std::{
     process::ExitCode,
 };
 type Failure = Box<dyn Error>;
-mod control;
 mod early;
 mod foreground;
 mod format;

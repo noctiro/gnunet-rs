@@ -228,16 +228,7 @@ impl Limits {
         let frame_bytes = wire::RECV_PREFIX + original_bytes.min(wire::MAX_RECEIVE_MESSAGE_BYTES);
         AppFraming {
             receive_bytes: self.frame_bytes,
-            output: FrameLimits {
-                frame_bytes,
-                ordinary: Budget {
-                    frames: 1,
-                    bytes: frame_bytes,
-                },
-                reserved: Budget::default(),
-                accounting: Accounting::Retained,
-                io_slice_bytes: self.io_slice_bytes,
-            },
+            output: FrameLimits::single_frame(frame_bytes, self.io_slice_bytes),
         }
     }
 }

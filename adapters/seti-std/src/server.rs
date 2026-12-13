@@ -5,7 +5,7 @@ use gnunet_service_runtime::{
     accepted::{AcceptState, AcceptedConnection, SocketEvent},
     clock::{ClockSubscription, RuntimeClock},
     credentials::UnixAccess,
-    framing::{Accounting, Budget, Class, Framed, Limits as FrameLimits, ReadStep},
+    framing::{Class, Framed, Limits as FrameLimits, ReadStep},
     service::{Listener, PeerAddress, ServiceOptions, ShutdownMode},
 };
 use gnunet_seti::{self as core, Dispatch, Request};
@@ -373,16 +373,7 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore> Server<'id, 'store, 'bytes, 'cadet, '
         self.clock.clone()
     }
     fn framing(&self) -> FrameLimits {
-        FrameLimits {
-            frame_bytes: self.limits.frame_bytes,
-            ordinary: Budget {
-                frames: 1,
-                bytes: self.limits.frame_bytes,
-            },
-            reserved: Budget::default(),
-            accounting: Accounting::Retained,
-            io_slice_bytes: self.limits.io_slice_bytes,
-        }
+        FrameLimits::single_frame(self.limits.frame_bytes, self.limits.io_slice_bytes)
     }
     /// Admit one actual canonical stream after ACL and Unix kernel credentials.
     pub fn admit(

@@ -50,15 +50,25 @@ order.
 
 ## Limits
 
-Memory preallocates stable value slots, a sorted key index, free-slot stack and
-quota-selection workspace. Query startup is logarithmic; reading matches and
-clockwise scans allocate no heap memory. Metadata insertion moves slot indexes,
-never payload/path buffers. Normal one-victim pressure uses a linear minimum
-scan; multi-victim pressure sorts a single bounded batch, avoiding repeated
-scan/remove passes. Explicit expiration scans fixed metadata and drops expired
-buffers. Priority is expired first, then the supplied proximity hint, expiration
-and original insertion serial, corresponding to the SQLite eviction
-intent. There is no optional bloom file or hidden filesystem side effect.
+Memory reserves and charges the full capacity of the value slots and three
+index arrays at construction. It initializes slots and key directory entries
+on first use, reusing vacant slots before extending either array. The directory
+stores sorted live entries followed by reusable slots. Clearing releases payloads
+and paths but keeps the metadata reservation. Query startup is logarithmic;
+clockwise scans borrow the two halves of the directory and wrap at most once.
+Equal-expiration duplicates replace path context without moving any indexes.
+
+The other two arrays track the earliest expiration and lowest quota priority
+in minimum trees. Each eviction checks the caller's current time, even if it
+moved backwards. Expired values go first in expiration order, then current
+values by proximity hint and expiration. Original insertion order breaks ties.
+A single victim is available at a tree root. Updating a slot changes at most
+one path per tree, but the key directory can still move a linear number of
+indexes, never payloads or paths. For a batch or a protected duplicate, the
+cache reuses the expiration index to partition candidates by priority. At each
+median it counts the bytes releasable by earlier victims, excluding the
+protected slot. This selects the cutoff in linear time without sorting the
+whole cache or removing any value before admission succeeds.
 
 Quota includes capacities of every fixed metadata vector, payload buffer
 and typed path buffer. This fixes the C plugins' omitted path-memory charge. Value size, path length and live value count have independent explicit limits;
@@ -68,7 +78,7 @@ before eviction, fixing the C insertion/quota assertion failure. A successful
 admission may actually evict other values and returns their count.
 
 The quota covers retained cache allocations, excluding allocator headers and
-bounded sorting stack. Atomic admission can temporarily hold one candidate's
+bounded selection stack. Atomic admission can temporarily hold one candidate's
 new payload/path before old victims are removed; that candidate is separately
 bounded by the same payload allowance. Common duplicate payload and sufficient
 path storage need no second allocation.

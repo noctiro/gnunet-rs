@@ -30,7 +30,10 @@ pub use project::{
     PathKind, ProjectData, UTIL_VERSION, default_filename,
 };
 pub use tool::{ConfigSettings, ToolOutput, ToolReport};
-pub use values::{parse_number, parse_relative_time, parse_relative_time_checked, parse_size};
+pub use values::{
+    parse_data, parse_number, parse_relative_time, parse_relative_time_checked, parse_size,
+    usize_or,
+};
 
 use std::{fmt, io, path::PathBuf};
 

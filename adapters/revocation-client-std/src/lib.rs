@@ -9,7 +9,7 @@ pub use gnunet_revocation::{Certificate, Proof, ipc};
 pub use gnunet_service_runtime::clock;
 use gnunet_service_runtime::{
     clock::{Deadline, RuntimeClock},
-    framing::{Accounting, Budget, Class, Limits as FrameLimits, OwnedFrame, ReadStep},
+    framing::{Class, Limits as FrameLimits, OwnedFrame, ReadStep},
 };
 use gnunet_types::Error as Fault;
 use std::{
@@ -95,16 +95,7 @@ impl Default for Limits {
 }
 impl Limits {
     fn framing(self) -> FrameLimits {
-        FrameLimits {
-            frame_bytes: self.frame_bytes,
-            ordinary: Budget {
-                frames: 1,
-                bytes: self.frame_bytes,
-            },
-            reserved: Budget::default(),
-            accounting: Accounting::Retained,
-            io_slice_bytes: self.io_slice_bytes,
-        }
+        FrameLimits::single_frame(self.frame_bytes, self.io_slice_bytes)
     }
 }
 /// Local physical byte state; none is service acceptance or proof validity.

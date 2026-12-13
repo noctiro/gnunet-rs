@@ -4,7 +4,12 @@ use crate::{
     terminal,
 };
 use gnunet_conversation_client_host::{Bounds, EndpointSource};
-use gnunet_program_host::{program::Prepared, reporting::Reporter, shared_clock::SharedClock};
+use gnunet_program_host::{
+    broker::{Resolved, TaskOutcome, TaskResolver as Resolver, run_resolved},
+    program::Prepared,
+    reporting::Reporter,
+    shared_clock::SharedClock,
+};
 use gnunet_service_runtime::clock::{Deadline, RuntimeClock};
 use std::{
     cell::RefCell,
@@ -129,36 +134,16 @@ impl Signals {
         self.0.poll_stop(cx)
     }
 }
-struct Resolver {
-    driver: gnunet_resolver_broker::Driver<16, 1024>,
-    closed: bool,
-    retirement: Rc<RefCell<Option<Failure>>>,
-}
-impl Resolver {
-    fn close(&mut self) {
-        if !self.closed {
-            self.closed = true;
-            if let Err(e) = self.driver.disconnect() {
-                self.retirement.borrow_mut().get_or_insert(Box::new(e));
-            }
-        }
-    }
-}
-impl Drop for Resolver {
-    fn drop(&mut self) {
-        self.close();
-    }
-}
-struct Control {
+struct Control<'scope> {
     clock: Arc<dyn RuntimeClock>,
     original: Bounds,
     reporter: Reporter,
     signals: Signals,
-    resolver: Resolver,
+    resolver: Resolver<'scope>,
     canonical: Pin<Box<Deadline>>,
     native: Pin<Box<tokio::time::Sleep>>,
 }
-impl Control {
+impl Control<'_> {
     fn guard(&mut self, cx: &mut Context<'_>) -> Result<(), Failure> {
         self.reporter.register(cx);
         if self.reporter.failed() {
@@ -190,20 +175,7 @@ impl Control {
         tokio::task::yield_now().await;
         poll_fn(|cx| {
             self.guard(cx)?;
-            let mut activity = false;
-            {
-                let mut drive = std::pin::pin!(self.resolver.driver.drive_waiting(None, |event| {
-                    self.reporter.debug(
-                        "conversation.resolver.activity",
-                        format_args!("Resolver: {event:?}"),
-                    )
-                }));
-                match drive.as_mut().poll(cx) {
-                    Poll::Ready(Ok(_)) => activity = true,
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(Box::new(e) as Failure)),
-                    Poll::Pending => {}
-                }
-            }
+            let activity = self.resolver.poll(cx, &self.reporter, None)?.is_ready();
             self.guard(cx)?;
             let value = source(cx);
             if value.is_pending() && activity {
@@ -226,75 +198,35 @@ pub(super) async fn scheduled(
     selection: Selection,
     reporter: Reporter,
 ) -> Result<(), Failure> {
-    let config = prepared.main().config.duplicate()?;
-    let canonical: Arc<dyn RuntimeClock> = Arc::new(clock.clone());
-    let live = gnunet_resolver_broker::LiveConfiguration::new(config);
-    let (mut context, driver) = gnunet_resolver_broker::broker::<16, 1024>(
-        live.clone(),
-        settings.resolver,
-        gnunet_resolver_broker::native_profile()?,
-        canonical.clone(),
-    )?;
-    let retirement = Rc::new(RefCell::new(None));
-    let resolver = Resolver {
-        driver,
-        closed: false,
-        retirement: retirement.clone(),
-    };
     let facts = Rc::new(RefCell::new(Facts::default()));
-    let receiving = Rc::new(RefCell::new(None::<Result<(), Failure>>));
-    let result = receiving.clone();
     let history = facts.clone();
-    let program = prepared
-        .run_scheduled(&mut context, clock, 1, move |main, scope| {
-            let destination = receiving.clone();
-            let stop = scope.clone();
-            let fallback = history.clone();
-            let config = main.config.duplicate();
-            if let Err(e) = scope.spawn(async move {
-                let outcome = match config {
-                    Ok(config) => {
-                        run(Inputs {
-                            resolver,
-                            live,
-                            clock: canonical,
-                            config,
-                            settings,
-                            selection,
-                            reporter,
-                            facts: history,
-                        })
-                        .await
-                    }
-                    Err(e) => Err(Box::new(e) as Failure),
-                };
-                *destination.borrow_mut() = Some(outcome);
-                if let Err(e) = stop.shutdown() {
-                    let original = destination.borrow_mut().take().and_then(Result::err);
-                    *destination.borrow_mut() = Some(Err(Box::new(Failed {
-                        original,
-                        cleanup: vec![Box::new(e)],
-                        facts: fallback,
-                    })));
-                }
-            }) {
-                *receiving.borrow_mut() = Some(Err(Box::new(e)));
-                let _actual = scope.shutdown();
-            }
-        })
-        .await;
-    let task = result.borrow_mut().take().unwrap_or_else(|| {
-        Err("PROGRAM ended without its original Conversation owner result".into())
-    });
-    let mut cleanup: Vec<Failure> = Vec::new();
-    match program {
-        Ok(1) => {}
-        Ok(code) => cleanup.push(format!("Conversation PROGRAM returned {code}").into()),
-        Err(e) => cleanup.push(Box::new(e)),
-    }
-    if let Some(e) = retirement.borrow_mut().take() {
-        cleanup.push(e);
-    }
+    let (outcome, mut cleanup) = run_resolved(
+        prepared,
+        clock,
+        Default::default(),
+        "Conversation",
+        "conversation.resolver.activity",
+        async move |session| run(session, settings, selection, reporter, history).await,
+    )
+    .await?;
+    let task: Result<(), Failure> = match outcome {
+        TaskOutcome::Missing => {
+            Err("PROGRAM ended without its original Conversation owner result".into())
+        }
+        TaskOutcome::Rejected { error, .. } => Err(Box::new(error)),
+        TaskOutcome::Finished {
+            result,
+            shutdown: None,
+        } => result,
+        TaskOutcome::Finished {
+            result,
+            shutdown: Some(error),
+        } => Err(Box::new(Failed {
+            original: result.err(),
+            cleanup: vec![Box::new(error)],
+            facts: facts.clone(),
+        })),
+    };
     if facts.borrow().cleanup_failed {
         cleanup.push(
             "original owner cleanup or terminal restore failed; bounded facts retained".into(),
@@ -309,27 +241,19 @@ pub(super) async fn scheduled(
         })),
     }
 }
-struct Inputs {
-    resolver: Resolver,
-    live: gnunet_client_host::LiveConfiguration,
-    clock: Arc<dyn RuntimeClock>,
-    config: gnunet_config::Configuration,
+async fn run(
+    session: Resolved<'_>,
     settings: Settings,
     selection: Selection,
     reporter: Reporter,
     facts: Shared,
-}
-async fn run(input: Inputs) -> Result<(), Failure> {
-    let Inputs {
+) -> Result<(), Failure> {
+    let Resolved {
         resolver,
         live,
         clock,
-        config,
-        settings,
-        selection,
-        reporter,
-        facts,
-    } = input;
+        main,
+    } = session;
     let original = Bounds::after(clock.as_ref(), selection.life)?;
     let canonical = Box::pin(Deadline::at(
         clock.clone(),
@@ -364,8 +288,8 @@ async fn run(input: Inputs) -> Result<(), Failure> {
         facts.clone(),
     )?;
     let mut state = state::State::new(
-        config,
-        settings.clone(),
+        main.config,
+        settings,
         selection.phone,
         source,
         selectors,
@@ -394,7 +318,7 @@ async fn run(input: Inputs) -> Result<(), Failure> {
                 state::Next::Continue => {}
                 state::Next::Quit => break,
                 state::Next::Call(name) => {
-                    let bound = control.bounded(settings.call)?;
+                    let bound = control.bounded(state.settings.call)?;
                     if lookup::call(&mut state, &mut control, &name, bound).await? {
                         break;
                     }
@@ -410,7 +334,7 @@ async fn run(input: Inputs) -> Result<(), Failure> {
     control.resolver.close();
     state.stop_media();
     let hard = Instant::now()
-        .checked_add(settings.shutdown)
+        .checked_add(state.settings.shutdown)
         .ok_or(gnunet_types::Error::Overflow)?;
     state.begin_cleanup(hard);
     let mut alarm = Box::pin(tokio::time::sleep_until(hard));

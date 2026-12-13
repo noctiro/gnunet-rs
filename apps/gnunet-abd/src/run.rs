@@ -4,7 +4,10 @@ use crate::{
 };
 use gnunet_abd_client_host::{Bounds, EndpointSource};
 use gnunet_gnsrecord::{RecordData, RecordType};
-use gnunet_program_host::reporting::Reporter;
+use gnunet_program_host::{
+    broker::{Resolved, TaskResolver as Resolver},
+    reporting::Reporter,
+};
 use gnunet_service_runtime::clock::{Deadline, RuntimeClock};
 use gnunet_service_startup::StopSignals;
 use std::{
@@ -80,38 +83,18 @@ impl std::error::Error for Failed {
             .or_else(|| self.cleanup.first().map(|e| e.as_ref()))
     }
 }
-struct Resolver {
-    driver: gnunet_resolver_broker::Driver<16, 1024>,
-    closed: bool,
-    retirement: Rc<RefCell<Option<Failure>>>,
-}
-impl Resolver {
-    fn close(&mut self) {
-        if !self.closed {
-            self.closed = true;
-            if let Err(e) = self.driver.disconnect() {
-                self.retirement.borrow_mut().get_or_insert(Box::new(e));
-            }
-        }
-    }
-}
-impl Drop for Resolver {
-    fn drop(&mut self) {
-        self.close();
-    }
-}
-pub(super) struct Control {
+pub(super) struct Control<'scope> {
     pub clock: Arc<dyn RuntimeClock>,
     pub settings: Settings,
     pub original: Bounds,
     pub facts: SharedFacts,
     reporter: Reporter,
     signals: StopSignals,
-    resolver: Resolver,
+    resolver: Resolver<'scope>,
     canonical: Pin<Box<Deadline>>,
     native: Pin<Box<tokio::time::Sleep>>,
 }
-impl Control {
+impl Control<'_> {
     fn guard(&mut self, cx: &mut Context<'_>) -> Result<(), Failure> {
         if Instant::now() >= self.original.hard() || self.native.as_mut().poll(cx).is_ready() {
             return Err(gnunet_types::Error::Deadline.into());
@@ -145,18 +128,7 @@ impl Control {
         tokio::task::yield_now().await;
         poll_fn(|cx| -> Poll<Result<T, Failure>> {
             self.guard(cx)?;
-            let mut activity = false;
-            {
-                let mut drive = std::pin::pin!(self.resolver.driver.drive_waiting(None, |event| {
-                    self.reporter
-                        .debug("abd.resolver.activity", format_args!("Resolver: {event:?}"));
-                }));
-                match drive.as_mut().poll(cx) {
-                    Poll::Ready(Ok(_)) => activity = true,
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(Box::new(e))),
-                    Poll::Pending => {}
-                }
-            }
+            let activity = self.resolver.poll(cx, &self.reporter, None)?.is_ready();
             self.guard(cx)?;
             match source(cx) {
                 Poll::Ready(Ok(value)) => Poll::Ready(Ok(value)),
@@ -193,22 +165,14 @@ struct Sources {
 }
 impl Sources {
     fn new(
-        live: gnunet_client_host::LiveConfiguration,
-        resolver: &Resolver,
+        live: gnunet_abd_client_host::LiveConfiguration,
+        resolver: &Resolver<'_>,
         action: &Action,
     ) -> Result<Self, Failure> {
-        let id = EndpointSource::live(
-            live.clone(),
-            b"identity",
-            resolver.driver.context().resolution_context(),
-        );
-        let ns = EndpointSource::live(
-            live.clone(),
-            b"namestore",
-            resolver.driver.context().resolution_context(),
-        );
-        let abd =
-            EndpointSource::live(live, b"abd", resolver.driver.context().resolution_context());
+        let resolution = resolver.context()?.resolution_context();
+        let id = EndpointSource::live(live.clone(), b"identity", resolution.clone());
+        let ns = EndpointSource::live(live.clone(), b"namestore", resolution.clone());
+        let abd = EndpointSource::live(live, b"abd", resolution);
         Ok(match action {
             Action::IssuerStore { .. } | Action::SubjectStore { .. } => {
                 let [id, ns] = EndpointSource::snapshot_all([&id, &ns])?;
@@ -245,29 +209,21 @@ impl Sources {
         })
     }
 }
-struct Inputs {
-    resolver: Resolver,
-    live: gnunet_client_host::LiveConfiguration,
-    clock: Arc<dyn RuntimeClock>,
+async fn run(
+    session: Resolved<'_>,
     settings: Settings,
     selection: Selection,
     reporter: Reporter,
     facts: SharedFacts,
     signals: StopSignals,
     original: Bounds,
-}
-async fn run(input: Inputs) -> Result<(), Failure> {
-    let Inputs {
+) -> Result<(), Failure> {
+    let Resolved {
         resolver,
         live,
         clock,
-        settings,
-        selection,
-        reporter,
-        facts,
-        signals,
-        original,
-    } = input;
+        ..
+    } = session;
     original.check(clock.as_ref())?;
     let sources = Sources::new(live, &resolver, &selection.action)?;
     let canonical = Box::pin(Deadline::at(

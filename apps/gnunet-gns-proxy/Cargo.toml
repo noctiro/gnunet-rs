@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-gnunet-program-host = { workspace = true, features = ["resolver-broker"] }
+gnunet-program-host = { workspace = true, features = ["resolver-broker", "parent-stop"] }
 gnunet-gns-proxy-host.workspace = true
 gnunet-client-host.workspace = true
 gnunet-config.workspace = true

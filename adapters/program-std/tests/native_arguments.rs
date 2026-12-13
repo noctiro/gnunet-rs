@@ -9,6 +9,31 @@ use std::ffi::OsString;
 use std::io;
 
 #[test]
+fn fixed_base32_option_preserves_the_source_failure_prefix()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (value, expected, success) in [
+        ("o4io", [1, 2], true),
+        ("041!", [1, 0x55], false),
+        ("041", [0x55; 2], false),
+    ] {
+        let target = Target::new([0x55; 2]);
+        let mut options = Options::new();
+        options.add(helpers::base32_fixed(
+            b'k',
+            b"key",
+            b"KEY",
+            b"key",
+            target.clone(),
+        ));
+        let run = options.run(b"tool", ["tool".into(), "-k".into(), value.into()], false);
+        assert_eq!(run.code > 0, success);
+        assert_eq!(run.output.stderr.is_empty(), success);
+        assert_eq!(target.get()?, expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn native_option_values_and_environment_tokens_remain_lossless()
 -> Result<(), Box<dyn std::error::Error>> {
     let local = b"\xed\xa0\x80-\xe4\xb8\xad-\xf0\x9f\x9a\x80-\xed\xb0\x80";

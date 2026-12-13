@@ -1,6 +1,6 @@
 //! Official SET service configuration and separate bounded Rust resource policy.
 use crate::Cause;
-use gnunet_config::Configuration;
+use gnunet_config::{Configuration, usize_or};
 use gnunet_service_runtime::{
     credentials::UnixAccess,
     service::{ServiceOptions, ShutdownMode},
@@ -11,16 +11,10 @@ use gnunet_set_host::server;
 use std::time::Duration;
 
 fn number(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Cause> {
-    Ok(c.get_optional_number(b"set-rust", key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(c.get_optional_number(b"set-rust", key)?, default)?)
 }
 fn size(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Cause> {
-    Ok(c.get_optional_size(b"set-rust", key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(c.get_optional_size(b"set-rust", key)?, default)?)
 }
 fn time(c: &Configuration, key: &[u8], default: u64) -> Result<u64, Cause> {
     let value = c.get_optional_time(b"set-rust", key)?.unwrap_or(default);

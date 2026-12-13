@@ -83,10 +83,14 @@ pub(super) fn visit<E>(
                 | Format::Psd
                 | Format::WebP
                 | Format::Gif => {
-                    return format.visit_leaf(child, limits, &mut |field| match field {
-                        Field::Text(MIME_TYPE | IMAGE_DIMENSIONS, _) => Ok(()),
-                        field => emit(field),
-                    });
+                    return format.visit_leaf(
+                        child.for_parser(),
+                        limits,
+                        &mut |field| match field {
+                            Field::Text(MIME_TYPE | IMAGE_DIMENSIONS, _) => Ok(()),
+                            field => emit(field),
+                        },
+                    );
                 }
             }
         }
@@ -171,7 +175,7 @@ impl UserData {
 #[cfg(test)]
 mod tests {
     use super::{EXIV2_PALETTE_BYTES, INDEXED_COLOR, PALETTE_BYTES, SIGNATURE, visit};
-    use crate::extraction::formats::{FieldLimits, IMAGE_DIMENSIONS, Input, text_only};
+    use crate::extraction::formats::{FieldLimits, Format, IMAGE_DIMENSIONS, Input, text_only};
     use std::convert::Infallible;
 
     // PNG metadata is written in the same user data area as Exiv2's PNG carrier.
@@ -183,18 +187,43 @@ mod tests {
         b"\0\0\0\0IEND\xae\x42\x60\x82",
     ];
 
+    fn pgf(width: u32, height: u32, carrier: &[u8]) -> Vec<u8> {
+        let mut bytes = b"PGF\x36".to_vec();
+        bytes.extend_from_slice(&(16 + carrier.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&width.to_le_bytes());
+        bytes.extend_from_slice(&height.to_le_bytes());
+        bytes.extend_from_slice(&[0, 0, 8, 1, 0, 0, 0, 0]);
+        bytes.extend_from_slice(carrier);
+        bytes
+    }
+
+    #[test]
+    fn nested_tiff_propagates_the_original_reader_and_sink_errors() {
+        let tiff = b"II*\0\x08\0\0\0\x01\0\x0f\x01\x02\0\x04\0\0\0Cam\0\0\0\0\0";
+        let image = pgf(50, 20, tiff);
+        for fail_read in [true, false] {
+            let mut scratch = [0; 256];
+            let input = Input::new(&image[..24], image.len() as u64, &mut scratch, |at, out| {
+                if fail_read {
+                    return Err("reader");
+                }
+                let start = at as usize;
+                out.copy_from_slice(&image[start..start + out.len()]);
+                Ok(())
+            });
+            let result = Format::Pgf.visit_text(input, 64, &mut |kind, value| {
+                if kind == 95 {
+                    assert_eq!(value, b"Cam");
+                    return Err("sink");
+                }
+                Ok(())
+            });
+            assert_eq!(result, Err(if fail_read { "reader" } else { "sink" }));
+        }
+    }
+
     #[test]
     fn nested_pgf_uses_the_outer_geometry_and_the_jpeg_profiles() {
-        fn pgf(width: u32, height: u32, carrier: &[u8]) -> Vec<u8> {
-            let mut bytes = b"PGF\x36".to_vec();
-            bytes.extend_from_slice(&(16 + carrier.len() as u32).to_le_bytes());
-            bytes.extend_from_slice(&width.to_le_bytes());
-            bytes.extend_from_slice(&height.to_le_bytes());
-            bytes.extend_from_slice(&[0, 0, 8, 1, 0, 0, 0, 0]);
-            bytes.extend_from_slice(carrier);
-            bytes
-        }
-
         let jpeg = [
             b"\xff\xd8\xff\xfe\0\x07hello".as_slice(),
             b"\xff\xe1\0\x22Exif\0\0",

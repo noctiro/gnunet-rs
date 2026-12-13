@@ -63,13 +63,22 @@ impl<K: Ord + Copy> Ordered<K> {
         Ok(Self { pages })
     }
 
-    pub(super) fn iter(&self) -> impl Iterator<Item = K> + '_ {
+    pub(super) fn iter(&self) -> impl DoubleEndedIterator<Item = K> + '_ {
         self.pages.iter().flatten().copied()
     }
 
     fn page_for(&self, key: K) -> usize {
         self.pages
             .partition_point(|page| page.last().is_some_and(|last| *last < key))
+    }
+
+    fn find(&self, key: K) -> Option<(usize, usize)> {
+        if self.pages.first()?.first() == Some(&key) {
+            return Some((0, 0));
+        }
+        let page = self.page_for(key);
+        let slot = self.pages.get(page)?.binary_search(&key).ok()?;
+        Some((page, slot))
     }
 
     /// Reserve all space without admitting the key into the committed order.
@@ -83,28 +92,25 @@ impl<K: Ord + Copy> Ordered<K> {
             return Ok(None);
         }
         let previous = if let Some(old) = replaced {
-            let page = self.page_for(old);
-            let slot = self
-                .pages
-                .get(page)
-                .and_then(|keys| keys.binary_search(&old).ok())
-                .ok_or_else(|| {
-                    Error::protocol("reclamation-missing-key", ProtocolError::Conflict)
-                })?;
-            Some((page, slot))
+            Some(self.find(old).ok_or_else(|| {
+                Error::protocol("reclamation-missing-key", ProtocolError::Conflict)
+            })?)
         } else {
             None
         };
-        if self.pages.is_empty() {
+        let Some(tail) = self.pages.last() else {
             let target = self.prepare_page(0, key, 1)?;
             return Ok(Some(Change(Edit::Insert { target, replaced })));
-        }
-        let index = self.page_for(key).min(self.pages.len() - 1);
-        let page = &mut self.pages[index];
-        let offset = page
-            .binary_search(&key)
-            .err()
-            .ok_or_else(|| Error::protocol("reclamation-duplicate-key", ProtocolError::Conflict))?;
+        };
+        let (index, offset) = if tail.last().is_none_or(|last| *last < key) {
+            (self.pages.len() - 1, tail.len())
+        } else {
+            let index = self.page_for(key);
+            let offset = self.pages[index].binary_search(&key).err().ok_or_else(|| {
+                Error::protocol("reclamation-duplicate-key", ProtocolError::Conflict)
+            })?;
+            (index, offset)
+        };
         if let Some((previous_page, from)) = previous
             && previous_page == index
         {
@@ -213,13 +219,10 @@ impl<K: Ord + Copy> Ordered<K> {
     }
 
     pub(super) fn remove(&mut self, key: K) {
-        let index = self.page_for(key);
-        let Some(page) = self.pages.get_mut(index) else {
+        let Some((index, slot)) = self.find(key) else {
             return;
         };
-        let Ok(slot) = page.binary_search(&key) else {
-            return;
-        };
+        let page = &mut self.pages[index];
         page.remove(slot);
         if page.is_empty() && self.pages.len() > 1 {
             self.pages.remove(index);

@@ -1,6 +1,12 @@
 //! Official scalar conversion conventions from configuration.c and strings.c.
 use crate::{CaseSnapshot, Error, LocaleSnapshot};
 
+/// Convert an optional number or byte size to native width, defaulting only
+/// on absence. A present value that cannot fit retains its conversion error.
+pub fn usize_or(value: Option<u64>, default: usize) -> Result<usize, std::num::TryFromIntError> {
+    value.map_or(Ok(default), usize::try_from)
+}
+
 fn number_prefix(input: &[u8], profile: &CaseSnapshot) -> Result<(u64, usize), Error> {
     let native_scan = match profile {
         CaseSnapshot::Native(locale) => Some(locale.scan_number(input)),
@@ -245,34 +251,25 @@ pub(crate) fn parse_float(input: &[u8], case: &CaseSnapshot) -> Result<f32, Erro
     Ok(scan.value)
 }
 
+/// Parse a raw Crockford setting with the default configuration limits.
+///
+/// # Errors
+/// Embedded NULs ([`Error::InvalidInput`]), oversized values ([`Error::Capacity`])
+/// and length overflow ([`Error::Overflow`]) leave the output untouched.
+/// A size mismatch or bad digit returns [`Error::InvalidValue`]; only a bad
+/// digit writes the complete bytes preceding it, as in [`crate::Configuration::get_data`].
+pub fn parse_data(input: &[u8], output: &mut [u8]) -> Result<(), Error> {
+    crate::Limits::default().check_value(input)?;
+    decode_data(input, output)
+}
+
 pub(crate) fn decode_data(input: &[u8], output: &mut [u8]) -> Result<(), Error> {
-    let bits = output.len().checked_mul(8).ok_or(Error::Overflow)?;
-    if input.len() != bits.div_ceil(5) {
-        return Err(Error::InvalidValue);
-    }
-    let mut accumulator = 0u32;
-    let mut pending = 0;
-    let mut index = 0;
-    for byte in input {
-        let value = match byte.to_ascii_uppercase() {
-            b'O' => b'0',
-            b'I' | b'L' => b'1',
-            b'U' => b'V',
-            b => b,
-        };
-        let value = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ"
-            .iter()
-            .position(|b| *b == value)
-            .ok_or(Error::InvalidValue)? as u32;
-        accumulator = (accumulator << 5) | value;
-        pending += 5;
-        if pending >= 8 {
-            pending -= 8;
-            output[index] = (accumulator >> pending) as u8;
-            index += 1;
-        }
-    }
-    Ok(())
+    gnunet_types::base32::decode_exact_partial(input, output)
+        .map(|_| ())
+        .map_err(|error| match error {
+            gnunet_types::Error::Overflow => Error::Overflow,
+            _ => Error::InvalidValue,
+        })
 }
 
 #[cfg(test)]

@@ -1,14 +1,15 @@
 //! RPS execution over the original PROGRAM, Resolver and native source.
 use crate::input::{Selection, Settings};
-use gnunet_program_host::{program::Prepared, reporting::Reporter, shared_clock::SharedClock};
+use gnunet_program_host::{
+    broker::{Command, Session},
+    program::Prepared,
+    reporting::Reporter,
+    shared_clock::SharedClock,
+};
 use gnunet_rps_client_host::{Bounds, Client, EndpointSource, Epoch, Loss, Peer, Progress, Query};
-use gnunet_service_runtime::clock::RuntimeClock;
 use gnunet_service_startup::{ClientStartup, StopSignals};
 use std::{
-    cell::RefCell,
     future::{Future, poll_fn},
-    rc::Rc,
-    sync::Arc,
     task::Poll,
 };
 pub(super) type Failure = Box<dyn std::error::Error>;
@@ -39,38 +40,19 @@ impl std::error::Error for Failures {
             .or_else(|| self.cleanup.first().map(|e| e.as_ref()))
     }
 }
-struct Resolver {
-    driver: gnunet_resolver_broker::Driver<16, 1024>,
-    closed: bool,
-    reporter: Reporter,
-    dropped: Rc<RefCell<Option<Failure>>>,
-}
-impl Drop for Resolver {
-    fn drop(&mut self) {
-        if !self.closed
-            && let Err(error) = self.driver.disconnect()
-        {
-            self.reporter.warning(
-                "rps.resolver.drop",
-                format_args!("RPS canceled PROGRAM Resolver cleanup: {error}"),
-            );
-            *self.dropped.borrow_mut() = Some(Box::new(error));
-        }
-    }
-}
-struct Native {
+struct Native<'scope> {
     client: Client,
     closed: bool,
-    reporter: Reporter,
-    dropped: Rc<RefCell<Option<Failure>>>,
+    reporter: &'scope Reporter,
+    dropped: &'scope mut Option<Failure>,
 }
-impl Native {
+impl Native<'_> {
     fn close(&mut self) -> Loss {
         self.closed = true;
         self.client.close()
     }
 }
-impl Drop for Native {
+impl Drop for Native<'_> {
     fn drop(&mut self) {
         if !self.closed {
             let loss = self.client.close();
@@ -78,7 +60,7 @@ impl Drop for Native {
                 "rps.source.drop",
                 format_args!("RPS PROGRAM canceled original owner: {loss}"),
             );
-            *self.dropped.borrow_mut() = Some(Box::new(loss));
+            *self.dropped = Some(Box::new(loss));
         }
     }
 }
@@ -88,96 +70,26 @@ pub(super) async fn scheduled(
     clock: SharedClock,
     settings: Settings,
     selection: Selection,
-    reporter: Reporter,
+    reporter: &Reporter,
     startup: ClientStartup,
 ) -> Result<(), Failure> {
     if reporter.failed() {
         return Err("selected RPS Logger failed".into());
     }
     let signals = StopSignals::for_client(startup.parent)?;
-    let config = prepared.main().config.duplicate()?;
-    let canonical: Arc<dyn RuntimeClock> = Arc::new(clock.clone());
-    let live = gnunet_resolver_broker::LiveConfiguration::new(config);
-    let (mut context, resolver) = gnunet_resolver_broker::broker::<16, 1024>(
-        live.clone(),
-        settings.resolver,
-        gnunet_resolver_broker::native_profile()?,
-        canonical.clone(),
-    )?;
-    let dropped = Rc::new(RefCell::new(None));
-    let native_dropped = Rc::new(RefCell::new(None));
-    let resolver = Resolver {
-        driver: resolver,
-        closed: false,
-        reporter: reporter.clone(),
-        dropped: dropped.clone(),
-    };
-    let result = Rc::new(RefCell::new(None::<Result<(), Failure>>));
-    let receiving = result.clone();
-    let receipt = native_dropped.clone();
-    let program = prepared
-        .run_scheduled(&mut context, clock, 1, move |_main, scope| {
-            let destination = receiving.clone();
-            let stop = scope.clone();
-            if let Err(error) = scope.spawn(async move {
-                *destination.borrow_mut() = Some(
-                    run(Inputs {
-                        resolver,
-                        live,
-                        clock: canonical,
-                        settings,
-                        selection,
-                        reporter,
-                        dropped: receipt,
-                        signals,
-                    })
-                    .await,
-                );
-                if let Err(error) = stop.shutdown() {
-                    let original = destination.borrow_mut().take().and_then(Result::err);
-                    *destination.borrow_mut() = Some(Err(Box::new(Failures {
-                        original,
-                        cleanup: vec![Box::new(error)],
-                        retirement: None,
-                    })));
-                }
-            }) {
-                *receiving.borrow_mut() = Some(Err(Box::new(error)));
-                if let Err(error) = scope.shutdown() {
-                    let original = receiving.borrow_mut().take().and_then(Result::err);
-                    *receiving.borrow_mut() = Some(Err(Box::new(Failures {
-                        original,
-                        cleanup: vec![Box::new(error)],
-                        retirement: None,
-                    })));
-                }
-            }
-        })
-        .await;
-    let task = result
-        .borrow_mut()
-        .take()
-        .unwrap_or_else(|| Err("PROGRAM ended without RPS command completion".into()));
-    let program: Option<Failure> = match program {
-        Ok(1) => None,
-        Ok(code) => Some(format!("RPS PROGRAM returned {code}").into()),
-        Err(e) => Some(Box::new(e)),
-    };
-    let mut cleanup: Vec<Failure> = program.into_iter().collect();
-    if let Some(error) = dropped.borrow_mut().take() {
-        cleanup.push(error);
+    Command {
+        name: "RPS",
+        activity_site: "rps.resolver",
+        drop_site: "rps.resolver.drop",
     }
-    if let Some(loss) = native_dropped.borrow_mut().take() {
-        cleanup.push(loss);
-    }
-    match task {
-        Ok(()) if cleanup.is_empty() => Ok(()),
-        task => Err(Box::new(Failures {
-            original: task.err(),
-            cleanup,
-            retirement: None,
-        })),
-    }
+    .run(
+        prepared,
+        clock,
+        Default::default(),
+        reporter,
+        async move |session| run(session, settings, selection, reporter, signals).await,
+    )
+    .await
 }
 fn same(actual: &Epoch, expected: &Option<Epoch>) -> Result<(), Failure> {
     if expected.as_ref() != Some(actual) {
@@ -185,29 +97,21 @@ fn same(actual: &Epoch, expected: &Option<Epoch>) -> Result<(), Failure> {
     }
     Ok(())
 }
-struct Inputs {
-    resolver: Resolver,
-    live: gnunet_client_host::LiveConfiguration,
-    clock: Arc<dyn RuntimeClock>,
+async fn run(
+    session: Session<'_>,
     settings: Settings,
     selection: Selection,
-    reporter: Reporter,
-    dropped: Rc<RefCell<Option<Failure>>>,
-    signals: StopSignals,
-}
-async fn run(input: Inputs) -> Result<(), Failure> {
-    let Inputs {
-        mut resolver,
+    reporter: &Reporter,
+    mut signals: StopSignals,
+) -> Result<(), Failure> {
+    let Session {
         live,
         clock,
-        settings,
-        selection,
-        reporter,
-        dropped,
-        mut signals,
-    } = input;
+        mut resolver,
+        native_loss,
+    } = session;
     let bounds = Bounds::after(clock.as_ref(), settings.total)?;
-    let source = EndpointSource::live(live, b"rps", resolver.driver.context().resolution_context());
+    let source = EndpointSource::live(live, b"rps", resolver.context()?.resolution_context());
     let seed = match selection {
         Selection::Seed(peer) => Some(peer),
         _ => None,
@@ -223,8 +127,8 @@ async fn run(input: Inputs) -> Result<(), Failure> {
     let mut native = Native {
         client: Client::new(source, query, settings.native, bounds)?,
         closed: false,
-        reporter: reporter.clone(),
-        dropped,
+        reporter,
+        dropped: native_loss,
     };
     let mut samples = Vec::<Peer>::new();
     if let Selection::Sample(n) = selection {
@@ -233,8 +137,13 @@ async fn run(input: Inputs) -> Result<(), Failure> {
             return Err("RPS actual sample retention exceeds budget".into());
         }
     }
-    let mut output =
-        crate::output::Output::new(settings.output, settings.max_output, bounds, clock)?;
+    let mut output = gnunet_program_host::runtime::StdoutRecord::new(
+        "RPS",
+        settings.output,
+        settings.max_output,
+        bounds,
+        clock,
+    )?;
     let mut epoch = None::<Epoch>;
     let mut records = 0u64;
     let mut finishing = false;
@@ -246,9 +155,7 @@ async fn run(input: Inputs) -> Result<(), Failure> {
             Output(bool),
         }
         let result = {
-            let mut resolving = std::pin::pin!(resolver.driver.drive_waiting(None, |event| {
-                reporter.debug("rps.resolver", format_args!("RPS Resolver: {event:?}"))
-            }));
+            let mut resolving = std::pin::pin!(resolver.drive_waiting());
             poll_fn(|cx| {
                 reporter.register(cx);
                 if let Poll::Ready(result) = signals.poll_stop(cx) {
@@ -326,7 +233,7 @@ async fn run(input: Inputs) -> Result<(), Failure> {
                                 "seed locally whole-written, actual source closed: {loss}"
                             ),
                         );
-                        if let Err(e) = output.admit_seed(&peer) {
+                        if let Err(e) = crate::output::admit_seed(&mut output, &peer) {
                             break Err(e);
                         }
                         finishing = true;
@@ -371,7 +278,9 @@ async fn run(input: Inputs) -> Result<(), Failure> {
                         ) => true,
                         _ => break Err("unexpected RPS record mode".into()),
                     };
-                    if let Err(e) = output.admit_record(response.peers(), biased) {
+                    if let Err(e) =
+                        crate::output::admit_record(&mut output, response.peers(), biased)
+                    {
                         break Err(e);
                     }
                     records = next;
@@ -385,7 +294,7 @@ async fn run(input: Inputs) -> Result<(), Failure> {
                             if samples.len() != count {
                                 break Err("RPS incomplete original sampler request".into());
                             }
-                            if let Err(e) = output.admit_samples(&samples) {
+                            if let Err(e) = crate::output::admit_samples(&mut output, &samples) {
                                 break Err(e);
                             }
                             finishing = true;
@@ -419,10 +328,9 @@ async fn run(input: Inputs) -> Result<(), Failure> {
     if let Some(error) = output.abandoned() {
         cleanup.push(error);
     }
-    if let Err(error) = resolver.driver.disconnect() {
-        cleanup.push(Box::new(error));
+    if let Some(error) = resolver.retire() {
+        cleanup.push(error);
     }
-    resolver.closed = true;
     match outcome {
         Ok(()) if cleanup.is_empty() => Ok(()),
         outcome => Err(Box::new(Failures {

@@ -1,7 +1,6 @@
 //! Original DATASTORE server and dedicated worker settlement.
 use crate::{
     Failure, aggregate,
-    control::Control,
     reporting::Reports,
     settings::{ServiceSettings, Settings, Storage},
 };
@@ -18,7 +17,7 @@ use gnunet_program_host::policy::Level;
 use gnunet_service_runtime::{
     BoundListeners, clock::RuntimeClock, private_parents, service::ShutdownMode,
 };
-use gnunet_service_startup::ControlReceiver;
+use gnunet_service_startup::{ControlReceiver, StopSignals};
 use std::{
     error::Error,
     fmt,
@@ -78,7 +77,7 @@ pub(crate) async fn run<Ready: Future<Output = Result<(), Failure>>>(
         clock,
         reports,
     } = input;
-    let mut control = Control::new(parent)?;
+    let mut signals = StopSignals::new(parent)?;
     reports.startup_check()?;
     let Settings { storage, service } = settings;
     let storage_label = storage.to_string();
@@ -116,9 +115,13 @@ pub(crate) async fn run<Ready: Future<Output = Result<(), Failure>>>(
                 let driving = server.drive(&listeners, None, |event| reports.observe(event));
                 let mut driving = std::pin::pin!(driving);
                 poll_fn(|cx| {
-                    match control.poll(cx, reports) {
+                    reports.register(cx);
+                    if reports.failed() {
+                        return Poll::Ready(Ok(None));
+                    }
+                    match signals.poll_stop(cx) {
                         Poll::Ready(Ok(())) => return Poll::Ready(Ok(None)),
-                        Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                        Poll::Ready(Err(error)) => return Poll::Ready(Err(error.into_source())),
                         Poll::Pending => {}
                     }
                     driving.as_mut().poll(cx).map(|progress| Ok(Some(progress)))

@@ -16,7 +16,7 @@ use gnunet_pils_host::{service as pils_service, startup as pils_startup};
 use gnunet_service_runtime::{
     clock::{self, ClockSample, ClockSubscription, RuntimeClock, SystemClock},
     connection::Connection,
-    framing::{Accounting, Budget, Class, Framed, Limits as FrameLimits, ReadStep},
+    framing::{Class, Framed, Limits as FrameLimits, ReadStep},
     local::{Listener as UnixListener, Stream as UnixStream},
     service::Listener,
 };
@@ -231,16 +231,7 @@ fn hello() -> gnunet_pils::HelloLimits {
 fn fixture_framed(stream: UnixStream) -> Result<Framed<()>, Error> {
     Framed::new(
         Connection::from_unix(stream),
-        FrameLimits {
-            frame_bytes: MAX_MESSAGE_SIZE,
-            ordinary: Budget {
-                frames: 1,
-                bytes: MAX_MESSAGE_SIZE,
-            },
-            reserved: Budget::default(),
-            accounting: Accounting::Retained,
-            io_slice_bytes: MAX_MESSAGE_SIZE,
-        },
+        FrameLimits::single_frame(MAX_MESSAGE_SIZE, MAX_MESSAGE_SIZE),
     )
 }
 struct PilsFixture {

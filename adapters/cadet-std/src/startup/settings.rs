@@ -1,6 +1,6 @@
 use crate::server;
 use gnunet_cadet::service;
-use gnunet_config::Configuration;
+use gnunet_config::{Configuration, usize_or};
 use gnunet_service_runtime::{
     credentials::UnixAccess,
     service::{ServiceOptions, ShutdownMode},
@@ -10,11 +10,10 @@ use gnunet_types::Error as ProtocolError;
 use std::{error::Error, path::PathBuf, time::Duration};
 
 fn number(config: &Configuration, key: &[u8], default: usize) -> Result<usize, Box<dyn Error>> {
-    Ok(config
-        .get_optional_number(b"cadet-rust", key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(
+        config.get_optional_number(b"cadet-rust", key)?,
+        default,
+    )?)
 }
 fn access(config: &Configuration, key: &[u8]) -> Result<bool, Box<dyn Error>> {
     Ok(config.get_optional_yesno(b"cadet", key)?.unwrap_or(false))

@@ -136,6 +136,55 @@ fn original_clock_refusal_is_retained_without_hidden_sampling_or_resolution() ->
     })
 }
 #[test]
+fn overflowing_output_budget_never_subscribes_to_the_clock() -> Result<(), Failure> {
+    let ports = ports();
+    let mut instance = Instance::new();
+    let mut limits = Limits::default();
+    limits.output.bytes = usize::MAX;
+    assert!(matches!(
+        Client::new(&mut instance, source(ports.clone())?, limits),
+        Err(gnunet_dht_client_host::Error::Protocol(Error::Capacity))
+    ));
+    assert_eq!(ports.clock.subscriptions.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn timer_refusal_follows_the_connect_failure_and_survives_suspension() -> Result<(), Failure> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let ports = ports();
+            ports.clock.fail.store(false, Ordering::SeqCst);
+            let mut instance = Instance::new();
+            let mut client = Client::new(&mut instance, source(ports.clone())?, Limits::default())?;
+            assert!(matches!(
+                client.drive(None).await?,
+                Progress::ConnectRetry {
+                    retry_after: Duration::ZERO,
+                    ..
+                }
+            ));
+            assert_eq!(ports.timers.load(Ordering::SeqCst), 1);
+            let samples = ports.clock.samples.load(Ordering::SeqCst);
+            let first = refusal(client.drive(None).await.err().ok_or("missing refusal")?)?;
+            assert!(client.retire_io()?.is_none());
+            let second = refusal(client.drive(None).await.err().ok_or("lost refusal")?)?;
+            assert!(std::ptr::eq(first.cause(), second.cause()));
+            assert_eq!(ports.timers.load(Ordering::SeqCst), 1);
+            assert_eq!(ports.clock.samples.load(Ordering::SeqCst), samples);
+            client.recover_ports()?;
+            let retry = refusal(client.drive(None).await.err().ok_or("missing retry")?)?;
+            assert!(!std::ptr::eq(first.cause(), retry.cause()));
+            assert_eq!(ports.timers.load(Ordering::SeqCst), 2);
+            assert_eq!(ports.lookups.load(Ordering::SeqCst), 0);
+            Ok(())
+        })
+}
+
+#[test]
 fn dropping_unstarted_client_releases_exact_original_clock_listener() -> Result<(), Failure> {
     let ports = ports();
     let mut first = Instance::new();

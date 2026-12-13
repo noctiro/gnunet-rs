@@ -7,9 +7,10 @@ license.workspace = true
 
 [features]
 default = []
-alloc = []
+alloc = ["dep:gnunet-resources"]
 
 [dependencies]
+gnunet-resources = { workspace = true, features = ["alloc"], optional = true }
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
 

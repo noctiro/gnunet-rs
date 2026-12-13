@@ -3,7 +3,7 @@
 #[cfg(feature = "resolver-broker")]
 mod scheduled;
 #[cfg(feature = "resolver-broker")]
-pub use scheduled::run;
+pub use scheduled::{Completion, Shutdown, run, run_retained};
 
 #[cfg(feature = "parent-stop")]
 mod stop;

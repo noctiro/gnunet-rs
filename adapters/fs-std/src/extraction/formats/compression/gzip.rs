@@ -1,5 +1,6 @@
 //! RFC 1952 members over the shared bounded DEFLATE inflater.
 
+use super::super::split_nul;
 use gnunet_crypto::crc32_n;
 use gnunet_fs_codec::{DeflateFormat, Inflate};
 
@@ -44,8 +45,7 @@ fn header(input: &[u8]) -> Option<&[u8]> {
     }
     for flag in [0x08, 0x10] {
         if flags & flag != 0 {
-            let nul = rest.iter().position(|&byte| byte == 0)?;
-            rest = rest.get(nul + 1..)?;
+            (_, rest) = split_nul(rest)?;
         }
     }
     if flags & 0x02 != 0 {
@@ -57,4 +57,17 @@ fn header(input: &[u8]) -> Option<&[u8]> {
         rest = following;
     }
     Some(rest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::header;
+
+    #[test]
+    fn name_and_comment_require_separate_terminators_before_the_payload() {
+        let member = b"\x1f\x8b\x08\x18\0\0\0\0\0\xff\xff\0\0\0body";
+        assert_eq!(header(&member[..11]), None);
+        assert_eq!(header(&member[..12]), None);
+        assert_eq!(header(member), Some(b"\0body".as_slice()));
+    }
 }

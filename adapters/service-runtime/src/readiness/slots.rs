@@ -40,6 +40,7 @@ struct List {
 #[derive(Default)]
 struct State {
     entries: Vec<Entry>,
+    registrations: usize,
     ready: List,
     owner: Option<Waker>,
 }
@@ -50,16 +51,19 @@ impl State {
         self.ready.end.is_some()
     }
 
+    fn growth_target(&self, required: usize, limit: usize) -> usize {
+        self.entries
+            .capacity()
+            .saturating_mul(2)
+            .max(required)
+            .min(limit)
+    }
+
     fn reserve(&mut self, required: usize, limit: usize) -> Result<(), Error> {
-        let entries = &mut self.entries;
-        if entries.capacity() < required {
-            let capacity = entries
-                .capacity()
-                .saturating_mul(2)
-                .max(required)
-                .min(limit);
-            entries
-                .try_reserve_exact(capacity - entries.len())
+        if self.entries.capacity() < required {
+            let capacity = self.growth_target(required, limit);
+            self.entries
+                .try_reserve_exact(capacity - self.entries.len())
                 .map_err(|_| Error::Capacity)?;
         }
         Ok(())
@@ -194,6 +198,10 @@ impl ReadySlots {
     /// # Errors
     /// Returns overflow if the requested storage cannot be represented.
     pub fn storage_commitment_bytes(limit: usize) -> Result<usize, Error> {
+        Self::storage_bytes(limit, limit)
+    }
+
+    fn storage_bytes(capacity: usize, registrations: usize) -> Result<usize, Error> {
         // The two Arc counters precede the value in each allocation.
         fn shared<T>() -> Result<usize, Error> {
             let (layout, _) = Layout::new::<[usize; 2]>()
@@ -203,11 +211,49 @@ impl ReadySlots {
         }
 
         let inbox = shared::<Inbox>()?;
-        let entry = size_of::<Entry>() + shared::<Signal>()?;
-        limit
-            .checked_mul(entry)
+        let signals = registrations
+            .checked_mul(shared::<Signal>()?)
+            .ok_or(Error::Overflow)?;
+        capacity
+            .checked_mul(size_of::<Entry>())
+            .and_then(|bytes| bytes.checked_add(signals))
             .and_then(|bytes| bytes.checked_add(inbox))
             .ok_or(Error::Overflow)
+    }
+
+    /// Current inbox, slot capacity and live registrations. Retired wakers
+    /// retained by other owners are excluded, as in [`Self::storage_commitment_bytes`].
+    pub fn retained_bytes(&self) -> Result<usize, Error> {
+        let state = self.inbox.lock();
+        Self::storage_bytes(state.entries.capacity(), state.registrations)
+    }
+
+    /// Register an initially ready slot within a total queue storage budget.
+    /// A capacity refusal leaves the queue and its reservations unchanged.
+    pub fn register_bounded(&self, offset: usize, max_bytes: usize) -> Result<Waker, Error> {
+        let index = self.index(offset)?;
+        let mut state = self.inbox.lock();
+        if state.live(index) {
+            return Err(Error::Conflict);
+        }
+        let fixed = Self::storage_bytes(0, state.registrations + 1)?;
+        let capacity = max_bytes.checked_sub(fixed).ok_or(Error::Capacity)? / size_of::<Entry>();
+        if state.entries.capacity() > capacity || offset >= capacity {
+            return Err(Error::Capacity);
+        }
+        if offset >= state.entries.capacity() {
+            let target = state.growth_target(offset + 1, self.limit.min(capacity));
+            let mut replacement = Vec::new();
+            replacement
+                .try_reserve_exact(target)
+                .map_err(|_| Error::Capacity)?;
+            if replacement.capacity() > capacity {
+                return Err(Error::Capacity);
+            }
+            replacement.append(&mut state.entries);
+            state.entries = replacement;
+        }
+        self.install_in(&mut state, index, true)
     }
 
     /// Reserve storage for a slot before adopting its owner.
@@ -292,6 +338,7 @@ impl ReadySlots {
             index,
         });
         entry.signal = Some(Arc::clone(&signal));
+        state.registrations += 1;
         if ready {
             state.schedule(index);
         }
@@ -384,6 +431,7 @@ impl ReadySlots {
                 state.unlink(index);
             }
             state.entries[offset].signal = None;
+            state.registrations -= 1;
             while state
                 .entries
                 .last()
@@ -427,6 +475,39 @@ mod tests {
         fn wake(self: Arc<Self>) {
             self.0.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    #[test]
+    fn bounded_registration_charges_spare_slots_and_only_live_signals()
+    -> Result<(), gnunet_types::Error> {
+        let ready = ReadySlots::new(8)?;
+        let empty = ReadySlots::storage_commitment_bytes(0)?;
+        let one = ReadySlots::storage_commitment_bytes(1)?;
+        assert_eq!(ready.retained_bytes()?, empty);
+        assert_eq!(
+            ready.register_bounded(0, one - 1).err(),
+            Some(gnunet_types::Error::Capacity)
+        );
+        assert_eq!(ready.retained_bytes()?, empty);
+        let original = ready.register_bounded(0, one)?;
+        assert_eq!(ready.retained_bytes()?, one);
+        let sparse = ReadySlots::storage_bytes(3, 2)?;
+        drop(ready.register_bounded(2, sparse)?);
+        assert_eq!(ready.retained_bytes()?, sparse);
+        ready.remove(0);
+        assert_eq!(ready.retained_bytes()?, ReadySlots::storage_bytes(3, 1)?);
+        assert_eq!(
+            ready.register_bounded(1, sparse - 1).err(),
+            Some(gnunet_types::Error::Capacity)
+        );
+        drop(ready.register_bounded(1, sparse)?);
+        let three = ReadySlots::storage_commitment_bytes(3)?;
+        drop(ready.register_bounded(0, three)?);
+        assert_eq!(ready.retained_bytes()?, three);
+        original.wake();
+        ready.clear();
+        assert_eq!(ready.retained_bytes()?, empty);
+        Ok(())
     }
 
     #[test]

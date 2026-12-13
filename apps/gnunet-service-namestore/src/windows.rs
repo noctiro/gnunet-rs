@@ -1,5 +1,5 @@
 //! Native Windows bootstrap around the shared NAMESTORE protocol and worker owners.
-use super::{Failure, finish, foreground, lifecycle, settings};
+use super::{Failure, finish, foreground, settings};
 use gnunet_program_host::{
     logging::Logger,
     program::{Environment, PreparationIo},
@@ -72,7 +72,7 @@ pub(super) fn run() -> Result<(), Failure> {
         None => (None, None),
     };
     let reports = Reporter::new(logger, clock.clone());
-    let cleanup = lifecycle::Cleanup::default();
+    let mut cleanup = gnunet_program_host::broker::ResolverCleanup::default();
     let result = (|| -> Result<(), Failure> {
         if reports.failed() {
             return Ok(());
@@ -111,7 +111,7 @@ pub(super) fn run() -> Result<(), Failure> {
                 parent,
                 clock: clock.clone(),
                 reports: reports.clone(),
-                cleanup: cleanup.clone(),
+                cleanup: &mut cleanup,
             },
             async {
                 if let Some(writer) = &mut ready {
@@ -122,7 +122,8 @@ pub(super) fn run() -> Result<(), Failure> {
             },
         ))
     })();
-    let result = service::retain_diagnostic(cleanup.finish(result), reports.take_error());
+    let result =
+        service::retain_diagnostic(cleanup.finish("NAMESTORE", result), reports.take_error());
     let result = runtime.block_on(service::finish_startup(result, ready));
     finish(result, &reports)
 }

@@ -1,5 +1,7 @@
 //! Foveon CAMF rolling XOR and predictive metadata encodings.
 
+use fax::{BitReader, slice_reader};
+
 const COMPRESSED_HEADER_BYTES: usize = 32;
 const CODE_BYTES: usize = 28;
 
@@ -28,13 +30,11 @@ impl Encoding {
                 columns,
                 rows,
             } => {
-                let mut differences = Differences::read(encoded)?;
                 let samples = (size * 2).div_ceil(3);
-                if u64::from(columns) * u64::from(rows) < samples as u64
-                    || samples > differences.bits.remaining()
-                {
+                if u64::from(columns) * u64::from(rows) < samples as u64 {
                     return None;
                 }
+                let mut differences = differences(encoded, samples)?;
                 decoded.try_reserve_exact(size).ok()?;
                 let mut first = [[bias; 2]; 2];
                 let mut previous = [0; 2];
@@ -68,10 +68,7 @@ impl Encoding {
                 Some(decoded)
             }
             Self::Bytes { mut bias } => {
-                let mut differences = Differences::read(encoded)?;
-                if size > differences.bits.remaining() {
-                    return None;
-                }
+                let mut differences = differences(encoded, size)?;
                 decoded.try_reserve_exact(size).ok()?;
                 for _ in 0..size {
                     bias = bias.wrapping_add(differences.next()? as u8);
@@ -89,104 +86,56 @@ struct Code {
     magnitude: u8,
 }
 
-struct Differences<'a> {
-    codes: [Option<Code>; 256],
-    bits: Bits<'a>,
-}
-
-impl<'a> Differences<'a> {
-    fn read(encoded: &'a [u8]) -> Option<Self> {
-        let header = encoded.first_chunk::<COMPRESSED_HEADER_BYTES>()?;
-        let length = u32::from_le_bytes(*header.last_chunk::<4>()?) as usize;
-        let data =
-            encoded.get(COMPRESSED_HEADER_BYTES..COMPRESSED_HEADER_BYTES.checked_add(length)?)?;
-        let mut codes = [None; 256];
-        let mut end = false;
-        for (magnitude, &[length, code]) in
-            header[..CODE_BYTES].as_chunks::<2>().0.iter().enumerate()
-        {
-            if length == 0 {
-                end = true;
-                break;
-            }
-            let free = 8_u8.checked_sub(length)?;
-            let width = 1_usize << free;
-            let start = usize::from(code) & !(width - 1);
-            let entries = &mut codes[start..start + width];
-            if entries.iter().any(Option::is_some) {
-                return None;
-            }
-            entries.fill(Some(Code {
-                length,
-                magnitude: magnitude as u8,
-            }));
-        }
-        if !end || codes.iter().all(Option::is_none) {
-            return None;
-        }
-        Some(Self {
-            codes,
-            bits: Bits { data, offset: 0 },
-        })
+fn differences(encoded: &[u8], samples: usize) -> Option<impl Iterator<Item = i32> + '_> {
+    let header = encoded.first_chunk::<COMPRESSED_HEADER_BYTES>()?;
+    let length = u32::from_le_bytes(*header.last_chunk::<4>()?) as usize;
+    let data = encoded.get(COMPRESSED_HEADER_BYTES..)?.get(..length)?;
+    if samples > data.len().checked_mul(8)? {
+        return None;
     }
-
-    fn next(&mut self) -> Option<i32> {
-        let code = self.codes[usize::from(self.bits.prefix()?)]?;
-        self.bits.advance(usize::from(code.length))?;
+    let codes = code_table(header.first_chunk()?)?;
+    let mut reader = slice_reader(data);
+    Some((0..samples).map_while(move |_| {
+        let code = if let Some(prefix) = reader.peek(8) {
+            codes[usize::from(prefix)]?
+        } else {
+            let available = reader.bits_to_byte_boundary();
+            let prefix = reader.peek(available)? << (8 - available);
+            codes[usize::from(prefix)].filter(|code| code.length <= available)?
+        };
+        reader.consume(code.length).ok()?;
         if code.magnitude == 0 {
             return Some(0);
         }
-        let bits = u32::from(code.magnitude);
-        let value = i32::from(self.bits.read(code.magnitude)?);
-        Some(if value >= 1 << (bits - 1) {
+        let value = i32::from(reader.peek(code.magnitude)?);
+        reader.consume(code.magnitude).ok()?;
+        Some(if value >= 1 << (code.magnitude - 1) {
             value
         } else {
-            value + 1 - (1 << bits)
+            value + 1 - (1 << code.magnitude)
         })
-    }
+    }))
 }
 
-struct Bits<'a> {
-    data: &'a [u8],
-    offset: usize,
-}
-
-impl Bits<'_> {
-    fn remaining(&self) -> usize {
-        self.data.len() * 8 - self.offset
-    }
-
-    fn advance(&mut self, length: usize) -> Option<()> {
-        if length > self.remaining() {
+fn code_table(header: &[u8; CODE_BYTES]) -> Option<[Option<Code>; 256]> {
+    let mut codes = [None; 256];
+    for (magnitude, &[length, code]) in header.as_chunks::<2>().0.iter().enumerate() {
+        if length == 0 {
+            return (magnitude != 0).then_some(codes);
+        }
+        let free = 8_u8.checked_sub(length)?;
+        let width = 1_usize << free;
+        let start = usize::from(code) & !(width - 1);
+        let entries = &mut codes[start..start + width];
+        if entries.iter().any(Option::is_some) {
             return None;
         }
-        self.offset += length;
-        Some(())
+        entries.fill(Some(Code {
+            length,
+            magnitude: magnitude as u8,
+        }));
     }
-
-    fn prefix(&self) -> Option<u8> {
-        let offset = self.offset / 8;
-        let shift = self.offset % 8;
-        let first = *self.data.get(offset)?;
-        if shift == 0 {
-            return Some(first);
-        }
-        let next = self.data.get(offset + 1).copied().unwrap_or(0);
-        Some((first << shift) | (next >> (8 - shift)))
-    }
-
-    fn read(&mut self, length: u8) -> Option<u16> {
-        let mut remainder = length;
-        let mut value = 0;
-        while remainder != 0 {
-            let width = remainder.min(8);
-            let prefix = self.prefix()?;
-            self.advance(usize::from(width))?;
-            value = (value << width) | u16::from(prefix >> (8 - width));
-            remainder -= width;
-        }
-        Some(value)
-    }
+    None
 }
 
 #[cfg(test)]
@@ -220,6 +169,50 @@ mod tests {
                 .as_deref(),
             Some(&[0, 0, 255, 254][..])
         );
+    }
+
+    #[test]
+    fn short_final_codes_must_fit_but_need_no_lookahead_padding() {
+        let decode = |encoded: &[u8]| Encoding::Bytes { bias: 1 }.decode(encoded, 8);
+        assert_eq!(decode(&stream(&[0])), Some(vec![1; 8]));
+        assert_eq!(decode(&stream(&[1])), None);
+        assert_eq!(
+            decode(&stream(&[1, 0x80])),
+            Some(vec![1, 1, 1, 1, 1, 1, 1, 2])
+        );
+        let mut short_code = stream(&[1]);
+        short_code[2] = 3;
+        assert_eq!(decode(&short_code), None);
+    }
+
+    #[test]
+    fn reads_twelve_bit_magnitudes_across_byte_boundaries() {
+        let mut encoded = stream(&[0xcf, 0xff, 0xc0, 0]);
+        for symbol in 0..=12 {
+            encoded[2 * symbol] = 4;
+            encoded[2 * symbol + 1] = (symbol as u8) << 4;
+        }
+        assert_eq!(
+            Encoding::Bytes { bias: 0 }.decode(&encoded, 2),
+            Some(vec![255, 0])
+        );
+    }
+
+    #[test]
+    fn requires_a_nonempty_terminated_table_of_at_most_eight_bit_codes() {
+        let mut encoded = stream(&[0]);
+        let decode = |encoded: &[u8]| Encoding::Bytes { bias: 0 }.decode(encoded, 1);
+        encoded[0] = 0;
+        assert_eq!(decode(&encoded), None);
+        encoded[0] = 9;
+        assert_eq!(decode(&encoded), None);
+        let (entries, _) = encoded[..CODE_BYTES].as_chunks_mut::<2>();
+        for (index, entry) in entries.iter_mut().enumerate() {
+            *entry = [8, index as u8];
+        }
+        assert_eq!(decode(&encoded), None);
+        encoded[CODE_BYTES - 2] = 0;
+        assert_eq!(decode(&encoded), Some(vec![0]));
     }
 
     #[test]

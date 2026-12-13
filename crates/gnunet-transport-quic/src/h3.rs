@@ -61,20 +61,11 @@ pub enum Kind {
     Get,
 }
 /// Decimal content length, without NUL. Capacity failure leaves output intact.
-pub fn decimal(mut number: usize, out: &mut [u8]) -> Result<&[u8], Error> {
-    let mut digits = [0u8; 20];
-    let mut begin = digits.len();
-    loop {
-        begin -= 1;
-        digits[begin] = b'0' + (number % 10) as u8;
-        number /= 10;
-        if number == 0 {
-            break;
-        }
-    }
-    let len = digits.len() - begin;
-    let dst = out.get_mut(..len).ok_or(Error::Capacity)?;
-    dst.copy_from_slice(&digits[begin..]);
+pub fn decimal(number: usize, out: &mut [u8]) -> Result<&[u8], Error> {
+    let mut buffer = itoa::Buffer::new();
+    let digits = buffer.format(number).as_bytes();
+    let dst = out.get_mut(..digits.len()).ok_or(Error::Capacity)?;
+    dst.copy_from_slice(digits);
     Ok(dst)
 }
 /// Canonical official request fields. authority is the original peer address

@@ -14,11 +14,11 @@ pub use gnunet_service_runtime::credentials::UnixAccess;
 use gnunet_service_runtime::{
     accepted::{AcceptState, AcceptedConnection, SocketEvent},
     clock::RuntimeClock,
-    framing::{Accounting, Budget, Class, Framed, Limits as FrameLimits, OwnedFrame, ReadStep},
+    framing::{Class, Framed, Limits as FrameLimits, OwnedFrame, ReadStep},
     service::{Listener, PeerAddress, ServiceOptions, ShutdownMode},
 };
 use gnunet_types::{Error as ProtocolError, MonoInstant};
-use gnunet_wire::official::{MessageHeader, MessageType, cadet::Request};
+use gnunet_wire::official::{MAX_MESSAGE_SIZE, MessageHeader, MessageType, cadet::Request};
 use std::{
     fmt,
     future::{Future, poll_fn},
@@ -83,22 +83,13 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             clients: 128,
-            io_slice_bytes: 65535,
+            io_slice_bytes: MAX_MESSAGE_SIZE,
         }
     }
 }
 impl Limits {
     fn framing(self) -> FrameLimits {
-        FrameLimits {
-            frame_bytes: 65535,
-            ordinary: Budget {
-                frames: 1,
-                bytes: 65535,
-            },
-            reserved: Budget::default(),
-            accounting: Accounting::Retained,
-            io_slice_bytes: self.io_slice_bytes,
-        }
+        FrameLimits::single_frame(MAX_MESSAGE_SIZE, self.io_slice_bytes)
     }
 }
 /// Resource stage whose original work remains retained for retry or explicit close.

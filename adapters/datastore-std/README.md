@@ -95,9 +95,13 @@ The durable store uses metadata indexes,
 immutable UID value files, and checksummed WAL and checkpoints.
 Checkpoints and WAL records stream in bounded blocks. Recovery reuses its WAL
 buffers and builds the live UID directory directly in bounded metadata pages.
-Deletes compact the affected pages and update only the affected key buckets.
-After the last deletion, the UID, expiry and retention indexes each keep at
-most one empty metadata page for the next insertion. No value is retained.
+Single-value key buckets need no grouping buffer during bulk deletion. Large
+delete batches can reserve smaller key and heap-value tables before commit.
+If compaction cannot reserve space, deletion still proceeds in the original
+tables. A batch covering all live UIDs can discard the indexes together after
+commit. The database mutation, value cleanup and UID high-water mark are
+unchanged. After the last deletion, each ordered index retains at most one
+empty metadata page for reuse. No value is retained.
 `Store::open_and_fold` builds dependent state from the same checked value
 handles and returns it after the final namespace and WAL checks. The key index
 keeps a process-local hash and inline single UIDs. Reads and duplicate checks

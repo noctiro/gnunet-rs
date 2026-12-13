@@ -6,10 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 [features]
 default = []
-alloc = ["dep:miniz_oxide", "miniz_oxide/with-alloc"]
-fixed-zlib = ["dep:miniz_oxide"]
+alloc = ["dep:gnunet-types", "dep:miniz_oxide", "miniz_oxide/with-alloc"]
+fixed-zlib = ["dep:gnunet-types", "dep:miniz_oxide"]
 [dependencies]
-gnunet-types.workspace = true
+gnunet-types = { workspace = true, optional = true }
 miniz_oxide = { workspace = true, optional = true }
 [lints]
 workspace = true

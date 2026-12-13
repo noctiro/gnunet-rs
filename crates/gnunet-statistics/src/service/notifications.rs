@@ -116,6 +116,8 @@ impl Queue {
 pub(super) struct Notifications<const N: usize> {
     pub(super) slots: Slots<Queued, N>,
     order: Queue,
+    #[cfg(feature = "alloc")]
+    reclaim_on_drain: bool,
 }
 
 impl<const N: usize> Notifications<N> {
@@ -123,6 +125,8 @@ impl<const N: usize> Notifications<N> {
         Self {
             slots: Slots::new(),
             order: Queue::EMPTY,
+            #[cfg(feature = "alloc")]
+            reclaim_on_drain: false,
         }
     }
 
@@ -131,6 +135,7 @@ impl<const N: usize> Notifications<N> {
         Self {
             slots: Slots::allocated(),
             order: Queue::EMPTY,
+            reclaim_on_drain: false,
         }
     }
 
@@ -189,6 +194,14 @@ impl<const N: usize> Notifications<N> {
             self.remove_first_for(owner, slot);
         }
     }
+
+    #[cfg(feature = "alloc")]
+    pub(super) fn reclaim_after_disconnect(&mut self, watches: usize) {
+        self.reclaim_on_drain = self.order.first.is_some();
+        if !self.reclaim_on_drain {
+            self.slots.reclaim(watches.max(4), 0);
+        }
+    }
 }
 
 impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: usize>
@@ -207,6 +220,10 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
         let notification = self.events.slots[slot].notification(&self.watches)?;
         let client = &mut self.clients[notification.client.0.index as usize];
         self.events.remove_first_for(&mut client.events, slot);
+        #[cfg(feature = "alloc")]
+        if self.events.reclaim_on_drain && self.events.order.first.is_none() {
+            self.events.reclaim_after_disconnect(self.watches.len());
+        }
         Some(notification)
     }
 }

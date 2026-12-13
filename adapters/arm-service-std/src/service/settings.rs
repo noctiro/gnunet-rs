@@ -2,7 +2,7 @@
 use super::{Failure, shutdown::Grace};
 use crate::{reactor, registry};
 use gnunet_arm_core::wire::ArmAbi;
-use gnunet_config::{Configuration, ProcessEnvironment};
+use gnunet_config::{Configuration, ProcessEnvironment, usize_or};
 use gnunet_service_runtime::{
     LocalListenerAccess,
     credentials::UnixAccess,
@@ -12,10 +12,7 @@ use gnunet_service_runtime::{
 };
 use std::{path::PathBuf, time::Duration};
 fn number(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(c.get_optional_number(b"arm-rust", key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(c.get_optional_number(b"arm-rust", key)?, default)?)
 }
 fn duration(c: &Configuration, key: &[u8], default: Duration) -> Result<Duration, Failure> {
     let d = c

@@ -78,7 +78,7 @@ impl Drop for Original<'_> {
     }
 }
 async fn completion<'a>(
-    control: &mut Control,
+    control: &mut Control<'_>,
     native: &mut Original<'a>,
     original: ns::Operation<'a>,
 ) -> Result<ns::Completion<'a>, Failure> {
@@ -129,7 +129,7 @@ async fn completion<'a>(
     }
 }
 pub(super) async fn prepend(
-    control: &mut Control,
+    control: &mut Control<'_>,
     source: ns::EndpointSource,
     secret: ns::SecretKey,
     label: &[u8],

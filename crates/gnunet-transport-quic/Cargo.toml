@@ -11,6 +11,7 @@ alloc = ["dep:gnunet-resources", "zeroize/alloc"]
 gnunet-resources = { workspace = true, features = ["alloc"], optional = true }
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
+itoa.workspace = true
 zeroize.workspace = true
 [lints]
 workspace = true

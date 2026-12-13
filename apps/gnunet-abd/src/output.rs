@@ -76,7 +76,7 @@ impl Buffer {
     }
 }
 
-pub(super) async fn write(control: &mut Control, bytes: &[u8]) -> Result<(), Failure> {
+pub(super) async fn write(control: &mut Control<'_>, bytes: &[u8]) -> Result<(), Failure> {
     let previous = control.facts.borrow().output_bytes;
     if previous
         .checked_add(bytes.len())

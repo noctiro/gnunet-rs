@@ -1,11 +1,10 @@
 //! Original SETI/CADET owners under explicit standard SERVICE startup.
-use crate::{
-    lifecycle::{Cleanup, Resolver},
-    settings::{Settings, filled},
-};
+use crate::settings::{Settings, filled};
 use gnunet_cadet_host::{self as cadet, EndpointSource};
 use gnunet_config::Configuration;
-use gnunet_program_host::{policy::Level, reporting::Reporter, shared_clock::SharedClock};
+use gnunet_program_host::{
+    broker::ResolverCleanup, policy::Level, reporting::Reporter, shared_clock::SharedClock,
+};
 use gnunet_resolver_broker::{LiveConfiguration, broker, native_profile};
 use gnunet_service_runtime::{
     BoundListeners, accepted::SocketEvent, clock::RuntimeClock, service::ShutdownMode,
@@ -193,7 +192,7 @@ pub(super) struct Inputs<'a> {
     pub clock: SharedClock,
     pub reports: Reporter,
     pub ready: gnunet_program_host::service::native::Readiness<'a>,
-    pub cleanup: Cleanup,
+    pub cleanup: &'a mut ResolverCleanup,
 }
 #[expect(
     clippy::too_many_lines,
@@ -232,7 +231,7 @@ pub(super) async fn run(input: Inputs<'_>) -> Result<(), Cause> {
         native_profile()?,
         clock.clone(),
     )?;
-    let mut resolver = Resolver::new(original_resolver, cleanup.clone());
+    let mut resolver = cleanup.attach(original_resolver, "seti.resolver.activity");
     let mut instance = core::Instance::new();
     let mut clients = filled(settings.native.clients, core::ClientSlot::new)?;
     let mut sets = filled(settings.sets, core::SetSlot::new)?;
@@ -462,8 +461,7 @@ pub(super) async fn run(input: Inputs<'_>) -> Result<(), Cause> {
     .await;
     let mut observing = |event| observations.observe(event, &reports);
     let stopped = server.close(&mut observing);
-    resolver.close();
-    let resolver_error = cleanup.take_error();
+    let resolver_error = resolver.retire();
     let original = outcome.err();
     let entropy = random.first.take().map(EntropyFailure);
     let backend = stopped.backend.map(BackendLoss::from);

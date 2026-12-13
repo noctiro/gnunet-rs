@@ -12,8 +12,8 @@ use gnunet_client_host::{
 use gnunet_service_runtime::{
     clock::RuntimeClock,
     framing::{
-        Accounting, AdmissionFailure, Budget, Class, Limits as FrameLimits, ReadStep,
-        ReceiveLayout, ReceiveStorage, WriteProgress,
+        AdmissionFailure, Class, Limits as FrameLimits, ReadStep, ReceiveLayout, ReceiveStorage,
+        WriteProgress,
     },
 };
 use gnunet_types::{Error as ProtocolError, Rejected};
@@ -72,16 +72,7 @@ impl Limits {
         Ok(())
     }
     fn framing(self) -> FrameLimits {
-        FrameLimits {
-            frame_bytes: self.frame_bytes,
-            ordinary: Budget {
-                frames: 1,
-                bytes: self.frame_bytes,
-            },
-            reserved: Budget::default(),
-            accounting: Accounting::Retained,
-            io_slice_bytes: self.io_slice_bytes,
-        }
+        FrameLimits::single_frame(self.frame_bytes, self.io_slice_bytes)
     }
     fn pure(self) -> PureLimits {
         PureLimits {

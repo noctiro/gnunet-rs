@@ -7,12 +7,11 @@ license.workspace = true
 
 [dependencies]
 gnunet-zoneimport-host.workspace = true
-gnunet-program-host = { workspace = true, features = ["resolver-broker", "binary-io"] }
+gnunet-program-host = { workspace = true, features = ["resolver-broker", "parent-stop", "binary-io"] }
 gnunet-client-host.workspace = true
 gnunet-config.workspace = true
 gnunet-native.workspace = true
 gnunet-resolver-broker.workspace = true
-gnunet-service-runtime.workspace = true
 gnunet-service-startup.workspace = true
 gnunet-statistics-host.workspace = true
 gnunet-wire.workspace = true

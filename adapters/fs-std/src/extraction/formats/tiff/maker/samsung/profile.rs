@@ -1,6 +1,6 @@
 //! Camera model rules for Samsung RAW MakerNotes.
 
-use crate::extraction::formats::camera;
+use crate::extraction::formats::{camera, split_nul};
 use std::borrow::Cow;
 
 #[derive(Clone, Copy)]
@@ -176,11 +176,9 @@ pub(super) enum Firmware {
 impl Firmware {
     pub(super) fn accepts(self, bytes: &[u8]) -> bool {
         let digit = |value: &u8| value.is_ascii_digit();
-        let Some(end) = bytes.iter().position(|&byte| byte == 0) else {
+        let Some((name, padding)) = split_nul(bytes) else {
             return false;
         };
-        let (name, terminator_and_padding) = bytes.split_at(end);
-        let padding = &terminator_and_padding[1..];
         let prefixed_version = |prefix: &[u8]| {
             name.strip_prefix(prefix).is_some_and(|version| {
                 matches!(version, [a, b, b'.', c, d] if [a, b, c, d].into_iter().all(digit))

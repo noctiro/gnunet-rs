@@ -11,8 +11,8 @@
 #![forbid(unsafe_code)]
 
 pub use gnunet_eddsa as eddsa;
-pub use gnunet_hash::crc32_n;
 pub use gnunet_hash::fingerprint;
+pub use gnunet_hash::{crc32_n, crc32_parts};
 #[cfg(feature = "zone-keys")]
 pub mod gns;
 #[cfg(feature = "pow")]

@@ -1,12 +1,35 @@
 //! Public scalar conversions and wildcard includes at their final boundaries.
 
-use gnunet_config::{Configuration, Error, parse_size};
+use gnunet_config::{Configuration, Error, parse_size, usize_or};
 use std::{
     ffi::OsStr,
     fs, io,
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
 };
+
+#[test]
+fn native_limits_default_only_when_missing() -> Result<(), Box<dyn std::error::Error>> {
+    let mut config = Configuration::default();
+    config.deserialize(b"[policy]\ncount = 0\nbytes = 2 KiB\n", None)?;
+    assert_eq!(
+        usize_or(config.get_optional_number(b"policy", b"count")?, 7)?,
+        0
+    );
+    assert_eq!(
+        usize_or(config.get_optional_size(b"policy", b"bytes")?, 7)?,
+        2048
+    );
+    config.set_value(b"policy", b"count", None)?;
+    assert_eq!(
+        usize_or(config.get_optional_number(b"policy", b"count")?, 7)?,
+        7
+    );
+    assert_eq!(usize_or(Some(u64::try_from(usize::MAX)?), 7)?, usize::MAX);
+    #[cfg(target_pointer_width = "32")]
+    assert!(usize_or(Some(1_u64 << 32), 7).is_err());
+    Ok(())
+}
 
 #[test]
 fn optional_scalars_default_only_on_absence() -> Result<(), Error> {

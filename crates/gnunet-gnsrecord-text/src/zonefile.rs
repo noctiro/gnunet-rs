@@ -5,7 +5,7 @@
 //! The caller synchronously converts `Record::value` through the existing Codec
 //! before awaiting any original IDENTITY/NAMESTORE operation. A later error
 //! does not roll back earlier events or turn the whole zonefile into a transaction.
-use crate::{Error, RecordType, typename_to_number};
+use crate::{Error, RecordType, helpers::Fields, typename_to_number};
 use core::{fmt, ops::Range};
 const NAME_BYTES: usize = 256;
 /// Explicit finite work/retention limits, independent of service queue capacity.
@@ -115,10 +115,9 @@ enum Parsed {
 /// small fixed name arrays. No OS, allocation, IDNA backend, clock or worker is
 /// hidden here. Initial validation is resource/UTF-8/NUL only, not a syntax pass.
 pub struct Parser<'input, 'scratch> {
-    input: &'input str,
+    lines: core::str::SplitInclusive<'input, char>,
     scratch: &'scratch mut [u8],
     limits: Limits,
-    offset: usize,
     line: usize,
     current_line: usize,
     used: usize,
@@ -157,10 +156,9 @@ impl<'input, 'scratch> Parser<'input, 'scratch> {
             return Err(fault(Error::Capacity));
         }
         let mut parser = Self {
-            input,
+            lines: input.split_inclusive('\n'),
             scratch,
             limits,
-            offset: 0,
             line: 1,
             current_line: 1,
             used: 0,
@@ -248,31 +246,28 @@ impl<'input, 'scratch> Parser<'input, 'scratch> {
                 self.finished = true;
                 return Ok(Parsed::End);
             }
-            let text =
-                core::str::from_utf8(&self.scratch[..self.used]).map_err(|_| Error::Malformed)?;
-            let mut cursor = 0;
-            let Some(first) = token(text, &mut cursor) else {
+            let text = core::str::from_utf8(&self.scratch[..self.used])
+                .map_err(|_| Error::Malformed)?
+                .trim_ascii_end();
+            if text.is_empty() {
                 continue;
-            };
-            let head = &text[first];
+            }
+            let mut fields = Fields::new(text);
+            let head = fields.next()?;
             if head.eq_ignore_ascii_case("$ORIGIN") {
-                let value = token(text, &mut cursor).ok_or(Error::Malformed)?;
-                if token(text, &mut cursor).is_some() {
-                    return Err(Error::Malformed);
-                }
+                let value = fields.next()?;
+                fields.end()?;
                 self.origin_len =
-                    set_origin(&text[value], &mut self.origin, self.limits.name_bytes, true)?;
+                    set_origin(value, &mut self.origin, self.limits.name_bytes, true)?;
                 // Every origin directive is a real flush boundary. The C owner
                 // inheritance string survives it; only this contiguous set resets.
                 self.group_records = 0;
                 return Ok(Parsed::Origin(false));
             }
             if head.eq_ignore_ascii_case("$TTL") {
-                let value = token(text, &mut cursor).ok_or(Error::Malformed)?;
-                if token(text, &mut cursor).is_some() {
-                    return Err(Error::Malformed);
-                }
-                self.ttl = ttl(&text[value])?;
+                let value = fields.next()?;
+                fields.end()?;
+                self.ttl = ttl(value)?;
                 continue;
             }
             if head.starts_with('$') {
@@ -292,20 +287,14 @@ impl<'input, 'scratch> Parser<'input, 'scratch> {
                 same = &self.owner[..self.owner_len] == owner.as_bytes();
                 self.owner[..owner.len()].copy_from_slice(owner.as_bytes());
                 self.owner_len = owner.len();
-                let class = token(text, &mut cursor).ok_or(Error::Malformed)?;
-                if !text[class].eq_ignore_ascii_case("IN") {
+                if !fields.next()?.eq_ignore_ascii_case("IN") {
                     return Err(Error::Unsupported);
                 }
             } else if self.owner_len == 0 {
                 return Err(Error::InvalidInput);
             }
-            let kind = token(text, &mut cursor).ok_or(Error::Malformed)?;
-            let kind = typename_to_number(&text[kind]).ok_or(Error::Unsupported)?;
-            skip(text, &mut cursor);
-            let end = text
-                .trim_end_matches(|c: char| c.is_ascii_whitespace())
-                .len();
-            let value = cursor.min(end)..end;
+            let kind = typename_to_number(fields.next()?).ok_or(Error::Unsupported)?;
+            let value = text.len() - fields.rest().len()..text.len();
             let group_records = if same {
                 self.group_records.checked_add(1).ok_or(Error::Overflow)?
             } else {
@@ -330,113 +319,62 @@ impl<'input, 'scratch> Parser<'input, 'scratch> {
     fn logical(&mut self) -> Result<bool, Error> {
         self.used = 0;
         let mut quoted = false;
-        let mut escaped = false;
         let mut depth = 0usize;
-        let mut comment = false;
-        let mut physical = 0usize;
-        let mut started = false;
-        let mut physical_start = true;
-        while self.offset < self.input.len() {
-            let byte = self.input.as_bytes()[self.offset];
-            self.offset += 1;
-            if byte == b'\n' {
-                self.line = self.line.checked_add(1).ok_or(Error::Overflow)?;
-                physical = 0;
-                comment = false;
-                escaped = false;
-                physical_start = true;
-                if depth == 0 {
-                    if quoted {
-                        return Err(Error::Malformed);
+        while let Some(raw) = self.lines.next() {
+            self.line += 1;
+            let line = match raw.strip_suffix('\n') {
+                Some(line) => line.strip_suffix('\r').unwrap_or(line),
+                None => raw,
+            };
+            let bytes = &line.as_bytes()[..line.len().min(self.limits.line_bytes)];
+            let bytes = if quoted {
+                bytes
+            } else {
+                bytes.trim_ascii_start()
+            };
+            let mut escaped = false;
+            for &byte in bytes {
+                match byte {
+                    _ if escaped => escaped = false,
+                    b'\\' => escaped = true,
+                    b'"' => quoted = !quoted,
+                    b';' if !quoted => break,
+                    b'(' if !quoted => {
+                        depth += 1;
+                        if depth > self.limits.depth {
+                            return Err(Error::Capacity);
+                        }
                     }
-                    return Ok(true);
+                    b')' if !quoted => depth = depth.checked_sub(1).ok_or(Error::Malformed)?,
+                    _ => {}
                 }
-                self.byte(b' ')?;
-                continue;
+                self.byte(byte)?;
             }
-            if byte == b'\r' && self.input.as_bytes().get(self.offset) == Some(&b'\n') {
-                continue;
-            }
-            physical = physical.checked_add(1).ok_or(Error::Overflow)?;
-            if physical > self.limits.line_bytes {
+            if line.len() > self.limits.line_bytes {
                 return Err(Error::Capacity);
             }
-            started = true;
-            if physical_start && !quoted && byte.is_ascii_whitespace() {
-                continue;
-            }
-            physical_start = false;
-            if comment {
-                continue;
-            }
-            if escaped {
-                self.byte(byte)?;
-                escaped = false;
-                continue;
-            }
-            if byte == b'\\' {
-                self.byte(byte)?;
-                escaped = true;
-                continue;
-            }
-            if byte == b'"' {
-                quoted = !quoted;
-                self.byte(byte)?;
-                continue;
-            }
-            if !quoted {
-                if byte == b';' {
-                    comment = true;
-                    continue;
+            if depth == 0 {
+                if quoted {
+                    return Err(Error::Malformed);
                 }
-                if byte == b'(' {
-                    depth = depth.checked_add(1).ok_or(Error::Overflow)?;
-                    if depth > self.limits.depth {
-                        return Err(Error::Capacity);
-                    }
-                } else if byte == b')' {
-                    depth = depth.checked_sub(1).ok_or(Error::Malformed)?;
-                }
+                return Ok(true);
             }
-            self.byte(byte)?;
+            if !raw.ends_with('\n') {
+                return Err(Error::Malformed);
+            }
+            self.byte(b' ')?;
         }
-        if quoted || depth != 0 {
+        if depth != 0 {
             return Err(Error::Malformed);
         }
-        Ok(started)
+        Ok(false)
     }
-}
-fn skip(text: &str, cursor: &mut usize) {
-    while text
-        .as_bytes()
-        .get(*cursor)
-        .is_some_and(u8::is_ascii_whitespace)
-    {
-        *cursor += 1;
-    }
-}
-fn token(text: &str, cursor: &mut usize) -> Option<Range<usize>> {
-    skip(text, cursor);
-    let start = *cursor;
-    while text
-        .as_bytes()
-        .get(*cursor)
-        .is_some_and(|b| !b.is_ascii_whitespace())
-    {
-        *cursor += 1;
-    }
-    (start != *cursor).then_some(start..*cursor)
 }
 fn ttl(text: &str) -> Result<u64, Error> {
     if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
         return Err(Error::Malformed);
     }
-    let seconds = text.bytes().try_fold(0u64, |value, byte| {
-        value
-            .checked_mul(10)
-            .and_then(|value| value.checked_add(u64::from(byte - b'0')))
-            .ok_or(Error::Overflow)
-    })?;
+    let seconds = text.parse::<u64>().map_err(|_| Error::Overflow)?;
     seconds
         .checked_mul(1_000_000)
         .filter(|value| *value < u64::MAX)

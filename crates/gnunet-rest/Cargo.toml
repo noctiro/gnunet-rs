@@ -10,6 +10,8 @@ default = []
 oidc = ["dep:gnunet-reclaim", "dep:gnunet-crypto", "dep:zeroize"]
 
 [dependencies]
+base64ct.workspace = true
+memchr.workspace = true
 gnunet-reclaim = { workspace = true, optional = true }
 gnunet-crypto = { workspace = true, features = ["zone-keys"], optional = true }
 zeroize = { workspace = true, optional = true }

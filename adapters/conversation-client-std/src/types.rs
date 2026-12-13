@@ -1,6 +1,4 @@
-use gnunet_service_runtime::framing::{
-    Accounting, Budget, Limits as Framing, MAX_MESSAGE_SIZE, OwnedFrame,
-};
+use gnunet_service_runtime::framing::{Limits as Framing, MAX_MESSAGE_SIZE, OwnedFrame};
 use gnunet_types::Error as Fault;
 use gnunet_wire::official::{HEADER_LEN, conversation::LOCAL_AUDIO_PREFIX_LEN};
 use std::{fmt, io, sync::Arc, time::Duration};
@@ -430,15 +428,6 @@ impl Limits {
         Ok(())
     }
     pub(crate) fn framing(self) -> Framing {
-        Framing {
-            frame_bytes: self.frame_bytes,
-            ordinary: Budget {
-                frames: 1,
-                bytes: self.frame_bytes,
-            },
-            reserved: Budget::default(),
-            accounting: Accounting::Retained,
-            io_slice_bytes: self.io_slice_bytes,
-        }
+        Framing::single_frame(self.frame_bytes, self.io_slice_bytes)
     }
 }

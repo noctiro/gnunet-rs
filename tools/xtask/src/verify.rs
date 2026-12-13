@@ -138,6 +138,7 @@ fn commands(stage: Stage) -> Vec<Vec<&'static str>> {
             "--",
             "cargo_selection::",
             "checks::",
+            "conformance::tests::",
             "profiles::",
             "node_stage::tests::",
             "node_stage::build::tests::",

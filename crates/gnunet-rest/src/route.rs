@@ -483,6 +483,16 @@ impl<'a> Query<'a> {
         self.raw
     }
 
+    pub(super) fn fields(self) -> impl Iterator<Item = (&'a [u8], &'a [u8])> {
+        self.raw
+            .split(|byte| *byte == b'&')
+            .filter(|part| !part.is_empty())
+            .map(|part| match part.iter().position(|byte| *byte == b'=') {
+                Some(equal) => (&part[..equal], &part[equal + 1..]),
+                None => (part, &[][..]),
+            })
+    }
+
     /// Decode exact original bytes of one query value. Values may contain
     /// control/non-UTF8 bytes for raw `/sign` data; NUL is refused because the
     /// official consumer uses a C string. Keys remain strict UTF8 text.
@@ -492,24 +502,7 @@ impl<'a> Query<'a> {
         key_scratch: &mut [u8],
         out: &mut [u8],
     ) -> Result<Option<usize>, Error> {
-        let mut found = None;
-        for part in self.raw.split(|b| *b == b'&').filter(|p| !p.is_empty()) {
-            let equal = part.iter().position(|b| *b == b'=').unwrap_or(part.len());
-            let n = decode(&part[..equal], key_scratch, true)?;
-            if &key_scratch[..n] != key {
-                continue;
-            }
-            if found.is_some() {
-                return Err(Error::Conflict);
-            }
-            let input = if equal < part.len() {
-                &part[equal + 1..]
-            } else {
-                &[]
-            };
-            found = Some(decode_octets(input, out, true)?);
-        }
-        Ok(found)
+        self.lookup(key, key_scratch, out, Component::QueryBytes)
     }
     /// Decode one exact public key into caller output. Duplicate decoded keys
     /// are refused as Conflict rather than selecting an ambiguous authorization
@@ -520,25 +513,26 @@ impl<'a> Query<'a> {
         key_scratch: &mut [u8],
         value_out: &mut [u8],
     ) -> Result<Option<usize>, Error> {
+        self.lookup(key, key_scratch, value_out, Component::QueryText)
+    }
+
+    fn lookup(
+        self,
+        key: &[u8],
+        key_scratch: &mut [u8],
+        out: &mut [u8],
+        component: Component,
+    ) -> Result<Option<usize>, Error> {
         let mut found = None;
-        for part in self.raw.split(|b| *b == b'&').filter(|p| !p.is_empty()) {
-            let equal = part.iter().position(|b| *b == b'=').unwrap_or(part.len());
-            let n = decode(&part[..equal], key_scratch, true)?;
-            if &key_scratch[..n] != key {
+        for (name, value) in self.fields() {
+            let len = Component::QueryText.decode(name, key_scratch)?;
+            if &key_scratch[..len] != key {
                 continue;
             }
             if found.is_some() {
                 return Err(Error::Conflict);
             }
-            found = Some(decode(
-                if equal < part.len() {
-                    &part[equal + 1..]
-                } else {
-                    &[]
-                },
-                value_out,
-                true,
-            )?);
+            found = Some(component.decode(value, out)?);
         }
         Ok(found)
     }
@@ -552,73 +546,58 @@ impl core::fmt::Debug for Query<'_> {
 /// Capacity refusal changes nothing. Syntax failure may write scratch, which
 /// belongs to the original caller and must be erased if it contains private data.
 pub fn decode(input: &[u8], out: &mut [u8], plus: bool) -> Result<usize, Error> {
-    let n = decoded_len(input)?;
-    let out = out.get_mut(..n).ok_or(Error::Capacity)?;
-    let mut at = 0;
-    let mut written = 0;
-    while at < input.len() {
-        let b = if input[at] == b'%' {
-            let b = (hex(input[at + 1])? << 4) | hex(input[at + 2])?;
-            at += 3;
-            b
-        } else {
-            let b = input[at];
-            at += 1;
-            if plus && b == b'+' { b' ' } else { b }
-        };
-        if b == 0 || b < 0x20 || b == 0x7f {
-            return Err(Error::Malformed);
-        }
-        out[written] = b;
-        written += 1;
-    }
-    core::str::from_utf8(out).map_err(|_| Error::Malformed)?;
-    Ok(n)
+    let kind = if plus {
+        Component::QueryText
+    } else {
+        Component::Path
+    };
+    kind.decode(input, out)
 }
-fn decoded_len(input: &[u8]) -> Result<usize, Error> {
-    let mut n = 0usize;
-    let mut at = 0;
-    while at < input.len() {
-        if input[at] == b'%' {
-            hex(*input.get(at + 1).ok_or(Error::Malformed)?)?;
-            hex(*input.get(at + 2).ok_or(Error::Malformed)?)?;
-            at += 3;
-        } else {
-            at += 1;
-        }
-        n = n.checked_add(1).ok_or(Error::Overflow)?;
-    }
-    Ok(n)
+
+#[derive(Clone, Copy)]
+enum Component {
+    Path,
+    QueryText,
+    QueryBytes,
 }
-fn hex(b: u8) -> Result<u8, Error> {
-    match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(Error::Malformed),
+
+impl Component {
+    fn decode(self, input: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+        let len = decoded_len(input)?;
+        let out = out.get_mut(..len).ok_or(Error::Capacity)?;
+        let text = !matches!(self, Self::QueryBytes);
+        let decoded = percent_bytes(input, !matches!(self, Self::Path));
+        for (slot, byte) in out.iter_mut().zip(decoded) {
+            let byte = byte?;
+            if byte == 0 || (text && byte.is_ascii_control()) {
+                return Err(Error::Malformed);
+            }
+            *slot = byte;
+        }
+        if text {
+            core::str::from_utf8(out).map_err(|_| Error::Malformed)?;
+        }
+        Ok(len)
     }
 }
 
-fn decode_octets(input: &[u8], out: &mut [u8], plus: bool) -> Result<usize, Error> {
-    let n = decoded_len(input)?;
-    let out = out.get_mut(..n).ok_or(Error::Capacity)?;
-    let mut at = 0;
-    let mut written = 0;
-    while at < input.len() {
-        let b = if input[at] == b'%' {
-            let b = (hex(input[at + 1])? << 4) | hex(input[at + 2])?;
-            at += 3;
-            b
-        } else {
-            let b = input[at];
-            at += 1;
-            if plus && b == b'+' { b' ' } else { b }
-        };
-        if b == 0 {
-            return Err(Error::Malformed);
-        }
-        out[written] = b;
-        written += 1;
-    }
-    Ok(n)
+fn decoded_len(input: &[u8]) -> Result<usize, Error> {
+    percent_bytes(input, false).try_fold(0, |len, byte| byte.map(|_| len + 1))
+}
+
+pub(super) fn percent_bytes(input: &[u8], plus: bool) -> impl Iterator<Item = Result<u8, Error>> {
+    let mut bytes = input.iter().copied();
+    core::iter::from_fn(move || {
+        Some(match bytes.next()? {
+            b'%' => {
+                let mut digit = || char::from(bytes.next()?).to_digit(16);
+                digit()
+                    .zip(digit())
+                    .map(|(high, low)| ((high << 4) | low) as u8)
+                    .ok_or(Error::Malformed)
+            }
+            b'+' if plus => Ok(b' '),
+            byte => Ok(byte),
+        })
+    })
 }

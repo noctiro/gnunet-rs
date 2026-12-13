@@ -4,8 +4,8 @@ use gnunet_client_host::channel::{Channel, ConnectionStep};
 use gnunet_service_runtime::{
     clock::{Deadline, RuntimeClock},
     framing::{
-        Accounting, Budget, Class, FrameStorage, Limits as FrameLimits, OwnedFrame, ReadStep,
-        ReceiveStorage, SharedFrame,
+        Class, FrameStorage, Limits as FrameLimits, OwnedFrame, ReadStep, ReceiveStorage,
+        SharedFrame,
     },
 };
 use gnunet_types::Error as Fault;
@@ -197,16 +197,7 @@ impl<'id> Io<'id> {
             .map_err(|_| Fault::Capacity)?;
         let channel = Channel::new(
             source,
-            FrameLimits {
-                frame_bytes: limits.frame_bytes,
-                ordinary: Budget {
-                    frames: 1,
-                    bytes: limits.frame_bytes,
-                },
-                reserved: Budget::default(),
-                accounting: Accounting::Retained,
-                io_slice_bytes: limits.io_slice_bytes,
-            },
+            FrameLimits::single_frame(limits.frame_bytes, limits.io_slice_bytes),
         )?;
         Ok(Self {
             session,

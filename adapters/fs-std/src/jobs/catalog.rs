@@ -7,7 +7,10 @@
 
 #[cfg(test)]
 mod tests;
-use crate::durable::store::{self, Store};
+use crate::{
+    durable::store::{self, Store},
+    record::{self, Reader},
+};
 use gnunet_types::Error as ProtocolError;
 use std::{
     collections::HashSet,
@@ -23,6 +26,8 @@ const REGISTER: u16 = 0x4a01;
 const ENABLE: u16 = 0x4a02;
 const POLICY: u16 = 0x4a03;
 const MAGIC: &[u8; 8] = b"FSJCAT02";
+const COORDINATE_BYTES: usize = size_of::<u64>() + 32;
+type Writer = record::Writer<{ u32::MAX as usize }>;
 
 /// Explicit private catalog bounds, separate from every original task's limits.
 #[derive(Clone, Copy, Debug)]
@@ -112,6 +117,15 @@ impl From<ProtocolError> for Error {
     }
 }
 
+impl From<record::Error> for Error {
+    fn from(error: record::Error) -> Self {
+        match error {
+            record::Error::Format => Self::Malformed,
+            record::Error::Limit => Self::Protocol(ProtocolError::Capacity),
+        }
+    }
+}
+
 /// Canonical native directory path and its complete platform-tagged identity. This is local
 /// configuration, not a content receipt or permission to replace the directory.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -156,9 +170,6 @@ impl Directory {
         }
         Ok(file)
     }
-    fn bytes(&self) -> usize {
-        gnunet_native::os_bytes::encode(self.path.as_os_str()).len()
-    }
 }
 fn open_directory(path: &Path) -> Result<File, Error> {
     Ok(gnunet_native::filesystem::Directory::open(path)?.into_file())
@@ -199,6 +210,11 @@ impl Default for Policy {
     }
 }
 impl Policy {
+    fn encoded_len(self) -> usize {
+        2 + size_of::<u64>()
+            * (1 + usize::from(self.quota.is_some()) + usize::from(self.repeat_delay_us.is_some()))
+    }
+
     /// Check only local scheduling representation and nonzero bounds.
     pub fn validate(self) -> Result<(), Error> {
         if self.slice_us == 0
@@ -232,6 +248,11 @@ pub struct Registration {
     /// Local scheduling intention, without task completion or retry authority.
     pub policy: Policy,
 }
+struct Admission {
+    retained: usize,
+    body_bytes: usize,
+}
+
 impl Registration {
     fn directories(&self) -> impl Iterator<Item = &Directory> {
         std::iter::once(&self.task)
@@ -246,7 +267,7 @@ impl Registration {
         }
         Ok(())
     }
-    fn validate(&self, limits: Limits) -> Result<(), Error> {
+    fn measure(&self, limits: Limits) -> Result<Admission, Error> {
         self.policy.validate()?;
         let valid = match self.kind {
             Kind::Download => {
@@ -260,26 +281,30 @@ impl Registration {
         if !valid {
             return Err(ProtocolError::InvalidInput.into());
         }
-        for directory in self.directories() {
-            validate_path(&directory.path, limits.max_path_bytes)?;
+        let mut retained = size_of::<Owned>()
+            + size_of::<[u8; 32]>()
+            + size_of::<PathBuf>()
+            + size_of::<crate::FileIdentity>();
+        let mut body_bytes = self.task_id.len() + 1 + 3 + self.policy.encoded_len();
+        for (index, directory) in self.directories().enumerate() {
+            let length = validate_path(&directory.path, limits.max_path_bytes)?;
+            retained = retained
+                .checked_add(length)
+                .ok_or(ProtocolError::Overflow)?;
+            if index == 0 {
+                retained = retained
+                    .checked_add(length)
+                    .ok_or(ProtocolError::Overflow)?;
+            }
+            body_bytes = body_bytes
+                .checked_add(size_of::<u32>() + directory.identity.as_bytes().len())
+                .and_then(|bytes| bytes.checked_add(length))
+                .ok_or(ProtocolError::Overflow)?;
         }
-        Ok(())
-    }
-    fn retained(&self) -> Result<usize, Error> {
-        self.directories()
-            .try_fold(
-                size_of::<Owned>()
-                    + size_of::<[u8; 32]>()
-                    + size_of::<PathBuf>()
-                    + size_of::<crate::FileIdentity>(),
-                |total, directory| {
-                    total
-                        .checked_add(directory.bytes())
-                        .ok_or(Error::Protocol(ProtocolError::Overflow))
-                },
-            )?
-            .checked_add(self.task.bytes())
-            .ok_or(Error::Protocol(ProtocolError::Overflow))
+        Ok(Admission {
+            retained,
+            body_bytes,
+        })
     }
 }
 
@@ -365,20 +390,15 @@ impl Catalog {
             match record.kind {
                 REGISTER => {
                     let registration = decode_registration(record.bytes, limits)?;
-                    catalog.check_new(&registration)?;
+                    let admission = catalog.check_new(&registration)?;
                     let indexed_path = catalog.prepare_index(&registration)?;
-                    catalog.commit_index(&registration, indexed_path);
-                    catalog.retained += registration.retained()?;
-                    catalog.entries.push(Owned {
-                        registration,
-                        enabled: true,
-                    });
+                    catalog.commit_registration(registration, indexed_path, admission);
                 }
                 ENABLE => {
-                    let mut r = Reader::new(record.bytes);
-                    let (index, id) = r.coordinate()?;
-                    let enabled = r.boolean()?;
-                    r.end()?;
+                    let mut reader = Reader::new(record.bytes);
+                    let (index, id) = read_coordinate(&mut reader)?;
+                    let enabled = reader.boolean()?;
+                    reader.finish()?;
                     let entry = catalog.entries.get_mut(index).ok_or(Error::Malformed)?;
                     if entry.registration.task_id != id {
                         return Err(Error::Malformed);
@@ -386,10 +406,10 @@ impl Catalog {
                     entry.enabled = enabled;
                 }
                 POLICY => {
-                    let mut r = Reader::new(record.bytes);
-                    let (index, id) = r.coordinate()?;
-                    let policy = r.policy()?;
-                    r.end()?;
+                    let mut reader = Reader::new(record.bytes);
+                    let (index, id) = read_coordinate(&mut reader)?;
+                    let policy = read_policy(&mut reader)?;
+                    reader.finish()?;
                     policy.validate()?;
                     let entry = catalog.entries.get_mut(index).ok_or(Error::Malformed)?;
                     if entry.registration.task_id != id {
@@ -452,8 +472,8 @@ impl Catalog {
             enabled: entry.enabled,
         }
     }
-    fn check_new(&self, registration: &Registration) -> Result<(), Error> {
-        registration.validate(self.limits)?;
+    fn check_new(&self, registration: &Registration) -> Result<Admission, Error> {
+        let mut admission = registration.measure(self.limits)?;
         if self.entries.len() >= self.limits.max_entries {
             return Err(ProtocolError::Capacity.into());
         }
@@ -464,17 +484,17 @@ impl Catalog {
         {
             return Err(Error::Conflict);
         }
-        if self
+        admission.retained = self
             .retained
-            .checked_add(registration.retained()?)
-            .is_none_or(|n| n > self.limits.max_retained_bytes)
-        {
-            return Err(ProtocolError::Capacity.into());
-        }
-        Ok(())
+            .checked_add(admission.retained)
+            .filter(|total| *total <= self.limits.max_retained_bytes)
+            .ok_or(ProtocolError::Capacity)?;
+        Ok(admission)
     }
     fn prepare_index(&mut self, registration: &Registration) -> Result<PathBuf, Error> {
-        reserve(&mut self.entries, 1)?;
+        self.entries
+            .try_reserve_exact(1)
+            .map_err(|_| ProtocolError::Capacity)?;
         self.ids
             .try_reserve(1)
             .map_err(|_| ProtocolError::Capacity)?;
@@ -487,27 +507,33 @@ impl Catalog {
         Ok(crate::input::owned_path(&registration.task.path)?)
     }
 
-    fn commit_index(&mut self, registration: &Registration, path: PathBuf) {
+    fn commit_registration(
+        &mut self,
+        registration: Registration,
+        path: PathBuf,
+        admission: Admission,
+    ) {
         let _new_id = self.ids.insert(registration.task_id);
         let _new_path = self.paths.insert(path);
         let _new_directory = self.directories.insert(registration.task.identity);
+        self.retained = admission.retained;
+        self.entries.push(Owned {
+            registration,
+            enabled: true,
+        });
     }
     /// Register original typed-task facts after rechecking every directory. No
     /// task is run, unlocked, cancelled, completed or authorized for retry here.
     pub fn register(&mut self, registration: Registration) -> Result<EntryId, Error> {
         self.store.check_append(0)?;
-        self.check_new(&registration)?;
+        let admission = self.check_new(&registration)?;
         registration.revalidate()?;
-        let body = encode_registration(&registration)?;
+        self.store.check_append(admission.body_bytes)?;
+        let body = encode_registration(&registration, admission.body_bytes)?;
         let indexed_path = self.prepare_index(&registration)?;
         self.store.append(REGISTER, &body)?;
         let index = self.entries.len();
-        self.commit_index(&registration, indexed_path);
-        self.retained += registration.retained()?;
-        self.entries.push(Owned {
-            registration,
-            enabled: true,
-        });
+        self.commit_registration(registration, indexed_path, admission);
         Ok(EntryId {
             catalog: *self.store.task_id(),
             index,
@@ -521,9 +547,9 @@ impl Catalog {
             self.store.check_append(0)?;
             return Ok(());
         }
-        let mut body = coordinate(index, self.entries[index].registration.task_id)?;
-        put(&mut body, &[u8::from(enabled)])?;
-        self.store.append(ENABLE, &body)?;
+        let mut body = self.update_body(index, 1)?;
+        body.u8(u8::from(enabled))?;
+        self.store.append(ENABLE, &body.finish())?;
         self.entries[index].enabled = enabled;
         Ok(())
     }
@@ -535,11 +561,19 @@ impl Catalog {
             self.store.check_append(0)?;
             return Ok(());
         }
-        let mut body = coordinate(index, self.entries[index].registration.task_id)?;
+        let mut body = self.update_body(index, policy.encoded_len())?;
         encode_policy(policy, &mut body)?;
-        self.store.append(POLICY, &body)?;
+        self.store.append(POLICY, &body.finish())?;
         self.entries[index].registration.policy = policy;
         Ok(())
+    }
+    fn update_body(&self, index: usize, payload: usize) -> Result<Writer, Error> {
+        let length = COORDINATE_BYTES + payload;
+        self.store.check_append(length)?;
+        let mut writer = Writer::with_capacity(length)?;
+        writer.u64(u64::try_from(index).map_err(|_| ProtocolError::Overflow)?)?;
+        writer.raw(&self.entries[index].registration.task_id)?;
+        Ok(writer)
     }
     fn index(&self, id: EntryId) -> Result<usize, Error> {
         if id.catalog != *self.store.task_id() || id.index >= self.entries.len() {
@@ -549,7 +583,7 @@ impl Catalog {
     }
 }
 
-fn validate_path(path: &Path, limit: usize) -> Result<(), Error> {
+fn validate_path(path: &Path, limit: usize) -> Result<usize, Error> {
     let raw = gnunet_native::os_bytes::encode(path.as_os_str());
     if raw.is_empty() || raw.len() > limit || raw.contains(&0) || !path.is_absolute() {
         return Err(ProtocolError::InvalidInput.into());
@@ -557,186 +591,84 @@ fn validate_path(path: &Path, limit: usize) -> Result<(), Error> {
     if !crate::input::absolute_normalized(path) {
         return Err(ProtocolError::InvalidInput.into());
     }
-    Ok(())
+    Ok(raw.len())
 }
-fn reserve<T>(v: &mut Vec<T>, n: usize) -> Result<(), Error> {
-    v.try_reserve_exact(n)
-        .map_err(|_| ProtocolError::Capacity.into())
-}
-fn put(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {
-    reserve(out, bytes.len())?;
-    out.extend_from_slice(bytes);
-    Ok(())
-}
-fn coordinate(index: usize, id: [u8; 32]) -> Result<Vec<u8>, Error> {
-    let mut out = Vec::new();
-    put(
-        &mut out,
-        &u64::try_from(index)
-            .map_err(|_| ProtocolError::Overflow)?
-            .to_be_bytes(),
-    )?;
-    put(&mut out, &id)?;
-    Ok(out)
-}
-fn encode_policy(policy: Policy, out: &mut Vec<u8>) -> Result<(), Error> {
-    put(out, &policy.slice_us.to_be_bytes())?;
-    match policy.quota {
-        None => put(out, &[0])?,
-        Some(value) => {
-            put(out, &[1])?;
-            put(
-                out,
-                &u64::try_from(value)
-                    .map_err(|_| ProtocolError::Overflow)?
-                    .to_be_bytes(),
-            )?;
-        }
+
+fn encode_policy(policy: Policy, writer: &mut Writer) -> Result<(), Error> {
+    writer.u64(policy.slice_us)?;
+    writer.u8(u8::from(policy.quota.is_some()))?;
+    if let Some(quota) = policy.quota {
+        writer.u64(u64::try_from(quota).map_err(|_| ProtocolError::Overflow)?)?;
     }
-    match policy.repeat_delay_us {
-        None => put(out, &[0])?,
-        Some(value) => {
-            put(out, &[1])?;
-            put(out, &value.to_be_bytes())?;
-        }
+    writer.u8(u8::from(policy.repeat_delay_us.is_some()))?;
+    if let Some(delay) = policy.repeat_delay_us {
+        writer.u64(delay)?;
     }
     Ok(())
 }
-fn encode_directory(directory: &Directory, out: &mut Vec<u8>) -> Result<(), Error> {
+
+fn encode_directory(directory: &Directory, writer: &mut Writer) -> Result<(), Error> {
     let path = gnunet_native::os_bytes::encode(directory.path.as_os_str());
-    put(
-        out,
-        &u32::try_from(path.len())
-            .map_err(|_| ProtocolError::Overflow)?
-            .to_be_bytes(),
-    )?;
-    put(out, &path)?;
-    put(out, directory.identity.as_bytes())?;
+    writer.blob(&path, u32::MAX as usize)?;
+    writer.raw(directory.identity.as_bytes())?;
     Ok(())
 }
-fn encode_registration(value: &Registration) -> Result<Vec<u8>, Error> {
-    let mut out = Vec::new();
-    put(&mut out, &value.task_id)?;
-    put(
-        &mut out,
-        &[match value.kind {
-            Kind::Download => 0,
-            Kind::Search => 1,
-            Kind::Publication => 2,
-            Kind::Probe => 4,
-            Kind::Unindex => 5,
-        }],
-    )?;
-    encode_directory(&value.task, &mut out)?;
+
+fn encode_registration(value: &Registration, length: usize) -> Result<Vec<u8>, Error> {
+    let mut writer = Writer::with_capacity(length)?;
+    writer.raw(&value.task_id)?;
+    writer.u8(match value.kind {
+        Kind::Download => 0,
+        Kind::Search => 1,
+        Kind::Publication => 2,
+        Kind::Probe => 4,
+        Kind::Unindex => 5,
+    })?;
+    encode_directory(&value.task, &mut writer)?;
     for directory in [&value.output_parent, &value.cache, &value.graph] {
-        match directory {
-            None => put(&mut out, &[0])?,
-            Some(directory) => {
-                put(&mut out, &[1])?;
-                encode_directory(directory, &mut out)?;
-            }
+        writer.u8(u8::from(directory.is_some()))?;
+        if let Some(directory) = directory {
+            encode_directory(directory, &mut writer)?;
         }
     }
-    encode_policy(value.policy, &mut out)?;
-    Ok(out)
+    encode_policy(value.policy, &mut writer)?;
+    Ok(writer.finish())
 }
-struct Reader<'a> {
-    bytes: &'a [u8],
-    at: usize,
+
+fn read_coordinate(reader: &mut Reader<'_>) -> Result<(usize, [u8; 32]), Error> {
+    let index = usize::try_from(reader.u64()?).map_err(|_| ProtocolError::Overflow)?;
+    Ok((index, reader.array()?))
 }
-impl<'a> Reader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, at: 0 }
-    }
-    fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
-        let end = self.at.checked_add(n).ok_or(Error::Malformed)?;
-        let value = self.bytes.get(self.at..end).ok_or(Error::Malformed)?;
-        self.at = end;
-        Ok(value)
-    }
-    fn byte(&mut self) -> Result<u8, Error> {
-        Ok(self.take(1)?[0])
-    }
-    fn boolean(&mut self) -> Result<bool, Error> {
-        match self.byte()? {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(Error::Malformed),
-        }
-    }
-    fn word(&mut self) -> Result<u64, Error> {
-        let mut word = [0; 8];
-        word.copy_from_slice(self.take(8)?);
-        Ok(u64::from_be_bytes(word))
-    }
-    fn id(&mut self) -> Result<[u8; 32], Error> {
-        let mut id = [0; 32];
-        id.copy_from_slice(self.take(32)?);
-        Ok(id)
-    }
-    fn coordinate(&mut self) -> Result<(usize, [u8; 32]), Error> {
-        let index = usize::try_from(self.word()?).map_err(|_| ProtocolError::Overflow)?;
-        Ok((index, self.id()?))
-    }
-    fn policy(&mut self) -> Result<Policy, Error> {
-        let slice_us = self.word()?;
-        let quota = if self.boolean()? {
-            Some(usize::try_from(self.word()?).map_err(|_| ProtocolError::Overflow)?)
-        } else {
-            None
-        };
-        let repeat_delay_us = if self.boolean()? {
-            Some(self.word()?)
-        } else {
-            None
-        };
-        Ok(Policy {
-            slice_us,
-            quota,
-            repeat_delay_us,
-        })
-    }
-    fn directory(&mut self, limits: Limits) -> Result<Directory, Error> {
-        let mut word = [0; 4];
-        word.copy_from_slice(self.take(4)?);
-        let len = u32::from_be_bytes(word) as usize;
-        if len > limits.max_path_bytes {
-            return Err(ProtocolError::Capacity.into());
-        }
-        let raw = self.take(len)?;
-        let mut bytes = Vec::new();
-        reserve(&mut bytes, len)?;
-        bytes.extend_from_slice(raw);
-        let path = PathBuf::from(
-            gnunet_native::os_bytes::decode_owned(bytes).map_err(|_| Error::Malformed)?,
-        );
-        validate_path(&path, limits.max_path_bytes)?;
-        let mut identity = [0; 32];
-        identity.copy_from_slice(self.take(32)?);
-        Ok(Directory {
-            path,
-            identity: crate::FileIdentity::from_bytes(identity).map_err(|_| Error::Malformed)?,
-        })
-    }
-    fn maybe_directory(&mut self, limits: Limits) -> Result<Option<Directory>, Error> {
-        if self.boolean()? {
-            Ok(Some(self.directory(limits)?))
-        } else {
-            Ok(None)
-        }
-    }
-    fn end(self) -> Result<(), Error> {
-        if self.at == self.bytes.len() {
-            Ok(())
-        } else {
-            Err(Error::Malformed)
-        }
-    }
+
+fn read_policy(reader: &mut Reader<'_>) -> Result<Policy, Error> {
+    let slice_us = reader.u64()?;
+    let quota = if reader.boolean()? {
+        Some(usize::try_from(reader.u64()?).map_err(|_| ProtocolError::Overflow)?)
+    } else {
+        None
+    };
+    let repeat_delay_us = reader.boolean()?.then(|| reader.u64()).transpose()?;
+    Ok(Policy {
+        slice_us,
+        quota,
+        repeat_delay_us,
+    })
 }
+
+fn read_directory(reader: &mut Reader<'_>, limits: Limits) -> Result<Directory, Error> {
+    let bytes = record::copy(reader.blob(limits.max_path_bytes)?)?;
+    let path =
+        PathBuf::from(gnunet_native::os_bytes::decode_owned(bytes).map_err(|_| Error::Malformed)?);
+    validate_path(&path, limits.max_path_bytes)?;
+    let identity =
+        crate::FileIdentity::from_bytes(reader.array()?).map_err(|_| Error::Malformed)?;
+    Ok(Directory { path, identity })
+}
+
 fn decode_registration(bytes: &[u8], limits: Limits) -> Result<Registration, Error> {
-    let mut r = Reader::new(bytes);
-    let task_id = r.id()?;
-    let kind = match r.byte()? {
+    let mut reader = Reader::new(bytes);
+    let task_id = reader.array()?;
+    let kind = match reader.u8()? {
         0 => Kind::Download,
         1 => Kind::Search,
         2 => Kind::Publication,
@@ -744,13 +676,19 @@ fn decode_registration(bytes: &[u8], limits: Limits) -> Result<Registration, Err
         5 => Kind::Unindex,
         _ => return Err(Error::Malformed),
     };
-    let task = r.directory(limits)?;
-    let output_parent = r.maybe_directory(limits)?;
-    let cache = r.maybe_directory(limits)?;
-    let graph = r.maybe_directory(limits)?;
-    let policy = r.policy()?;
-    r.end()?;
-    let registration = Registration {
+    let task = read_directory(&mut reader, limits)?;
+    let mut optional = || {
+        reader
+            .boolean()?
+            .then(|| read_directory(&mut reader, limits))
+            .transpose()
+    };
+    let output_parent = optional()?;
+    let cache = optional()?;
+    let graph = optional()?;
+    let policy = read_policy(&mut reader)?;
+    reader.finish()?;
+    Ok(Registration {
         task_id,
         kind,
         task,
@@ -758,7 +696,5 @@ fn decode_registration(bytes: &[u8], limits: Limits) -> Result<Registration, Err
         cache,
         graph,
         policy,
-    };
-    registration.validate(limits)?;
-    Ok(registration)
+    })
 }

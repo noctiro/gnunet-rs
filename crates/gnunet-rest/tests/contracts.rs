@@ -1,11 +1,63 @@
 //! One public pure aggregate model, source-only in this handoff.
 use gnunet_rest::{
-    contracts,
+    base64, contracts,
     http::{Limits, Request, Response},
     route::{self, Endpoint, Resolution},
     text,
 };
 use gnunet_types::Error;
+
+#[test]
+fn base64_alphabets_padding_and_atomic_refusal() -> Result<(), Error> {
+    for (url, padded, expected) in [
+        (false, false, b"+/8".as_slice()),
+        (false, true, b"+/8="),
+        (true, false, b"-_8"),
+        (true, true, b"-_8="),
+    ] {
+        let mut text = [0xa5; 5];
+        let mut raw = [0xa5; 3];
+        let len = base64::encode(&[0xfb, 0xff], &mut text, url, padded)?;
+        assert_eq!(&text[..len], expected);
+        assert_eq!(text[len], 0xa5);
+        assert_eq!(base64::decode(expected, &mut raw, url)?, 2);
+        assert_eq!(raw, [0xfb, 0xff, 0xa5]);
+        assert_eq!(
+            base64::decode(expected, &mut raw, !url),
+            Err(Error::Malformed)
+        );
+        assert_eq!(
+            base64::decode(expected, &mut raw[..1], url),
+            Err(Error::Capacity)
+        );
+        assert_eq!(raw, [0xfb, 0xff, 0xa5]);
+        assert_eq!(
+            base64::encode(b"abc", &mut text[..3], url, padded),
+            Err(Error::Capacity)
+        );
+        assert_eq!(&text[..len], expected);
+    }
+    let mut raw = [0xa5; 8];
+    for input in [
+        b"AAAAAB==".as_slice(),
+        b"AAAAAAB",
+        b"A===",
+        b"AA=",
+        b"AA=A",
+        b"A",
+        b"AAAA!A==",
+    ] {
+        assert_eq!(
+            base64::decode(input, &mut raw, false),
+            Err(Error::Malformed)
+        );
+        assert_eq!(raw, [0xa5; 8]);
+    }
+    assert_eq!(base64::decode(b"", &mut [], true)?, 0);
+    assert_eq!(base64::encode(b"", &mut [], false, true)?, 0);
+    Ok(())
+}
+
 #[test]
 fn original_http_prefix_chunks_routes_and_contracts() -> Result<(), Error> {
     let complete=b"POST /identity HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n7;note=\"ok\"\r\n{\"name\"\r\n8\r\n:\"demo\"}\r\n0\r\nX-Diagnostic: public\r\n\r\nGET /copying HTTP/1.1\r\nHost: localhost\r\n\r\n";

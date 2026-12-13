@@ -18,18 +18,12 @@ use gnunet_client::core::{CoreClient, Event, Monitor as PureMonitor, SendOperati
 pub use gnunet_client_host::ConnectError as Error;
 /// Caller-selected CLIENT/Resolver domain; construction creates no resolver.
 pub use gnunet_client_host::EndpointSource;
-use gnunet_client_host::{
-    ConnectionAttempt, Endpoint,
-    resolution::{PortError, ResolutionTimer},
-};
+use gnunet_client_host::channel::{Channel, ConnectionStep};
 /// Canonical absolute logical time and subscription interfaces.
 pub use gnunet_service_runtime::clock;
 use gnunet_service_runtime::{
-    clock::{ClockSubscription, RuntimeClock},
-    framing::{
-        Accounting, Budget, Class, Framed, Limits as FrameLimits, OwnedFrame, ReadStep,
-        ReceiveStorage,
-    },
+    clock::RuntimeClock,
+    framing::{Accounting, Budget, Class, Framed, Limits as FrameLimits, OwnedFrame, ReadStep},
 };
 use gnunet_types::{Error as ProtocolError, Rejected};
 use gnunet_wire::official::{
@@ -41,14 +35,13 @@ use message::TRAFFIC_STORAGE;
 pub use send_receipt::{PayloadState, PayloadWrite, SendFinished};
 use sends::Sends;
 use std::{
-    future::{Future, poll_fn},
+    future::poll_fn,
     io,
-    pin::Pin,
     sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::time::{Instant, Sleep};
+use tokio::time::Instant;
 
 fn allocate(len: usize) -> Result<Vec<u8>, ProtocolError> {
     let mut bytes = Vec::new();
@@ -87,26 +80,24 @@ impl Default for Limits {
     }
 }
 impl Limits {
-    fn framing(self) -> FrameLimits {
-        FrameLimits {
-            frame_bytes: self.frame_bytes,
-            ordinary: self.output,
-            reserved: Budget::default(),
-            accounting: Accounting::Retained,
-            io_slice_bytes: self.io_slice_bytes,
-        }
-    }
-    fn validate(self) -> Result<(), ProtocolError> {
+    fn channel<'a>(self, source: EndpointSource) -> Result<Channel<Origin<'a>>, Error> {
         if self.sends == 0
             || self.source_bytes == 0
-            || !(SEND_REQUEST_LEN..=MAX_MESSAGE_SIZE).contains(&self.frame_bytes)
-            || self.output.frames == 0
+            || self.frame_bytes < SEND_REQUEST_LEN
             || self.output.bytes < self.frame_bytes
-            || self.io_slice_bytes == 0
         {
-            return Err(ProtocolError::Capacity);
+            return Err(ProtocolError::Capacity.into());
         }
-        Ok(())
+        Channel::new(
+            source,
+            FrameLimits {
+                frame_bytes: self.frame_bytes,
+                ordinary: self.output,
+                reserved: Budget::default(),
+                accounting: Accounting::Retained,
+                io_slice_bytes: self.io_slice_bytes,
+            },
+        )
     }
 }
 /// A full owned message or an explicitly incomplete observational preview.
@@ -234,225 +225,6 @@ enum Origin<'a> {
     Request(SendId<'a>),
     Payload(SendId<'a>),
 }
-// Shared CLIENT lifecycle for application and monitor. No protocol or epoch authority.
-struct Physical<'a> {
-    attempt: Option<ConnectionAttempt>,
-    framed: Option<Framed<Origin<'a>>>,
-    source: EndpointSource,
-    endpoint: Option<Endpoint>,
-    clock: Arc<dyn RuntimeClock>,
-    subscription: Option<Box<dyn ClockSubscription>>,
-    revision: u64,
-    timer: Option<ResolutionTimer>,
-    delay: Option<Duration>,
-    backoff: u64,
-    round: u64,
-    port_error: Option<PortError>,
-    clock_refused: bool,
-    wait: Option<Pin<Box<Sleep>>>,
-    limits: Limits,
-}
-enum ConnectionStep {
-    Attached,
-    Retry(io::Error, Duration),
-    Unavailable(Error),
-}
-fn clock_error(error: ProtocolError) -> Error {
-    Error::Io(PortError::mark(io::Error::other(error)))
-}
-impl<'a> Physical<'a> {
-    fn new(source: EndpointSource, limits: Limits) -> Result<Self, Error> {
-        limits.validate()?;
-        let clock = source.clock();
-        let subscription = clock.subscribe().map_err(clock_error)?;
-        Ok(Self {
-            attempt: None,
-            framed: None,
-            source,
-            endpoint: None,
-            clock,
-            subscription: Some(subscription),
-            revision: 0,
-            timer: None,
-            delay: None,
-            backoff: 0,
-            round: 0,
-            port_error: None,
-            clock_refused: false,
-            wait: None,
-            limits,
-        })
-    }
-    fn stop(&mut self) {
-        drop(self.attempt.take());
-        self.timer = None;
-        if let Some(mut framed) = self.framed.take() {
-            framed.retire();
-        }
-        self.endpoint = None;
-        self.round = 0;
-        self.wait = None;
-    }
-    fn schedule(&mut self) -> Duration {
-        let delay = Duration::from_micros(self.backoff);
-        self.backoff = if self.backoff == 0 {
-            1000
-        } else {
-            self.backoff.saturating_mul(2).min(900_000_000)
-        };
-        self.delay = Some(delay);
-        delay
-    }
-    fn clock(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
-        if let Some(error) = &self.port_error {
-            return Poll::Ready(Err(Error::Io(error.to_io())));
-        }
-        let result = self.poll_clock(cx);
-        if let Poll::Ready(Err(error)) = &result
-            && let Error::Io(error) = error
-        {
-            self.port_error = PortError::from_io(error).cloned();
-            self.clock_refused = true;
-        }
-        result
-    }
-    fn poll_clock(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
-        let subscription = self.subscription.as_mut().ok_or(ProtocolError::Closed)?;
-        match subscription.poll_changed(cx, self.revision) {
-            Poll::Ready(Err(error)) => return Poll::Ready(Err(clock_error(error))),
-            Poll::Ready(Ok(sample)) => self.revision = sample.revision,
-            Poll::Pending => {}
-        }
-        let sample = self.clock.sample().map_err(clock_error)?;
-        match subscription.poll_changed(cx, sample.revision) {
-            Poll::Ready(Err(error)) => Poll::Ready(Err(clock_error(error))),
-            Poll::Ready(Ok(_)) => {
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            }
-            Poll::Pending => {
-                self.revision = sample.revision;
-                Poll::Ready(Ok(()))
-            }
-        }
-    }
-    fn poll_connect(
-        &mut self,
-        cx: &mut Context<'_>,
-        receive_storage: ReceiveStorage,
-    ) -> Poll<Result<ConnectionStep, Error>> {
-        if let Some(error) = &self.port_error {
-            return Poll::Ready(Err(Error::Io(error.to_io())));
-        }
-        if let Some(delay) = self.delay
-            && self.timer.is_none()
-        {
-            match self.source.timer(delay) {
-                Ok(timer) => self.timer = Some(timer),
-                Err(error) => return self.refuse(error),
-            }
-        }
-        if let Some(timer) = &mut self.timer {
-            match timer.as_mut().poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => return self.refuse(error),
-                Poll::Ready(Ok(())) => {
-                    self.timer = None;
-                    self.delay = None;
-                }
-            }
-        }
-        if self.endpoint.is_none() {
-            match self.source.resolve() {
-                Ok(endpoint) => self.endpoint = Some(endpoint),
-                Err(error) => {
-                    self.schedule();
-                    return Poll::Ready(Ok(ConnectionStep::Unavailable(error)));
-                }
-            }
-        }
-        if self.attempt.is_none() {
-            let round = self.round.checked_add(1).ok_or(ProtocolError::Capacity)?;
-            self.attempt = Some(
-                self.endpoint
-                    .as_ref()
-                    .ok_or(ProtocolError::NotReady)?
-                    .attempt(self.round),
-            );
-            self.round = round;
-        }
-        let result = Pin::new(self.attempt.as_mut().ok_or(ProtocolError::NotReady)?).poll(cx);
-        match result {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(error)) => {
-                if PortError::from_io(&error).is_some() {
-                    return self.refuse(error);
-                }
-                drop(self.attempt.take());
-                let delay = self.schedule();
-                Poll::Ready(Ok(ConnectionStep::Retry(error, delay)))
-            }
-            Poll::Ready(Ok(connection)) => {
-                self.attempt = None;
-                self.framed = Some(Framed::with_receive_storage(
-                    connection,
-                    self.limits.framing(),
-                    receive_storage,
-                )?);
-                Poll::Ready(Ok(ConnectionStep::Attached))
-            }
-        }
-    }
-    fn refuse<T>(&mut self, error: io::Error) -> Poll<Result<T, Error>> {
-        let error = PortError::mark(error);
-        self.port_error = PortError::from_io(&error).cloned();
-        Poll::Ready(Err(Error::Io(error)))
-    }
-    fn recover_ports(&mut self) -> Result<(), Error> {
-        if self.port_error.is_none() {
-            return Err(ProtocolError::NotReady.into());
-        }
-        if self.clock_refused {
-            self.subscription = None;
-            match self.clock.subscribe() {
-                Ok(subscription) => self.subscription = Some(subscription),
-                Err(error) => {
-                    let error = clock_error(error);
-                    if let Error::Io(cause) = &error {
-                        self.port_error = PortError::from_io(cause).cloned();
-                    }
-                    return Err(error);
-                }
-            }
-            self.clock_refused = false;
-        } else {
-            drop(self.attempt.take());
-            self.timer = None;
-        }
-        self.port_error = None;
-        Ok(())
-    }
-    fn poll_wait(
-        &mut self,
-        cx: &mut Context<'_>,
-        deadline: Option<Instant>,
-    ) -> Poll<Result<(), Error>> {
-        let Some(deadline) = deadline else {
-            return Poll::Pending;
-        };
-        let timer = self
-            .wait
-            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline)));
-        timer.as_mut().reset(deadline);
-        timer.as_mut().poll(cx).map(Ok)
-    }
-}
-impl Drop for Physical<'_> {
-    fn drop(&mut self) {
-        self.stop();
-        self.subscription = None;
-    }
-}
 /// Last native application operation which returned an error. These labels are
 /// observations, never authority to resume or replace an original operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -517,15 +289,16 @@ pub struct OperationContext {
 /// Reusable native CORE application client. P includes connected peers and bounded
 /// unresolved-ID tombstones; S bounds original operation metadata.
 pub struct Client<'a, const P: usize = 64, const S: usize = 32> {
-    physical: Physical<'a>,
+    channel: Channel<Origin<'a>>,
     core: CoreClient<'a, P, S>,
     epoch: Option<ConnectionEpoch<'a>>,
     pending: Sends<'a>,
+    source_limit: usize,
+    payload_limit: usize,
     init_len: usize,
     init_bytes: Option<Vec<u8>>,
     pending_loss: Option<LossCause>,
     draining: bool,
-    closed: bool,
     read_first: bool,
     context: Option<OperationContext>,
     context_failed: bool,
@@ -551,9 +324,10 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
         }
         let core = CoreClient::with_send_limit(instance, order, options, types, limits.sends)?;
         let pending = Sends::new(limits.sends);
-        let physical = Physical::new(source, limits)?;
         Ok(Self {
-            physical,
+            channel: limits.channel(source)?,
+            source_limit: limits.source_bytes,
+            payload_limit: limits.frame_bytes - SEND_PREFIX,
             core,
             epoch: None,
             pending,
@@ -561,7 +335,6 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
             init_bytes: None,
             pending_loss: None,
             draining: false,
-            closed: false,
             read_first: true,
             context: None,
             context_failed: false,
@@ -599,7 +372,7 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
     /// Clone the same canonical source clock; reserve no additional listener.
     #[must_use]
     pub fn clock(&self) -> Arc<dyn RuntimeClock> {
-        self.physical.clock.clone()
+        self.channel.clock()
     }
     /// Observe exact original request metadata and native source/MQ capacity.
     /// The separate body length and retained allocation charge include caller
@@ -618,9 +391,7 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
         let framed = self.request_output()?;
         Ok(self.peer_request_available(peer)?
             && source_charge <= self.source_capacity(framed)
-            && body_bytes
-                .checked_add(SEND_PREFIX)
-                .is_some_and(|size| size <= self.physical.limits.frame_bytes))
+            && body_bytes <= self.payload_limit)
     }
     /// Check the original peer's current request frontier and active request.
     /// Shared send slots, retained bytes and framed output room are separate.
@@ -636,21 +407,20 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
             .map_or(0, |framed| self.source_capacity(framed))
     }
     fn request_output(&self) -> Result<&Framed<Origin<'a>>, ProtocolError> {
-        if self.closed || self.draining {
+        if self.channel.is_closed() || self.draining {
             return Err(ProtocolError::Closed);
         }
         if self.epoch.is_none() {
             return Err(ProtocolError::NotReady);
         }
-        self.physical.framed.as_ref().ok_or(ProtocolError::NotReady)
+        self.channel.framing().ok_or(ProtocolError::NotReady)
     }
     fn source_capacity(&self, framed: &Framed<Origin<'a>>) -> usize {
-        let limits = self.physical.limits;
-        if self.pending.len() < limits.sends
+        if !self.pending.is_full()
             && self.core.send_slot_available()
             && framed.capacity(SEND_REQUEST_LEN, Class::Ordinary)
         {
-            limits.source_bytes.saturating_sub(self.pending.bytes())
+            self.source_limit.saturating_sub(self.pending.bytes())
         } else {
             0
         }
@@ -686,29 +456,17 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
         let size = message.as_ref().len();
         let charge = message.retained_bytes();
         let setup = (|| {
-            if self.closed || self.draining {
+            if self.channel.is_closed() || self.draining {
                 return Err(ProtocolError::Closed);
             }
             let epoch = self.epoch.ok_or(ProtocolError::NotReady)?;
-            if self.pending.len() >= self.physical.limits.sends
-                || charge
-                    > self
-                        .physical
-                        .limits
-                        .source_bytes
-                        .saturating_sub(self.pending.bytes())
-                || size
-                    .checked_add(SEND_PREFIX)
-                    .ok_or(ProtocolError::Capacity)?
-                    > self.physical.limits.frame_bytes
+            if self.pending.is_full()
+                || charge > self.source_limit.saturating_sub(self.pending.bytes())
+                || size > self.payload_limit
             {
                 return Err(ProtocolError::Capacity);
             }
-            let framed = self
-                .physical
-                .framed
-                .as_mut()
-                .ok_or(ProtocolError::NotReady)?;
+            let framed = self.channel.framing_mut().ok_or(ProtocolError::NotReady)?;
             framed.reserve(SEND_REQUEST_LEN, Class::Ordinary)?;
             message.reserve_send_storage()?;
             Ok((epoch, allocate(SEND_REQUEST_LEN)?))
@@ -734,9 +492,8 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
         bytes.truncate(len);
         // The queue record and final immutable allocation were preflighted above.
         let admitted = self
-            .physical
-            .framed
-            .as_mut()
+            .channel
+            .framing_mut()
             .ok_or(ProtocolError::NotReady)
             .and_then(|f| {
                 f.enqueue_owned(
@@ -748,11 +505,10 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
             });
         self.pending.push(operation, peer);
         if let Err(reason) = admitted {
-            self.physical.stop();
+            self.channel.detach();
             let _retired = self.core.connection_lost(epoch);
             self.draining = true;
             self.pending_loss = Some(LossCause::Resource(reason));
-            self.physical.schedule();
         }
         Ok(send)
     }
@@ -767,9 +523,8 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
         }
         if pending.prepared() {
             let removed = self
-                .physical
-                .framed
-                .as_mut()
+                .channel
+                .framing_mut()
                 .ok_or(ProtocolError::NotReady)?
                 .send_queue()
                 .remove_unwritten_by_origin(|origin| origin == Origin::Payload(send), |_, _| {});
@@ -797,7 +552,7 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
         let payload = resolved.payload;
         debug_assert_eq!(epoch, payload.epoch());
         let discard_frame = resolved.prepared && !payload.exposed();
-        if discard_frame && let Some(framed) = &mut self.physical.framed {
+        if discard_frame && let Some(framed) = self.channel.framing_mut() {
             framed.send_queue().remove_unwritten_by_origin(
                 |origin| origin == Origin::Payload(payload.send()),
                 |_, _| {},
@@ -811,14 +566,16 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
     fn retire(&mut self, cause: LossCause) -> Result<Progress<'a>, Error> {
         self.operation(NativeOperation::Retire, None);
         let epoch = self.epoch.ok_or(ProtocolError::NotReady)?;
-        self.physical.stop();
+        self.channel.detach();
         // receive() may already have retired the pure owner after malformed input.
         match self.core.connection_lost(epoch) {
             Ok(()) | Err(ProtocolError::Closed) => {}
             Err(error) => return Err(error.into()),
         }
         self.draining = true;
-        self.physical.schedule();
+        if !self.channel.is_closed() {
+            self.channel.schedule_retry()?;
+        }
         Ok(Progress::Lost { epoch, cause })
     }
     /// Retire only the original physical MQ. Old sources and peer notices are
@@ -831,22 +588,17 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
     }
     /// Permanently retire I/O, then drain original sources/notices through drive.
     pub fn close(&mut self) -> Result<Option<Progress<'a>>, Error> {
-        self.closed = true;
-        self.physical.subscription = None;
+        self.channel.close();
         if self.epoch.is_some() && !self.draining {
             self.retire(LossCause::Requested).map(Some)
         } else {
-            self.physical.stop();
             Ok(None)
         }
     }
     /// Explicitly retry a refused CLIENT timer/Resolver port, preserving its cause
     /// until this call; no hidden source or resolver is substituted.
     pub fn recover_ports(&mut self) -> Result<(), Error> {
-        if self.closed {
-            return Err(ProtocolError::Closed.into());
-        }
-        self.physical.recover_ports()
+        self.channel.recover_ports()
     }
     fn setup_payload(&mut self) -> Result<(), Error> {
         let Some(index) = self.pending.next_payload() else {
@@ -855,9 +607,8 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
         self.operation(NativeOperation::SetupPayload, Some(index));
         let len = self.pending.get(index)?.frame_bytes();
         let mut queue = self
-            .physical
-            .framed
-            .as_mut()
+            .channel
+            .framing_mut()
             .ok_or(ProtocolError::NotReady)?
             .send_queue();
         if !queue.capacity(len, Class::Ordinary) {
@@ -882,11 +633,7 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
     }
     fn dispatch(&mut self, epoch: ConnectionEpoch<'a>) -> Result<Progress<'a>, Error> {
         self.operation(NativeOperation::Dispatch, None);
-        let framed = self
-            .physical
-            .framed
-            .as_mut()
-            .ok_or(ProtocolError::NotReady)?;
+        let framed = self.channel.framing_mut().ok_or(ProtocolError::NotReady)?;
         let bytes = framed.frame().ok_or(ProtocolError::NotReady)?;
         if let Some(context) = self.context.as_mut() {
             context.input_type = bytes
@@ -965,9 +712,8 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
     ) -> Poll<Result<Progress<'a>, Error>> {
         self.operation(NativeOperation::Write, None);
         match self
-            .physical
-            .framed
-            .as_mut()
+            .channel
+            .framing_mut()
             .ok_or(ProtocolError::NotReady)?
             .poll_write(cx)
         {
@@ -1014,9 +760,8 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
     ) -> Poll<Result<Progress<'a>, Error>> {
         self.operation(NativeOperation::Read, None);
         match self
-            .physical
-            .framed
-            .as_mut()
+            .channel
+            .framing_mut()
             .ok_or(ProtocolError::NotReady)?
             .poll_read(cx)
         {
@@ -1045,6 +790,9 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
     ) -> Poll<Result<Progress<'a>, Error>> {
         self.operation(NativeOperation::PendingLoss, None);
         if let Some(cause) = self.pending_loss.take() {
+            if !self.channel.is_closed() {
+                self.channel.schedule_retry()?;
+            }
             return Poll::Ready(Ok(Progress::Lost {
                 epoch: self.epoch.ok_or(ProtocolError::Stale)?,
                 cause,
@@ -1065,33 +813,36 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
             self.epoch = None;
             self.draining = false;
         }
-        if self.closed {
+        if self.channel.is_closed() {
             return Poll::Ready(Ok(Progress::Closed));
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Poll::Ready(Ok(Progress::WaitDeadline));
         }
         self.operation(NativeOperation::Clock, None);
-        match self.physical.clock(cx) {
+        match self.channel.poll_clock(cx) {
             // Observe only the existing native target while canonical time is
             // pending. This never retires an operation or advances its clock.
             Poll::Pending => {
                 self.operation(NativeOperation::Wait, None);
                 return self
-                    .physical
+                    .channel
                     .poll_wait(cx, deadline)
                     .map_ok(|()| Progress::WaitDeadline);
             }
             Poll::Ready(result) => result?,
         }
-        if self.physical.framed.is_none() {
+        if self.channel.framing().is_none() {
             self.operation(NativeOperation::Connect, None);
             if self.init_bytes.is_none() {
                 self.init_bytes = Some(allocate(self.init_len)?);
             }
-            match self.physical.poll_connect(cx, TRAFFIC_STORAGE) {
+            match self
+                .channel
+                .poll_connect_with_receive_storage(cx, TRAFFIC_STORAGE)
+            {
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Ready(Ok(ConnectionStep::Retry(error, retry_after))) => {
+                Poll::Ready(Ok(ConnectionStep::Retry { error, retry_after })) => {
                     return Poll::Ready(Ok(Progress::ConnectRetry { error, retry_after }));
                 }
                 Poll::Ready(Ok(ConnectionStep::Unavailable(error))) => {
@@ -1099,13 +850,9 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
                 }
                 Poll::Ready(Ok(ConnectionStep::Attached)) => {
                     self.operation(NativeOperation::Init, None);
-                    let framed = self
-                        .physical
-                        .framed
-                        .as_mut()
-                        .ok_or(ProtocolError::NotReady)?;
+                    let framed = self.channel.framing_mut().ok_or(ProtocolError::NotReady)?;
                     if let Err(error) = framed.reserve(self.init_len, Class::Ordinary) {
-                        self.physical.stop();
+                        self.channel.detach();
                         return Poll::Ready(Err(error.into()));
                     }
                     let mut bytes = self.init_bytes.take().ok_or(ProtocolError::NotReady)?;
@@ -1124,19 +871,14 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
                 Poll::Pending => {
                     self.operation(NativeOperation::Wait, None);
                     return self
-                        .physical
+                        .channel
                         .poll_wait(cx, deadline)
                         .map_ok(|()| Progress::WaitDeadline);
                 }
             }
         }
         let epoch = self.epoch.ok_or(ProtocolError::NotReady)?;
-        if self
-            .physical
-            .framed
-            .as_ref()
-            .is_some_and(|f| f.frame().is_some())
-        {
+        if self.channel.framing().is_some_and(|f| f.frame().is_some()) {
             return Poll::Ready(self.dispatch(epoch));
         }
         self.setup_payload()?;
@@ -1156,7 +898,7 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
             }
         }
         self.operation(NativeOperation::Wait, None);
-        self.physical
+        self.channel
             .poll_wait(cx, deadline)
             .map_ok(|()| Progress::WaitDeadline)
     }
@@ -1181,11 +923,10 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
 }
 /// Caller-driven continuous CORE monitor using the same physical lifecycle owner.
 pub struct Monitor<'a> {
-    physical: Physical<'a>,
+    channel: Channel<Origin<'a>>,
     core: PureMonitor<'a>,
     epoch: Option<ConnectionEpoch<'a>>,
     init_bytes: Option<Vec<u8>>,
-    closed: bool,
 }
 /// A monitor action scoped to its actual physical epoch.
 pub enum MonitorProgress<'a> {
@@ -1236,21 +977,22 @@ impl<'a> Monitor<'a> {
         limits: Limits,
     ) -> Result<Self, Error> {
         Ok(Self {
-            physical: Physical::new(source, limits)?,
+            channel: limits.channel(source)?,
             core: PureMonitor::new(instance),
             epoch: None,
             init_bytes: None,
-            closed: false,
         })
     }
     fn retire(&mut self, cause: LossCause) -> Result<MonitorProgress<'a>, Error> {
         let epoch = self.epoch.take().ok_or(ProtocolError::NotReady)?;
-        self.physical.stop();
+        self.channel.detach();
         match self.core.connection_lost(epoch) {
             Ok(_) | Err(ProtocolError::Closed) => {}
             Err(error) => return Err(error.into()),
         }
-        self.physical.schedule();
+        if !self.channel.is_closed() {
+            self.channel.schedule_retry()?;
+        }
         Ok(MonitorProgress::Lost { epoch, cause })
     }
     /// Cancel/reconnect by closing only this monitor's original MQ.
@@ -1259,64 +1001,55 @@ impl<'a> Monitor<'a> {
     }
     /// Permanently close the original physical monitor.
     pub fn close(&mut self) -> Result<Option<MonitorProgress<'a>>, Error> {
-        self.closed = true;
-        self.physical.subscription = None;
+        self.channel.close();
         if self.epoch.is_some() {
             self.retire(LossCause::Requested).map(Some)
         } else {
-            self.physical.stop();
             Ok(None)
         }
     }
     /// Recover a retained source-domain port refusal explicitly.
     pub fn recover_ports(&mut self) -> Result<(), Error> {
-        if self.closed {
-            return Err(ProtocolError::Closed.into());
-        }
-        self.physical.recover_ports()
+        self.channel.recover_ports()
     }
     fn poll_drive(
         &mut self,
         cx: &mut Context<'_>,
         deadline: Option<Instant>,
     ) -> Poll<Result<MonitorProgress<'a>, Error>> {
-        if self.closed {
+        if self.channel.is_closed() {
             return Poll::Ready(Ok(MonitorProgress::Closed));
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Poll::Ready(Ok(MonitorProgress::WaitDeadline));
         }
-        match self.physical.clock(cx) {
+        match self.channel.poll_clock(cx) {
             // Observe only the existing native target while canonical time is
             // pending. This never retires an operation or advances its clock.
             Poll::Pending => {
                 return self
-                    .physical
+                    .channel
                     .poll_wait(cx, deadline)
                     .map_ok(|()| MonitorProgress::WaitDeadline);
             }
             Poll::Ready(result) => result?,
         }
-        if self.physical.framed.is_none() {
+        if self.channel.framing().is_none() {
             if self.init_bytes.is_none() {
                 self.init_bytes = Some(allocate(4)?);
             }
-            match self.physical.poll_connect(cx, ReceiveStorage::Reuse) {
+            match self.channel.poll_connect(cx) {
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Ready(Ok(ConnectionStep::Retry(error, retry_after))) => {
+                Poll::Ready(Ok(ConnectionStep::Retry { error, retry_after })) => {
                     return Poll::Ready(Ok(MonitorProgress::ConnectRetry { error, retry_after }));
                 }
                 Poll::Ready(Ok(ConnectionStep::Unavailable(error))) => {
                     return Poll::Ready(Ok(MonitorProgress::Unavailable(error)));
                 }
                 Poll::Ready(Ok(ConnectionStep::Attached)) => {
-                    let framed = self
-                        .physical
-                        .framed
-                        .as_mut()
-                        .ok_or(ProtocolError::NotReady)?;
+                    let framed = self.channel.framing_mut().ok_or(ProtocolError::NotReady)?;
                     if let Err(error) = framed.reserve(4, Class::Ordinary) {
-                        self.physical.stop();
+                        self.channel.detach();
                         return Poll::Ready(Err(error.into()));
                     }
                     let mut bytes = self.init_bytes.take().ok_or(ProtocolError::NotReady)?;
@@ -1333,18 +1066,14 @@ impl<'a> Monitor<'a> {
                 }
                 Poll::Pending => {
                     return self
-                        .physical
+                        .channel
                         .poll_wait(cx, deadline)
                         .map_ok(|()| MonitorProgress::WaitDeadline);
                 }
             }
         }
         let epoch = self.epoch.ok_or(ProtocolError::NotReady)?;
-        let framed = self
-            .physical
-            .framed
-            .as_mut()
-            .ok_or(ProtocolError::NotReady)?;
+        let framed = self.channel.framing_mut().ok_or(ProtocolError::NotReady)?;
         if let Some(bytes) = framed.frame() {
             match self.core.receive(epoch, bytes) {
                 Ok(event) => {
@@ -1380,7 +1109,7 @@ impl<'a> Monitor<'a> {
             }
             Poll::Pending => {}
         }
-        self.physical
+        self.channel
             .poll_wait(cx, deadline)
             .map_ok(|()| MonitorProgress::WaitDeadline)
     }

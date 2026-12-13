@@ -9,6 +9,7 @@ use crate::{PERSIST_BIT, Reply, Request, SET_PERSISTENT, SET_RELATIVE, Selector,
 use gnunet_types::{Error, GenerationalId};
 pub use notifications::Notification;
 use notifications::{Notifications, Queue, Queued};
+use rows::{Links, Ordered, PreparedRow, RowId};
 use slots::{MAX_SLOTS, Slot, Slots};
 #[cfg(feature = "alloc")]
 pub use snapshot::{PersistentSnapshot, SnapshotId};
@@ -30,10 +31,15 @@ impl ClientId {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ClientState {
+    Vacant(u32),
+    Active(u32),
+    Retired,
+}
+
 struct Client {
-    active: bool,
-    retired: bool,
-    generation: u32,
+    state: ClientState,
     next_wid: u64,
     watches: Option<Slot<Watch>>,
     events: Queue,
@@ -45,9 +51,7 @@ struct Client {
 
 impl Client {
     const EMPTY: Self = Self {
-        active: false,
-        retired: false,
-        generation: 0,
+        state: ClientState::Vacant(0),
         next_wid: 0,
         watches: None,
         events: Queue::EMPTY,
@@ -60,11 +64,9 @@ impl Client {
 
 struct Row<const N: usize> {
     names: Names<N>,
-    subsystem_len: usize,
-    name_len: usize,
-    subsystem_order: u64,
-    row_order: u64,
-    uid: u32,
+    subsystem_len: u16,
+    name_len: u16,
+    links: Links,
     value: u64,
     persistent: bool,
     set: bool,
@@ -72,21 +74,13 @@ struct Row<const N: usize> {
 }
 
 impl<const N: usize> Row<N> {
-    fn new(
-        selector: Selector<'_>,
-        order: u64,
-        subsystem_order: u64,
-        uid: u32,
-        allocated: bool,
-    ) -> Result<Self, Error> {
+    fn new(selector: Selector<'_>, links: Links, allocated: bool) -> Result<Self, Error> {
         let names = Names::new(selector.subsystem, selector.name, allocated)?;
         Ok(Self {
             names,
-            subsystem_len: selector.subsystem.len(),
-            name_len: selector.name.len(),
-            subsystem_order,
-            row_order: order,
-            uid,
+            subsystem_len: u16::try_from(selector.subsystem.len()).map_err(|_| Error::Capacity)?,
+            name_len: u16::try_from(selector.name.len()).map_err(|_| Error::Capacity)?,
+            links,
             value: 0,
             persistent: false,
             set: false,
@@ -94,20 +88,18 @@ impl<const N: usize> Row<N> {
         })
     }
     fn selector(&self) -> Selector<'_> {
+        let end = usize::from(self.subsystem_len);
         Selector {
-            subsystem: &self.names[..self.subsystem_len],
-            name: &self.names[self.subsystem_len + 1..self.subsystem_len + 1 + self.name_len],
+            subsystem: &self.names[..end],
+            name: &self.names[end + 1..end + 1 + usize::from(self.name_len)],
         }
     }
     fn statistic(&self) -> Statistic<'_> {
         Statistic {
-            raw_uid: raw_uid(self.uid, self.persistent),
+            raw_uid: raw_uid(self.links.uid(), self.persistent),
             value: self.value,
             selector: self.selector(),
         }
-    }
-    const fn order(&self) -> (u64, u64) {
-        (self.subsystem_order, self.row_order)
     }
 }
 
@@ -168,9 +160,8 @@ pub type AllocatedStatistics = Statistics<0, 0, 0, 0, 0>;
 /// before committing arithmetic, persistence, UID/WID/order or WATCH effects.
 /// Allocated profiles use a sorted index of stable row IDs for SET, WATCH and
 /// snapshots narrowed by subsystem, without another copy of the names.
-/// The small fixed profile keeps its bounded linear lookup and borrowed iterator.
-/// The normal allocated host captures/sorts GET metadata once, rather than using
-/// the borrowed fixed iterator's repeated full-table scans for a large listing.
+/// The fixed profile keeps its bounded linear name lookup. Both profiles link
+/// rows in service order, so a full listing visits each row once without sorting.
 ///
 /// UID/WID, generations and ordering counters reject exhaustion without reuse.
 /// Accounted bytes include actual owned capacities and caller-reported buffers,
@@ -190,16 +181,16 @@ pub struct Statistics<
     allocated: bool,
     names_retained: usize,
     snapshots_retained: usize,
-    #[cfg(feature = "alloc")]
-    persistent_retained: core::cell::Cell<usize>,
+    first_subsystem: Option<RowId>,
     external_retained: usize,
     name_index: Table<u32, 0>,
     row_count: usize,
     client_count: usize,
+    client_search_start: usize,
     order: u64,
 }
 
-struct Admission<const R: usize, const N: usize, const C: usize, const W: usize, const E: usize> {
+struct Admission<const N: usize> {
     rows: Growth<Option<Row<N>>>,
     name_index: Growth<u32>,
     clients: Growth<Client>,
@@ -230,26 +221,16 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
             allocated: false,
             names_retained: 0,
             snapshots_retained: 0,
-            #[cfg(feature = "alloc")]
-            persistent_retained: core::cell::Cell::new(0),
+            first_subsystem: None,
             external_retained: 0,
             name_index: Table::fixed([]),
             row_count: 0,
             client_count: 0,
+            client_search_start: 0,
             order: 0,
         }
     }
 
-    fn persistent_view_bytes(&self) -> usize {
-        #[cfg(feature = "alloc")]
-        {
-            self.persistent_retained.get()
-        }
-        #[cfg(not(feature = "alloc"))]
-        {
-            0
-        }
-    }
     /// Actual accounted retained bytes, including backing capacity and host ownership.
     pub fn retained_bytes(&self) -> Result<usize, Error> {
         [
@@ -261,7 +242,6 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
             self.events.slots.retained_bytes()?,
             self.names_retained,
             self.snapshots_retained,
-            self.persistent_view_bytes(),
             self.external_retained,
         ]
         .into_iter()
@@ -292,18 +272,13 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
     pub const fn external_retained_bytes(&self) -> usize {
         self.external_retained
     }
-    fn reserve(&self, needed: [usize; 4], names: usize) -> Result<Admission<R, N, C, W, E>, Error> {
-        match self.reserve_growth(needed, names, true) {
-            Err(Error::Capacity) => self.reserve_growth(needed, names, false),
-            result => result,
-        }
+    fn available_bytes(&self) -> Result<usize, Error> {
+        self.limits
+            .max_retained_bytes
+            .checked_sub(self.retained_bytes()?)
+            .ok_or(Error::Capacity)
     }
-    fn reserve_growth(
-        &self,
-        needed: [usize; 4],
-        names: usize,
-        geometric: bool,
-    ) -> Result<Admission<R, N, C, W, E>, Error> {
+    fn reserve(&self, needed: [usize; 4], names: usize) -> Result<Admission<N>, Error> {
         if needed[0] > self.limits.max_rows
             || needed[1] > self.limits.max_clients
             || needed[2] > self.limits.max_watches
@@ -311,42 +286,49 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
         {
             return Err(Error::Capacity);
         }
+        let remaining = self
+            .available_bytes()?
+            .checked_sub(names)
+            .ok_or(Error::Capacity)?;
+        match self.reserve_growth(needed, names, remaining, true) {
+            Err(Error::Capacity) => self.reserve_growth(needed, names, remaining, false),
+            result => result,
+        }
+    }
+    fn reserve_growth(
+        &self,
+        needed: [usize; 4],
+        names: usize,
+        mut remaining: usize,
+        geometric: bool,
+    ) -> Result<Admission<N>, Error> {
         let rows = self
             .rows
-            .prepare(needed[0], self.limits.max_rows, geometric)?;
+            .prepare(needed[0], self.limits.max_rows, geometric, &mut remaining)?;
         let name_index = self.name_index.prepare(
             if self.allocated { needed[0] } else { 0 },
             self.limits.max_rows,
             geometric,
+            &mut remaining,
         )?;
-        let clients = self
-            .clients
-            .prepare(needed[1], self.limits.max_clients, geometric)?;
-        let watches = self
-            .watches
-            .prepare(needed[2], self.limits.max_watches, geometric)?;
-        let events = self
-            .events
-            .slots
-            .prepare(needed[3], self.limits.max_events, geometric)?;
-        let extra = [
-            rows.extra_bytes(self.rows.capacity())?,
-            name_index.extra_bytes(self.name_index.capacity())?,
-            clients.extra_bytes(self.clients.capacity())?,
-            self.watches.extra_bytes(&watches)?,
-            self.events.slots.extra_bytes(&events)?,
-            names,
-        ]
-        .into_iter()
-        .try_fold(0usize, |s, n| s.checked_add(n).ok_or(Error::Overflow))?;
-        if self
-            .retained_bytes()?
-            .checked_add(extra)
-            .ok_or(Error::Overflow)?
-            > self.limits.max_retained_bytes
-        {
-            return Err(Error::Capacity);
-        }
+        let clients = self.clients.prepare(
+            needed[1],
+            self.limits.max_clients,
+            geometric,
+            &mut remaining,
+        )?;
+        let watches = self.watches.prepare(
+            needed[2],
+            self.limits.max_watches,
+            geometric,
+            &mut remaining,
+        )?;
+        let events = self.events.slots.prepare(
+            needed[3],
+            self.limits.max_events,
+            geometric,
+            &mut remaining,
+        )?;
         Ok(Admission {
             rows,
             name_index,
@@ -357,7 +339,7 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
             names,
         })
     }
-    fn commit_reservation(&mut self, plan: Admission<R, N, C, W, E>) {
+    fn commit_reservation(&mut self, plan: Admission<N>) {
         self.rows.commit(plan.rows, plan.needed[0], || None);
         self.name_index.commit(
             plan.name_index,
@@ -370,13 +352,49 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
         self.events.slots.commit(plan.events, plan.needed[3]);
         self.names_retained += plan.names;
     }
+
+    fn admit_effects(
+        &mut self,
+        new: Option<PreparedRow<N>>,
+        watches: usize,
+        notifications: usize,
+    ) -> Result<(), Error> {
+        let events = self.events.slots.needed(notifications)?;
+        if new.is_none() && self.watches.prepared(watches) && self.events.slots.prepared(events) {
+            return Ok(());
+        }
+        let rows = self
+            .row_count
+            .checked_add(usize::from(new.is_some()))
+            .ok_or(Error::Overflow)?;
+        let names = new.as_ref().map_or(0, |row| row.row.names.retained_bytes());
+        let plan = self.reserve(
+            [
+                self.rows.len().max(rows),
+                self.clients.len(),
+                watches,
+                events,
+            ],
+            names,
+        )?;
+        self.commit_reservation(plan);
+        if let Some(row) = new {
+            self.install_row(row);
+        }
+        Ok(())
+    }
     /// Admit a local connection. The first watch on this connection has WID zero.
     pub fn connect(&mut self) -> Result<ClientId, Error> {
-        let index = self
+        let (index, generation) = self
             .clients
             .iter()
-            .position(|client| !client.active && !client.retired)
-            .unwrap_or(self.clients.len());
+            .enumerate()
+            .skip(self.client_search_start)
+            .find_map(|(index, client)| match client.state {
+                ClientState::Vacant(generation) => Some((index, generation)),
+                ClientState::Active(_) | ClientState::Retired => None,
+            })
+            .unwrap_or((self.clients.len(), 0));
         let needed = self
             .clients
             .len()
@@ -393,19 +411,20 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
         let wire_index = u32::try_from(index).map_err(|_| Error::Overflow)?;
         self.commit_reservation(plan);
         let client = &mut self.clients[index];
-        client.active = true;
+        client.state = ClientState::Active(generation);
         client.next_wid = 0;
+        self.client_search_start = index + 1;
         self.client_count += 1;
         Ok(ClientId(GenerationalId {
             index: wire_index,
-            generation: client.generation,
+            generation,
         }))
     }
 
     fn client_index(&self, id: ClientId) -> Result<usize, Error> {
         let index = usize::try_from(id.0.index).map_err(|_| Error::StaleGeneration)?;
         match self.clients.get(index) {
-            Some(client) if client.active && client.generation == id.0.generation => Ok(index),
+            Some(client) if client.state == ClientState::Active(id.0.generation) => Ok(index),
             _ => Err(Error::StaleGeneration),
         }
     }
@@ -471,7 +490,7 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
             row.value.wrapping_add(request.value)
         };
         let first = row.watches.first;
-        let uid = row.uid;
+        let uid = row.links.uid();
         // Each change admits one complete batch. For an unset row, none of
         // its watchers have received a value, even when the first SET is zero.
         let notifications = if existing && (row.value != value || !row.set) {
@@ -479,20 +498,12 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
         } else {
             0
         };
-        let names = new.as_ref().map_or(0, |row| row.row.names.retained_bytes());
-        let needed = [
-            self.rows
-                .len()
-                .max(index.checked_add(1).ok_or(Error::Overflow)?),
-            self.clients.len(),
-            self.watches.needed(0)?,
-            self.events.slots.needed(notifications)?,
-        ];
-        let plan = self.reserve(needed, names)?;
-        // No allocation, arithmetic admission or protocol fallibility after this point.
-        self.commit_reservation(plan);
-        if let Some(row) = new {
-            self.install_row(row);
+        if new.is_some() || notifications != 0 {
+            self.admit_effects(new, self.watches.needed(0)?, notifications)?;
+        }
+        if existing {
+            self.promote(index);
+            self.order = order;
         }
         let is_set = existing || !relative || delta > 0;
         let persistent = request.flags & SET_PERSISTENT != 0;
@@ -500,9 +511,7 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
             row.value = value;
             row.set = is_set;
             row.persistent = persistent;
-            row.row_order = order;
         }
-        self.order = order;
         if notifications != 0 {
             self.notify_watches(first, value, persistent);
         }
@@ -529,9 +538,7 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
         self.client_index(client)?;
         selector.encoded_len()?;
         Ok(Get {
-            rows: &self.rows,
-            selector,
-            before: None,
+            rows: self.matching_rows(selector),
             ended: false,
         })
     }
@@ -539,21 +546,29 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
     /// Release the connection in time proportional to its own watches and pending effects.
     ///
     /// Stored values remain global, including rows first created by this client.
+    /// Allocated tables can release sparse trailing watch slots and, once the
+    /// queue drains, excess event capacity beyond a full live fan-out.
     /// The slot generation changes before reuse; stale handles cannot release a
     /// replacement connection's resources.
     pub fn disconnect(&mut self, client: ClientId) -> Result<(), Error> {
         let client_index = self.client_index(client)?;
         self.events.clear(&mut self.clients[client_index].events);
+        #[cfg(feature = "alloc")]
+        let before = self.watches.len();
         self.drop_watches(client_index);
         #[cfg(feature = "alloc")]
-        self.release_snapshot(client_index);
-        let entry = &mut self.clients[client_index];
-        entry.active = false;
-        if let Some(next) = entry.generation.checked_add(1) {
-            entry.generation = next;
-        } else {
-            entry.retired = true;
+        if before != self.watches.len() {
+            self.watches.reclaim(4, before - self.watches.len());
+            self.events.reclaim_after_disconnect(self.watches.len());
         }
+        #[cfg(feature = "alloc")]
+        self.release_snapshot(client_index);
+        self.clients[client_index].state = if let Some(next) = client.0.generation.checked_add(1) {
+            self.client_search_start = self.client_search_start.min(client_index);
+            ClientState::Vacant(next)
+        } else {
+            ClientState::Retired
+        };
         self.client_count -= 1;
         Ok(())
     }
@@ -566,8 +581,7 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
     #[must_use]
     pub fn persistent(&self) -> Persistent<'_, N> {
         Persistent {
-            rows: &self.rows,
-            before: None,
+            rows: self.ordered_rows(),
         }
     }
 
@@ -669,22 +683,9 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
     }
 }
 
-fn next_row<const N: usize>(
-    rows: &[Option<Row<N>>],
-    before: Option<(u64, u64)>,
-    mut matches: impl FnMut(&Row<N>) -> bool,
-) -> Option<&Row<N>> {
-    rows.iter()
-        .flatten()
-        .filter(|row| before.is_none_or(|before| row.order() < before) && matches(row))
-        .max_by_key(|row| row.order())
-}
-
 /// A borrowed official GET enumeration that ends with exactly one END effect.
 pub struct Get<'a, const NAME_BYTES: usize> {
-    rows: &'a [Option<Row<NAME_BYTES>>],
-    selector: Selector<'a>,
-    before: Option<(u64, u64)>,
+    rows: Ordered<'a, NAME_BYTES>,
     ended: bool,
 }
 
@@ -694,13 +695,7 @@ impl<'a, const N: usize> Iterator for Get<'a, N> {
         if self.ended {
             return None;
         }
-        let row = next_row(self.rows, self.before, |row| {
-            let selector = row.selector();
-            (self.selector.subsystem.is_empty() || self.selector.subsystem == selector.subsystem)
-                && (self.selector.name.is_empty() || self.selector.name == selector.name)
-        });
-        if let Some(row) = row {
-            self.before = Some(row.order());
+        if let Some(row) = self.rows.next() {
             Some(Reply::Value(row.statistic()))
         } else {
             self.ended = true;
@@ -711,23 +706,22 @@ impl<'a, const N: usize> Iterator for Get<'a, N> {
         if self.ended {
             (0, Some(0))
         } else {
-            (1, Some(self.rows.len().saturating_add(1)))
+            (1, Some(self.rows.remaining.saturating_add(1)))
         }
     }
 }
 impl<const N: usize> core::iter::FusedIterator for Get<'_, N> {}
 
 /// Borrowed persistent rows in the same order as the C service's shutdown dump.
+#[derive(Clone)]
 pub struct Persistent<'a, const NAME_BYTES: usize> {
-    rows: &'a [Option<Row<NAME_BYTES>>],
-    before: Option<(u64, u64)>,
+    rows: Ordered<'a, NAME_BYTES>,
 }
 
 impl<'a, const N: usize> Iterator for Persistent<'a, N> {
     type Item = Set<'a>;
     fn next(&mut self) -> Option<Self::Item> {
-        let row = next_row(self.rows, self.before, |row| row.persistent)?;
-        self.before = Some(row.order());
+        let row = self.rows.find(|row| row.persistent)?;
         Some(Set {
             selector: row.selector(),
             flags: SET_PERSISTENT,
@@ -735,7 +729,43 @@ impl<'a, const N: usize> Iterator for Persistent<'a, N> {
         })
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (0, Some(self.rows.len()))
+        (0, Some(self.rows.remaining))
     }
 }
 impl<const N: usize> core::iter::FusedIterator for Persistent<'_, N> {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_search_reuses_lowest_open_slot_but_never_wraps_a_generation() -> Result<(), Error> {
+        let mut service = Statistics::<0, 0, 4, 0, 0>::new();
+        service.clients[1].state = ClientState::Vacant(u32::MAX);
+        let first = service.connect()?;
+        let retiring = service.connect()?;
+        let third = service.connect()?;
+        let last = service.connect()?;
+        assert_eq!(service.connect(), Err(Error::Capacity));
+        service.disconnect(third)?;
+        service.disconnect(retiring)?;
+        service.disconnect(first)?;
+        for original in [first, third] {
+            let replacement = service.connect()?;
+            assert_eq!(
+                replacement.resource_id().index,
+                original.resource_id().index
+            );
+            assert_ne!(replacement, original);
+            assert_eq!(service.disconnect(original), Err(Error::StaleGeneration));
+        }
+        assert_eq!(service.disconnect(retiring), Err(Error::StaleGeneration));
+        assert_eq!(service.connect(), Err(Error::Capacity));
+        service.disconnect(last)?;
+        assert_eq!(
+            service.connect()?.resource_id().index,
+            last.resource_id().index
+        );
+        Ok(())
+    }
+}

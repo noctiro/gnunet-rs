@@ -1,6 +1,6 @@
 //! Official SERVICE routing settings and explicit finite Rust resource policy.
 use crate::Failure;
-use gnunet_config::{Configuration, ProcessEnvironment};
+use gnunet_config::{Configuration, ProcessEnvironment, usize_or};
 use gnunet_messenger_service_host::{core, history, layout, server};
 use gnunet_service_runtime::{
     credentials::UnixAccess,
@@ -11,16 +11,10 @@ use std::{path::PathBuf, time::Duration};
 
 const RUST: &[u8] = b"messenger-rust";
 fn number(c: &Configuration, key: &[u8], d: usize) -> Result<usize, Failure> {
-    Ok(c.get_optional_number(RUST, key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(d))
+    Ok(usize_or(c.get_optional_number(RUST, key)?, d)?)
 }
 fn size(c: &Configuration, key: &[u8], d: usize) -> Result<usize, Failure> {
-    Ok(c.get_optional_size(RUST, key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(d))
+    Ok(usize_or(c.get_optional_size(RUST, key)?, d)?)
 }
 fn time(c: &Configuration, key: &[u8], d: u64) -> Result<Duration, Failure> {
     let t = c.get_optional_time(RUST, key)?.unwrap_or(d);
@@ -83,11 +77,10 @@ impl Settings {
             auto_routing: yes(c, b"MESSENGER_AUTO_ROUTING", true)?,
             auto_connecting: yes(c, b"MESSENGER_AUTO_CONNECTING", true)?,
             local_request: yes(c, b"MESSENGER_LOCAL_REQUEST", false)?,
-            min_routers: c
-                .get_optional_number(b"messenger", b"MESSENGER_MIN_ROUTERS")?
-                .map(usize::try_from)
-                .transpose()?
-                .unwrap_or(2),
+            min_routers: usize_or(
+                c.get_optional_number(b"messenger", b"MESSENGER_MIN_ROUTERS")?,
+                2,
+            )?,
         };
         let core = core::Limits {
             own_signers: number(c, b"OWN_SIGNER_IDENTITIES", 256)?,
@@ -216,17 +209,7 @@ fn hex<const N: usize>(value: &str) -> Result<[u8; N], Failure> {
         return Err("incorrect public selector hex length".into());
     }
     let mut output = [0; N];
-    fn nibble(x: u8) -> Result<u8, Failure> {
-        match x {
-            b'0'..=b'9' => Ok(x - b'0'),
-            b'a'..=b'f' => Ok(x - b'a' + 10),
-            b'A'..=b'F' => Ok(x - b'A' + 10),
-            _ => Err("invalid public selector hex".into()),
-        }
-    }
-    for (out, pair) in output.iter_mut().zip(value.as_bytes().as_chunks::<2>().0) {
-        *out = (nibble(pair[0])? << 4) | nibble(pair[1])?;
-    }
+    base16ct::mixed::decode(value, &mut output).map_err(|_| "invalid public selector hex")?;
     Ok(output)
 }
 fn explicit_profile(order: &str, width: &str) -> Result<core::wire::profile::Profile, Failure> {
@@ -345,6 +328,15 @@ fn producer_rules(
 mod profile_tests {
     use super::*;
     use gnunet_pils::Profile;
+
+    #[test]
+    fn public_selectors_require_exact_hex_width() -> Result<(), Failure> {
+        assert_eq!(hex::<2>("00aB")?, [0, 0xab]);
+        for input in ["", "00", "000", "000000", "+100", "00é"] {
+            assert!(hex::<2>(input).is_err());
+        }
+        Ok(())
+    }
 
     fn config() -> Result<Configuration, Failure> {
         let mut config = Configuration::default();

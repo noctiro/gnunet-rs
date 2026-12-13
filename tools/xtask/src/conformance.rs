@@ -6,7 +6,7 @@ use std::{
     error::Error,
     fs,
     io::{self, Write},
-    path::{Component, Path, PathBuf},
+    path::{Component, Path},
     process::Command,
 };
 
@@ -212,27 +212,37 @@ fn relative(path: &str) -> CheckResult<&Path> {
     Ok(path)
 }
 
-fn local_file(root: &Path, path: &str) -> CheckResult<PathBuf> {
+fn check_file(root: &Path, path: &str) -> CheckResult<()> {
     let actual = root.join(relative(path)?).canonicalize()?;
-    if !actual.starts_with(root.canonicalize()?) || !actual.is_file() {
-        return Err(format!("file escapes the repository or is not a file: {path}").into());
+    if !actual.starts_with(root) {
+        return Err("file escapes the repository".into());
     }
-    Ok(actual)
+    let metadata = fs::metadata(actual)?;
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Err("expected a nonempty file".into());
+    }
+    Ok(())
 }
 
 /// Check that each owner links to nonempty files in the checkout.
 pub(crate) fn check_implementation_paths(root: &Path) -> CheckResult<()> {
+    let root = root.canonicalize()?;
     let ledger: Value =
         serde_json::from_slice(&fs::read(root.join("spec/gnunet/conformance.json"))?)?;
+    let mut errors = Vec::new();
     for (field, owners) in [
         ("foundations", FOUNDATIONS),
         ("required_subsystems", SUBSYSTEMS),
     ] {
         for entry in required_owners(&ledger, field, owners)? {
-            implementation_paths(root, entry)?;
+            implementation_paths(&root, entry, &mut errors)?;
         }
     }
-    Ok(())
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("\n").into())
+    }
 }
 
 fn required_owners<'a>(
@@ -253,7 +263,7 @@ fn required_owners<'a>(
     Ok(rows)
 }
 
-fn implementation_paths(root: &Path, entry: &Value) -> CheckResult<()> {
+fn implementation_paths(root: &Path, entry: &Value, errors: &mut Vec<String>) -> CheckResult<()> {
     let id = text(entry, "id")?;
     let mut paths = BTreeSet::new();
     for file in array(entry, "implementation_files")? {
@@ -261,11 +271,9 @@ fn implementation_paths(root: &Path, entry: &Value) -> CheckResult<()> {
             .as_str()
             .ok_or("implementation path must be a string")?;
         if !paths.insert(path) {
-            return Err(format!("duplicate implementation path for {id}: {path}").into());
-        }
-        let file = local_file(root, path).map_err(|error| format!("{id}: {path}: {error}"))?;
-        if fs::metadata(file)?.len() == 0 {
-            return Err(format!("empty implementation file for {id}: {path}").into());
+            errors.push(format!("duplicate implementation path for {id}: {path}"));
+        } else if let Err(error) = check_file(root, path) {
+            errors.push(format!("{id}: {path}: {error}"));
         }
     }
     Ok(())
@@ -274,6 +282,23 @@ fn implementation_paths(root: &Path, entry: &Value) -> CheckResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_index_reports_all_invalid_paths_in_order() -> CheckResult<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).canonicalize()?;
+        let entry = serde_json::json!({
+            "id": "wire",
+            "implementation_files": ["Cargo.toml", "missing.rs", "gone.rs", "../bad", "Cargo.toml"]
+        });
+        let mut errors = Vec::new();
+        implementation_paths(&root, &entry, &mut errors)?;
+        assert_eq!(errors.len(), 4);
+        assert!(errors[0].contains("wire: missing.rs"));
+        assert!(errors[1].contains("wire: gone.rs"));
+        assert!(errors[2].contains("traversal"));
+        assert!(errors[3].contains("duplicate"));
+        Ok(())
+    }
 
     #[test]
     fn source_index_rejects_missing_replaced_or_optional_owners() -> CheckResult<()> {

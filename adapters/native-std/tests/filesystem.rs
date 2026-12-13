@@ -15,6 +15,25 @@ use std::{
 type Result = std::result::Result<(), Box<dyn std::error::Error>>;
 
 #[test]
+fn owned_directory_preserves_the_handle_and_observes_only_regular_children() -> Result {
+    let scratch = Scratch::create()?;
+    let name = OsStr::new("source");
+    fs::write(scratch.0.join(name), b"contents")?;
+    fs::create_dir(scratch.0.join("nested"))?;
+    let original = Directory::open_source(&scratch.0)?.into_file();
+    let identity = FileIdentity::of(&original)?;
+    let directory = Directory::from_owned_file(original)?;
+    assert_eq!(FileIdentity::of(directory.as_file())?, identity);
+    let (file, info) = directory.open_file_with_info(name)?;
+    assert_eq!(file_info(&file)?, EntryInfo::File(info));
+    assert_eq!(info.bytes, 8);
+    assert!(Directory::from_owned_file(file).is_err());
+    assert!(directory.open_file_with_info(OsStr::new("nested")).is_err());
+    assert!(directory.open_file_with_info(OsStr::new("..")).is_err());
+    Ok(())
+}
+
+#[test]
 fn published_file_snapshots_survive_reads_and_detect_real_changes() -> Result {
     for destination in [
         publication::Destination::Create,
@@ -455,6 +474,7 @@ fn mutation_directories_and_source_sharing_fences_have_distinct_native_roles() -
     assert!(Directory::open_source(&scratch.0).is_err());
     drop(opened);
     let source = Directory::open_source(&scratch.0)?;
+    let source = Directory::from_owned_file(source.into_file())?;
     assert!(writer().is_err());
     assert_eq!(
         FileIdentity::of(source.as_file())?,

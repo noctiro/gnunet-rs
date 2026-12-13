@@ -365,13 +365,17 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         };
     }
 
-    fn feed(&mut self, mut bytes: &[u8]) -> Result<usize, FrameReadError> {
+    fn feed<E: From<FrameReadError>>(
+        &mut self,
+        mut bytes: &[u8],
+        storage_limit: impl FnOnce() -> Result<usize, E>,
+    ) -> Result<usize, E> {
         let len = bytes.len();
         if let Phase::Header(used) = self.phase {
             let n = bytes.len().min(usize::from(HEADER_BYTES - used));
             let end = used + n as u16;
             self.header[usize::from(used)..usize::from(end)].copy_from_slice(&bytes[..n]);
-            self.advance_header(end, || Ok(usize::MAX))?;
+            self.advance_header(end, storage_limit)?;
             bytes = &bytes[n..];
         }
         if let Phase::Body { size, used, body } = self.phase {

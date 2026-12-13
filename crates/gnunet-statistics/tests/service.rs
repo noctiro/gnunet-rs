@@ -521,6 +521,186 @@ fn get_wildcards_are_independent_and_list_order_tracks_c_move_to_front() -> Resu
     Ok(())
 }
 
+#[test]
+fn row_order_survives_anchor_moves_empty_names_and_refused_updates() -> Result<(), Error> {
+    fn exercise<
+        const ROWS: usize,
+        const NAMES: usize,
+        const CLIENTS: usize,
+        const WATCHES: usize,
+        const EVENTS: usize,
+    >(
+        mut state: Statistics<ROWS, NAMES, CLIENTS, WATCHES, EVENTS>,
+    ) -> Result<(), Error> {
+        let client = state.connect()?;
+        let key = |subsystem: &'static [u8], name: &'static [u8]| Selector { subsystem, name };
+        let keys = [
+            key(b"s", b""),
+            key(b"t", b"a"),
+            key(b"s", b"aa"),
+            key(b"s", b"a"),
+            key(b"", b"a"),
+            key(b"s", b"ab"),
+            key(b"t", b""),
+        ];
+        state.watch(client, keys[0])?;
+        for (index, selector) in keys.iter().copied().enumerate() {
+            let update = set(selector, SET_PERSISTENT, index as u64);
+            assert_eq!(state.set(client, update)?.uid as usize, index);
+        }
+        for index in [2, 3, 2, 5, 1, 5] {
+            state.set(client, set(keys[index], SET_PERSISTENT, index as u64))?;
+        }
+        assert_eq!(state.set(client, set(keys[0], 0, 1)), Err(Error::Capacity));
+        assert_eq!(
+            state.set(client, set(key(b"x", b"y"), 0, 1)),
+            Err(Error::Capacity)
+        );
+        for (selector, expected) in [
+            (ALL, &[4, 1, 6, 5, 2, 3, 0][..]),
+            (keys[0], &[5, 2, 3, 0][..]),
+            (keys[6], &[1, 6][..]),
+            (keys[4], &[4, 1, 3][..]),
+            (keys[2], &[2][..]),
+            (key(b"s", b"ac"), &[][..]),
+        ] {
+            let mut replies = state.get(client, selector)?;
+            for &uid in expected {
+                assert!(matches!(replies.next(), Some(Reply::Value(row)) if row.uid() == uid));
+            }
+            assert_eq!(replies.next(), Some(Reply::End));
+            assert_eq!(replies.next(), None);
+        }
+        assert_eq!(
+            state.consume_notification().ok_or(Error::NotFound)?.value,
+            0
+        );
+        state.set(client, set(keys[0], SET_PERSISTENT, 0))?;
+        state.set(client, set(keys[3], SET_PERSISTENT, 3))?;
+        assert!(
+            state
+                .persistent()
+                .map(|row| row.value)
+                .eq([4, 1, 6, 3, 0, 5, 2])
+        );
+        Ok(())
+    }
+
+    let fixed = Statistics::<7, 8, 1, 1, 1>::new();
+    #[cfg(feature = "alloc")]
+    exercise(gnunet_statistics::AllocatedStatistics::with_limits(
+        fixed.limits(),
+    )?)?;
+    exercise(fixed)
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn disconnect_reclaims_burst_slots_without_invalidating_older_pending_effects() -> Result<(), Error>
+{
+    use gnunet_statistics::{AllocatedStatistics, ResourceLimits};
+
+    let mut state = AllocatedStatistics::with_limits(ResourceLimits {
+        max_rows: 1,
+        max_name_bytes: 4,
+        max_clients: 2,
+        max_watches: 64,
+        max_events: 256,
+        max_retained_bytes: 16384,
+    })?;
+    let survivor = state.connect()?;
+    let burst = state.connect()?;
+    state.watch(survivor, A)?;
+    for wid in 0..63 {
+        assert_eq!(state.watch(burst, A)?, wid);
+    }
+    for value in 1..=4 {
+        assert_eq!(state.observe(A, value)?.notifications, 64);
+    }
+    let full = state.retained_bytes()?;
+    state.disconnect(burst)?;
+    let pending = state.retained_bytes()?;
+    assert!(pending < full);
+    for value in 1..=4 {
+        assert_eq!(state.retained_bytes()?, pending);
+        let notice = state.consume_notification().ok_or(Error::NotFound)?;
+        assert_eq!(
+            (notice.client, notice.wid, notice.value),
+            (survivor, 0, value)
+        );
+    }
+    let drained = state.retained_bytes()?;
+    assert!(drained < pending / 2);
+    let replacement = state.connect()?;
+    assert_eq!(state.disconnect(burst), Err(Error::StaleGeneration));
+    for wid in 0..63 {
+        assert_eq!(state.watch(replacement, A)?, wid);
+    }
+    for wid in 0..63 {
+        let notice = state.consume_notification().ok_or(Error::NotFound)?;
+        assert_eq!(
+            (notice.client, notice.wid, notice.value),
+            (replacement, wid, 4)
+        );
+    }
+    let warm = state.retained_bytes()?;
+    state.set_external_retained_bytes(state.limits().max_retained_bytes - warm)?;
+    assert_eq!(state.observe(A, 5)?.notifications, 64);
+    assert_eq!(state.observe(A, 6), Err(Error::Capacity));
+    state.disconnect(replacement)?;
+    assert_eq!(
+        state.consume_notification().ok_or(Error::NotFound)?.value,
+        5
+    );
+    assert_eq!(state.observe(A, 6)?.notifications, 1);
+    state.disconnect(survivor)?;
+    state.set_external_retained_bytes(0)?;
+    assert!(state.retained_bytes()? <= drained);
+    assert_eq!(state.notification(), None);
+    Ok(())
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn exact_growth_retries_the_whole_watch_and_event_reservation() -> Result<(), Error> {
+    use gnunet_statistics::{AllocatedStatistics, ResourceLimits};
+
+    let limits = ResourceLimits {
+        max_rows: 2,
+        max_name_bytes: 4,
+        max_clients: 1,
+        max_watches: 4,
+        max_events: 4,
+        max_retained_bytes: 4096,
+    };
+    let mut state = AllocatedStatistics::with_limits(limits)?;
+    let client = state.connect()?;
+    state.observe(A, 9)?;
+    state.watch(client, A)?;
+    let first = state.retained_bytes()?;
+    state.watch(client, A)?;
+    let second = state.retained_bytes()?;
+    let one_pair = second - first;
+    let exact = limits.max_retained_bytes - second - one_pair;
+    state.set_external_retained_bytes(exact + 1)?;
+    assert_eq!(state.watch(client, A), Err(Error::Capacity));
+    assert_eq!(state.retained_bytes()?, second + exact + 1);
+    assert_eq!(state.notification_count_queued(), 2);
+    state.set_external_retained_bytes(exact)?;
+    assert_eq!(state.watch(client, A)?, 2);
+    assert_eq!(state.retained_bytes()?, limits.max_retained_bytes);
+    assert_eq!(state.observe(ALL, 1), Err(Error::Capacity));
+    assert_eq!(state.row_count(), 1);
+    for wid in 0..3 {
+        assert_eq!(
+            state.consume_notification().ok_or(Error::NotFound)?.wid,
+            wid
+        );
+    }
+    assert_eq!(state.observe(A, 10)?.notifications, 3);
+    Ok(())
+}
+
 #[cfg(feature = "alloc")]
 #[test]
 fn single_row_snapshots_are_frozen_without_extra_heap_quota() -> Result<(), Error> {
@@ -551,6 +731,14 @@ fn single_row_snapshots_are_frozen_without_extra_heap_quota() -> Result<(), Erro
     {
         let persistent = state.persistent_snapshot()?;
         assert!(persistent.iter().eq([set(A, SET_PERSISTENT, 42)]));
+        assert_eq!(state.retained_bytes()?, limit);
+    }
+    state.set(client, set(other, SET_PERSISTENT, 12))?;
+    {
+        let persistent = state.persistent_snapshot()?;
+        let expected = [set(other, SET_PERSISTENT, 12), set(A, SET_PERSISTENT, 42)];
+        assert!(persistent.iter().eq(expected));
+        assert!(persistent.iter().eq(expected));
         assert_eq!(state.retained_bytes()?, limit);
     }
     let snapshot = state.snapshot_with_frame_limit(client, A, 20)?;

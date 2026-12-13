@@ -14,13 +14,12 @@ pub(super) struct Settings {
     pub output: Duration,
     pub max_output: usize,
     pub max_input: usize,
-    pub resolver: gnunet_resolver_broker::Limits,
 }
 fn size(c: &gnunet_config::Configuration, key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(c.get_optional_size(b"scalarproduct-client-rust", key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(gnunet_config::usize_or(
+        c.get_optional_size(b"scalarproduct-client-rust", key)?,
+        default,
+    )?)
 }
 fn time(
     c: &gnunet_config::Configuration,
@@ -72,7 +71,6 @@ impl Settings {
             output: time(c, b"OUTPUT_TIMEOUT", Duration::from_secs(10))?,
             max_output,
             max_input,
-            resolver: Default::default(),
         })
     }
 }
@@ -100,10 +98,8 @@ impl Selection {
             if peer.len() != 52 {
                 return Err("SCALARPRODUCT peer needs the full52-character public identity".into());
             }
-            let mut c = gnunet_config::Configuration::new(Default::default());
-            c.set_value(b"peer", b"id", Some(&peer))?;
             let mut id = [0; 32];
-            c.get_data(b"peer", b"id", &mut id)?;
+            gnunet_config::parse_data(&peer, &mut id)?;
             Role::Alice { session, peer: id }
         } else {
             Role::Bob { session }

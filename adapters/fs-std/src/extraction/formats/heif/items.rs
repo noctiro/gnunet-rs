@@ -6,7 +6,10 @@ use std::{num::NonZeroU32, ops::Range};
 
 use gnunet_fs_codec::DeflateFormat;
 
-use super::super::compression::{ContentCoding, Encoding};
+use super::super::{
+    compression::{ContentCoding, Encoding},
+    split_nul,
+};
 use super::{BoxSpan, Input, read_body};
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
@@ -354,9 +357,7 @@ impl<'a> Reader<'a> {
     }
 
     fn take(&mut self, length: usize) -> Option<&'a [u8]> {
-        let (bytes, tail) = self.0.split_at_checked(length)?;
-        self.0 = tail;
-        Some(bytes)
+        self.0.split_off(..length)
     }
 
     pub(super) fn integer(&mut self, width: usize) -> Option<u64> {
@@ -383,7 +384,8 @@ impl<'a> Reader<'a> {
     }
 
     fn string(&mut self) -> Option<&'a [u8]> {
-        let end = self.0.iter().position(|&byte| byte == 0)?;
-        self.take(end + 1)?.get(..end)
+        let (field, tail) = split_nul(self.0)?;
+        self.0 = tail;
+        Some(field)
     }
 }

@@ -55,11 +55,7 @@ impl Index {
         self.order
             .update(rows, slot, row.schedule(), Schedule::Absent);
         self.order.trim(rows.extent());
-        let len = rows.len();
-        let capacity = self.by_rid.capacity();
-        if capacity > 7 && len <= capacity / 4 {
-            self.by_rid.shrink_to((len * 2).max(4));
-        }
+        gnunet_service_runtime::reclaim_sparse_index(&mut self.by_rid, 4);
     }
 }
 

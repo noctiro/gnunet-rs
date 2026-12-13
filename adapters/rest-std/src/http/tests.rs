@@ -20,6 +20,92 @@ use tokio::{
 };
 
 #[test]
+fn io_slices_handle_short_writes_without_overflow() {
+    assert_eq!(super::slice_end(1, usize::MAX, 25), 25);
+    assert_eq!(super::slice_end(1, 1, 25), 2);
+    assert_eq!(super::slice_end(25, usize::MAX, 25), 25);
+}
+
+#[test]
+fn http_rejects_oversize_config_and_static_results_before_delivery() -> Result<(), Failure> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async { tokio::time::timeout(Duration::from_secs(5), bounded_http()).await? })
+}
+
+async fn bounded_http() -> Result<(), Failure> {
+    let setup = Setup::new()?;
+    let mut config = gnunet_config::Configuration::default();
+    config.set_value(b"audit", b"test", Some(&[b'x'; 128]))?;
+    let path = setup.directory().join("config");
+    let (port, mut driver) = crate::config::Driver::start(
+        gnunet_client_host::LiveConfiguration::new(config),
+        path.clone(),
+        setup.clock.clone(),
+        Default::default(),
+    )?;
+    let policy = Policy {
+        authorization: Authorization::disabled(),
+        cors: Cors::new(None, false, false, None)?,
+    };
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let exact = gnunet_rest::COPYING.len();
+    for (output_bytes, request, status) in [
+        (
+            exact,
+            "GET /copying HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            200,
+        ),
+        (
+            exact - 1,
+            "GET /copying HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            413,
+        ),
+        (
+            exact,
+            "GET /config/audit HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            413,
+        ),
+        (
+            exact,
+            "POST /config/audit HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 7\r\n\r\n{\"a\":1}",
+            413,
+        ),
+    ] {
+        let mut handlers = setup.context(ConsumeProfile::Canonical, Duration::from_secs(2))?;
+        handlers.limits.output_bytes = output_bytes;
+        handlers.limits.json.nodes = 1;
+        let handlers = handlers.with_configuration(&port)?;
+        let mut server = Server::new(
+            &handlers,
+            &policy,
+            Limits::default(),
+            ServiceOptions::default(),
+            UnixAccess::default(),
+        )?;
+        let mut client = accept(&mut server, &listener).await?;
+        client.write_all(request.as_bytes()).await?;
+        let mut output = Vec::new();
+        let mut reports = Vec::new();
+        drive_io(&mut server, &mut reports, client.read_to_end(&mut output)).await?;
+        assert!(output.starts_with(format!("HTTP/1.1 {status} ").as_bytes()));
+        let body = output
+            .windows(4)
+            .position(|part| part == b"\r\n\r\n")
+            .ok_or("missing headers")?
+            + 4;
+        assert!(output.len() - body <= output_bytes);
+        if status == 200 {
+            assert_eq!(&output[body..], gnunet_rest::COPYING);
+        }
+    }
+    assert!(!path.try_exists()?);
+    driver.shutdown().await?;
+    Ok(())
+}
+
+#[test]
 fn fragmented_requests_finish_independently_and_reuse_connection_capacity() -> Result<(), Failure> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

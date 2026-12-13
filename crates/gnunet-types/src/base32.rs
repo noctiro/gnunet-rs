@@ -16,21 +16,43 @@ pub fn encode(input: &[u8], output: &mut [u8]) -> Result<usize, Error> {
     if output.len() < n {
         return Err(Error::Capacity);
     }
-    let (mut bits, mut available, mut pos) = (0u16, 0u32, 0usize);
-    for byte in input {
-        bits = ((bits & ((1u16 << available) - 1)) << 8) | u16::from(*byte);
-        available += 8;
-        while available >= 5 {
-            available -= 5;
-            output[pos] = ALPHABET[usize::from((bits >> available) & 31)];
-            pos += 1;
-        }
-    }
-    if available > 0 {
-        output[pos] = ALPHABET[usize::from((bits << (5 - available)) & 31)];
-    }
+    let mut position = 0;
+    encode_chunks(input, |chunk| {
+        let end = position + chunk.len();
+        output[position..end].copy_from_slice(chunk);
+        position = end;
+    });
     Ok(n)
 }
+
+/// Emit canonical Base32 directly into a caller's sink without allocating.
+/// Each chunk contains eight digits except for a possible short final chunk.
+pub fn encode_chunks(input: &[u8], mut emit: impl FnMut(&[u8])) {
+    let (blocks, tail) = input.as_chunks::<5>();
+    for block in blocks {
+        emit(&encode_block(block));
+    }
+    if !tail.is_empty() {
+        let mut padded = [0; 5];
+        padded[..tail.len()].copy_from_slice(tail);
+        emit(&encode_block(&padded)[..(tail.len() * 8).div_ceil(5)]);
+    }
+}
+
+fn encode_block(&[first, second, third, fourth, fifth]: &[u8; 5]) -> [u8; 8] {
+    [
+        first >> 3,
+        (first << 2) | (second >> 6),
+        second >> 1,
+        (second << 4) | (third >> 4),
+        (third << 1) | (fourth >> 7),
+        fourth >> 2,
+        (fourth << 3) | (fifth >> 5),
+        fifth,
+    ]
+    .map(|digit| ALPHABET[usize::from(digit & 31)])
+}
+
 const INVALID_DIGIT: u8 = 32;
 const DIGITS: [u8; 256] = {
     let mut digits = [INVALID_DIGIT; 256];
@@ -68,54 +90,93 @@ pub fn decode(input: &[u8], output: &mut [u8]) -> Result<usize, Error> {
     if output.len() < n {
         return Err(Error::Capacity);
     }
-    decode_into(input, &mut output[..n], false)?;
+    decode_into(input, &mut output[..n], Decode::Exact)?;
     Ok(n)
 }
 
 /// Decode exactly the number of bytes in the destination, accepting GNUnet's
 /// ignored low bits. A length or digit error leaves the destination unchanged.
 pub fn decode_exact(input: &[u8], output: &mut [u8]) -> Result<usize, Error> {
-    decode_fixed(input, output, false)
+    decode_fixed(input, output, Decode::Exact)
+}
+
+/// Decode a fixed-size configuration or option value, preserving partial writes.
+/// Prefer [`decode_exact`] when the destination must stay unchanged on failure.
+///
+/// # Errors
+/// A length mismatch or invalid digit returns [`Error::Malformed`]. Only the
+/// latter writes the complete bytes preceding the bad digit. An unrepresentable
+/// encoded length returns [`Error::Overflow`] without writing.
+pub fn decode_exact_partial(input: &[u8], output: &mut [u8]) -> Result<usize, Error> {
+    decode_fixed(input, output, Decode::Partial)
 }
 
 /// Decode exactly the number of bytes in the destination and require zero
 /// unused low bits. Letter case and GNUnet Crockford aliases remain accepted.
 pub fn decode_canonical(input: &[u8], output: &mut [u8]) -> Result<usize, Error> {
-    decode_fixed(input, output, true)
+    decode_fixed(input, output, Decode::Canonical)
 }
 
-fn decode_fixed(input: &[u8], output: &mut [u8], canonical: bool) -> Result<usize, Error> {
+enum Decode {
+    Exact,
+    Partial,
+    Canonical,
+}
+
+fn decode_fixed(input: &[u8], output: &mut [u8], mode: Decode) -> Result<usize, Error> {
     if input.len() != encoded_len(output.len())? {
         return Err(Error::Malformed);
     }
-    decode_into(input, output, canonical)?;
+    decode_into(input, output, mode)?;
     Ok(output.len())
 }
 
-fn decode_into(input: &[u8], output: &mut [u8], canonical: bool) -> Result<(), Error> {
-    if input
+fn decode_into(input: &[u8], output: &mut [u8], mode: Decode) -> Result<(), Error> {
+    if let Some(valid) = input
         .iter()
-        .any(|&byte| DIGITS[usize::from(byte)] == INVALID_DIGIT)
+        .position(|&byte| DIGITS[usize::from(byte)] == INVALID_DIGIT)
     {
+        if matches!(mode, Decode::Partial) {
+            let written = valid / 8 * 5 + valid % 8 * 5 / 8;
+            decode_blocks(&input[..valid], &mut output[..written]);
+        }
         return Err(Error::Malformed);
     }
     // The checked length relates the two slices. The unused bit count is
     // (input.len() * 5) % 8, expressed without a multiplying overflow.
-    if canonical && let Some(&last) = input.last() {
+    if matches!(mode, Decode::Canonical)
+        && let Some(&last) = input.last()
+    {
         let unused = (input.len() % 8) * 5 % 8;
         if usize::from(DIGITS[usize::from(last)]) & ((1 << unused) - 1) != 0 {
             return Err(Error::Malformed);
         }
     }
-    let (mut bits, mut available, mut pos) = (0u16, 0u32, 0usize);
-    for &byte in input {
-        bits = ((bits & ((1u16 << available) - 1)) << 5) | u16::from(DIGITS[usize::from(byte)]);
-        available += 5;
-        if available >= 8 {
-            available -= 8;
-            output[pos] = (bits >> available) as u8;
-            pos += 1;
-        }
-    }
+    decode_blocks(input, output);
     Ok(())
+}
+
+fn decode_blocks(input: &[u8], output: &mut [u8]) {
+    let (blocks, tail) = input.as_chunks::<8>();
+    let (destinations, rest) = output.as_chunks_mut::<5>();
+    for (block, destination) in blocks.iter().zip(destinations) {
+        *destination = decode_block(block);
+    }
+    if !rest.is_empty() {
+        let mut padded = [b'0'; 8];
+        padded[..tail.len()].copy_from_slice(tail);
+        rest.copy_from_slice(&decode_block(&padded)[..rest.len()]);
+    }
+}
+
+fn decode_block(block: &[u8; 8]) -> [u8; 5] {
+    let [first, second, third, fourth, fifth, sixth, seventh, eighth] =
+        block.map(|byte| DIGITS[usize::from(byte)]);
+    [
+        (first << 3) | (second >> 2),
+        (second << 6) | (third << 1) | (fourth >> 4),
+        (fourth << 4) | (fifth >> 1),
+        (fifth << 7) | (sixth << 2) | (seventh >> 3),
+        (seventh << 5) | eighth,
+    ]
 }

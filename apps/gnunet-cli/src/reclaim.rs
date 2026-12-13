@@ -187,21 +187,12 @@ fn bytes(value: &OsStr, max: usize) -> Result<Zeroizing<Vec<u8>>> {
     Ok(v)
 }
 fn unhex(input: &str, max: usize) -> Result<Zeroizing<Vec<u8>>> {
-    if !input.len().is_multiple_of(2) || input.len() / 2 > max {
-        return Err("hex input must have an even bounded length".into());
-    }
-    let digit = |b| match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    };
-    let mut result = Zeroizing::new(Vec::new());
-    result.try_reserve_exact(input.len() / 2)?;
-    for p in input.as_bytes().as_chunks::<2>().0 {
-        result.push((digit(p[0]).ok_or("invalid hex")? << 4) | digit(p[1]).ok_or("invalid hex")?);
-    }
-    Ok(result)
+    crate::argument::bounded_hex(
+        input,
+        max,
+        "hex input must have an even bounded length",
+        "invalid hex",
+    )
 }
 fn identifier(value: &str) -> Result<Identifier> {
     Ok(Identifier::decode(&unhex(value, 32)?)?)

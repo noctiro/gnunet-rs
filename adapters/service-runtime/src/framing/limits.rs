@@ -40,6 +40,28 @@ pub struct Limits {
 }
 
 impl Limits {
+    /// Allow one outgoing frame up to `frame_bytes`, with no reserved credit.
+    /// Charge the entire frame until its last byte is written. The same size
+    /// bounds incoming frames unless the caller selects a separate receive limit.
+    /// As with a struct literal, [`Self::validate`] or the stream constructor
+    /// checks the frame size and I/O slice before use.
+    #[must_use]
+    pub const fn single_frame(frame_bytes: usize, io_slice_bytes: usize) -> Self {
+        Self {
+            frame_bytes,
+            ordinary: Budget {
+                frames: 1,
+                bytes: frame_bytes,
+            },
+            reserved: Budget {
+                frames: 0,
+                bytes: 0,
+            },
+            accounting: Accounting::Retained,
+            io_slice_bytes,
+        }
+    }
+
     /// Validate native frame/queue resources without allocating or opening IO.
     pub fn validate(self) -> Result<(), Error> {
         self.checked(self.frame_bytes).map(|_| ())

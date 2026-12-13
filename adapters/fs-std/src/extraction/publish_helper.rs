@@ -6,6 +6,7 @@ use crate::{
         FrameSource, Kind, Name, Selected, SourceError, Stamp, is_unavailable, open_observed, stamp,
     },
 };
+use gnunet_native::filesystem::Directory;
 use std::{
     cell::{Cell, RefCell},
     ffi::OsStr,
@@ -128,7 +129,9 @@ pub fn scan_publish_helper(
         Some(children) => {
             path.clear();
             path.push(input);
-            replay.directory(root_file, original, children, &mut path)
+            Directory::from_file(root_file)
+                .map_err(Error::from)
+                .and_then(|root| replay.directory(root, original, children, &mut path))
         }
         None => replay.file(root_file, original, input),
     };
@@ -221,7 +224,7 @@ impl Counting {
                     send(PublishHelperEvent::File(path))?;
                 }
                 Kind::Directory => {
-                    let next = open_observed(&frame.file, original, name)?;
+                    let next = open_observed(&frame.directory, original, name)?;
                     send(PublishHelperEvent::EnterDirectory(path))?;
                     let nested = self.directory(next, name.stamp, path, depth + 1, send)?;
                     send(PublishHelperEvent::LeaveDirectory)?;
@@ -230,7 +233,7 @@ impl Counting {
             }
             path.pop();
         }
-        verify(&frame.file, original)?;
+        frame.verify()?;
         Ok(CountedDirectory {
             names: frame.names,
             directories,
@@ -257,26 +260,26 @@ where
 {
     fn directory(
         &mut self,
-        file: &File,
+        directory: Directory,
         original: Stamp,
         mut children: CountedDirectory,
         path: &mut PathBuf,
     ) -> Result<(), Error> {
-        verify(file, original)?;
+        verify(directory.as_file(), original)?;
         // The C scanner prepends each counted sibling to its parent list.
         for name in children.names.into_iter().rev() {
             push(path, &name.native, self.limits.tree.max_path_bytes)?;
-            let child = open_observed(file, original, &name)?;
+            let child = open_observed(&directory, original, &name)?;
             match name.stamp.kind {
                 Kind::File => self.file(&child, name.stamp, path)?,
                 Kind::Directory => {
                     let nested = children.directories.pop().ok_or(Error::Binding)?;
-                    self.directory(&child, name.stamp, nested, path)?;
+                    self.directory(Directory::from_owned_file(child)?, name.stamp, nested, path)?;
                 }
             }
             path.pop();
         }
-        verify(file, original)
+        verify(directory.as_file(), original)
     }
 
     fn file(&mut self, file: &File, original: Stamp, path: &Path) -> Result<(), Error> {

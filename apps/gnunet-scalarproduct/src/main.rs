@@ -124,12 +124,7 @@ fn run(startup: gnunet_service_startup::ClientStartup) -> Result<u8, Failure> {
         failure_code = 1;
         runtime
             .block_on(run::scheduled(
-                prepared,
-                clock,
-                settings,
-                selection,
-                reporter.clone(),
-                startup,
+                prepared, clock, settings, selection, &reporter, startup,
             ))
             .map(|()| 0)
     })();

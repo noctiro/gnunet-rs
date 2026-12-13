@@ -53,13 +53,8 @@ pub(crate) fn decimal(input: &[u8]) -> Result<u64, Error> {
     })
 }
 
-pub(crate) const fn decimal_len(mut value: u64) -> usize {
-    let mut n = 1;
-    while value >= 10 {
-        value /= 10;
-        n += 1;
-    }
-    n
+pub(crate) fn decimal_len(value: u64) -> usize {
+    value.checked_ilog10().unwrap_or(0) as usize + 1
 }
 
 pub(crate) fn plain(byte: u8) -> bool {
@@ -87,18 +82,8 @@ impl<'a> Writer<'a> {
         self.position += base32::encode(bytes, &mut self.out[self.position..])?;
         Ok(())
     }
-    pub(crate) fn decimal(&mut self, mut value: u64) {
-        let mut bytes = [0; 20];
-        let mut p = bytes.len();
-        loop {
-            p -= 1;
-            bytes[p] = b'0' + (value % 10) as u8;
-            value /= 10;
-            if value == 0 {
-                break;
-            }
-        }
-        self.put(&bytes[p..]);
+    pub(crate) fn decimal(&mut self, value: u64) {
+        self.put(itoa::Buffer::new().format(value).as_bytes());
     }
     pub(crate) fn escaped(&mut self, byte: u8) {
         if plain(byte) {

@@ -5,7 +5,7 @@ use gnunet_block::{
     bloom::NativeEndian,
     plugins::{Plugin, RevocationConfig},
 };
-use gnunet_config::Configuration;
+use gnunet_config::{Configuration, usize_or};
 use gnunet_service_runtime::{
     credentials::UnixAccess,
     service::{ServiceOptions, ShutdownMode},
@@ -29,16 +29,10 @@ pub struct Settings {
     group_profile: NativeEndian,
 }
 fn number(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Cause> {
-    Ok(c.get_optional_number(b"dht-rust", key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(c.get_optional_number(b"dht-rust", key)?, default)?)
 }
 fn size(c: &Configuration, section: &[u8], key: &[u8], default: usize) -> Result<usize, Cause> {
-    Ok(c.get_optional_size(section, key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(c.get_optional_size(section, key)?, default)?)
 }
 fn duration(c: &Configuration, key: &[u8], default: Duration) -> Result<Duration, Cause> {
     let micros = c
@@ -129,11 +123,10 @@ impl Settings {
             b"NETWORK_OUTPUT_BYTES",
             native.network.output_bytes,
         )?;
-        native.network.bucket_size = c
-            .get_optional_number(b"dht", b"BUCKET_SIZE")?
-            .map(usize::try_from)
-            .transpose()?
-            .unwrap_or(DEFAULT_DAEMON_BUCKET_SIZE);
+        native.network.bucket_size = usize_or(
+            c.get_optional_number(b"dht", b"BUCKET_SIZE")?,
+            DEFAULT_DAEMON_BUCKET_SIZE,
+        )?;
         native.network.cache_results = c
             .get_optional_yesno(b"dht", b"CACHE_RESULTS")?
             .unwrap_or(DEFAULT_DAEMON_CACHE_RESULTS);

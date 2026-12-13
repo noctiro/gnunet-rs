@@ -20,11 +20,7 @@ pub fn private_data_file_info(file: &File) -> io::Result<FileInfo> {
                 "private single-link readable data file required",
             ));
         }
-        Ok(FileInfo {
-            identity: super::FileIdentity::from_metadata(&metadata),
-            bytes: metadata.len(),
-            times: super::FileTimes::from_metadata(&metadata),
-        })
+        Ok(FileInfo::from_metadata(&metadata))
     }
     #[cfg(windows)]
     {

@@ -60,7 +60,9 @@ cargo tree -p PACKAGE --target TARGET --no-default-features --features SELECTION
 ```
 
 For defaults, omit both feature flags; for an empty selection, keep only
-`--no-default-features`. Use `-e normal` for inactive targets. A reported path
+`--no-default-features`. Use `-e normal` for inactive targets or empty
+capabilities such as ABD, Scalarproduct and Compression without features.
+Only the root package should appear for these selections. A reported path
 shows how the root reaches the package; another parent in the same build
 may have enabled the feature. [Package selection](xtask/src/cargo_selection.rs)
 supplies the arguments for checks, builds and licenses.

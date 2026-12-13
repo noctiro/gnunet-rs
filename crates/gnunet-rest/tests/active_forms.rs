@@ -6,6 +6,118 @@ use gnunet_rest::{
     route::{self, Endpoint, Resolution},
 };
 use gnunet_types::Error;
+
+#[test]
+fn query_and_form_share_strict_escapes_but_preserve_octets() -> Result<(), Error> {
+    let media = b"application/x-www-form-urlencoded";
+    let mut key = [0; 8];
+    let mut out = [0xa5; 8];
+    let body = b"&%6b=%ff+%2B=&flag&&";
+    let query = route::Query::new(body);
+    assert_eq!(query.get(b"k", &mut key, &mut out), Err(Error::Malformed));
+    assert_eq!(query.get(b"flag", &mut key, &mut out)?, Some(0));
+    let form = Form::new(
+        media,
+        body,
+        Limits {
+            work: 9,
+            ..Limits::default()
+        },
+    )?;
+    assert_eq!(form.get(b"k", &mut key, &mut out)?, Some(4));
+    assert_eq!(&out[..4], b"\xff +=");
+    assert!(matches!(
+        Form::new(
+            media,
+            body,
+            Limits {
+                work: 8,
+                ..Limits::default()
+            }
+        ),
+        Err(Error::Capacity)
+    ));
+    assert_eq!(route::decode(b"+%2b", &mut out, false)?, 2);
+    assert_eq!(&out[..2], b"++");
+    let before = out;
+    for input in [b"k=%".as_slice(), b"k=%a", b"k=%+1", b"k=%00", b"k=%g0"] {
+        assert!(matches!(
+            Form::new(media, input, Limits::default()),
+            Err(Error::Malformed)
+        ));
+        assert_eq!(
+            route::Query::new(input).get_bytes(b"k", &mut key, &mut out),
+            Err(Error::Malformed)
+        );
+    }
+    assert_eq!(
+        query.get_bytes(b"k", &mut key, &mut out[..3]),
+        Err(Error::Capacity)
+    );
+    assert_eq!(out, before);
+    Ok(())
+}
+
+#[test]
+fn multipart_false_markers_preserve_the_value_and_work_budget() -> Result<(), Error> {
+    let media = b"multipart/form-data; boundary=z";
+    let body = b"--z\r\nContent-Disposition: form-data; name=x\r\n\r\na-b\r\n-z\r\n--z!\r\n--z--";
+    let limits = Limits {
+        work: 214,
+        header_bytes: 42,
+        ..Limits::default()
+    };
+    let form = Form::new(media, body, limits)?;
+    let mut out = [0; 13];
+    assert_eq!(form.get(b"x", &mut [], &mut out)?, Some(out.len()));
+    assert_eq!(&out, b"a-b\r\n-z\r\n--z!");
+    let short_work = Limits {
+        work: 213,
+        ..limits
+    };
+    let short_headers = Limits {
+        header_bytes: 41,
+        ..limits
+    };
+    assert!(matches!(
+        Form::new(media, body, short_work),
+        Err(Error::Capacity)
+    ));
+    assert!(matches!(
+        Form::new(media, body, short_headers),
+        Err(Error::TooLarge)
+    ));
+    Ok(())
+}
+
+#[test]
+fn multipart_truncation_depends_on_the_remaining_scan_budget() {
+    let media = b"multipart/form-data; boundary=z";
+    for (body, work) in [
+        (b"preamble".as_slice(), 8),
+        (b"--z", 6),
+        (b"prefix\r\n-", 12),
+        (b"-\r\n-\r\n-", 16),
+    ] {
+        let limits = Limits {
+            work,
+            ..Limits::default()
+        };
+        assert!(matches!(
+            Form::new(media, body, limits),
+            Err(Error::Truncated)
+        ));
+        let short = Limits {
+            work: work - 1,
+            ..limits
+        };
+        assert!(matches!(
+            Form::new(media, body, short),
+            Err(Error::Capacity)
+        ));
+    }
+}
+
 #[test]
 fn forms_and_active_routes_remain_original_and_bounded() -> Result<(), Error> {
     let mut key = [0u8; 128];

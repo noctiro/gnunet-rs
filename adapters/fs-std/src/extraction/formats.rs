@@ -30,7 +30,7 @@ mod xmp;
 
 use super::{PdfRecipientAuthorization, pdf_streams::DocumentStreams};
 pub(super) use probe::{Detection, Probe};
-use std::num::NonZeroU32;
+use std::{ffi::CStr, num::NonZeroU32};
 
 const IMAGE_DIMENSIONS: u32 = 112;
 const MIME_TYPE: u32 = 1;
@@ -46,6 +46,13 @@ const ORIENTATION_LABELS: &[&str] = &[
     "right, bottom",
     "left, bottom",
 ];
+
+type ReadAt<'a, E> = dyn FnMut(u64, &mut [u8]) -> Result<(), E> + 'a;
+
+fn split_nul(input: &[u8]) -> Option<(&[u8], &[u8])> {
+    let field = CStr::from_bytes_until_nul(input).ok()?;
+    Some((field.to_bytes(), &input[field.to_bytes_with_nul().len()..]))
+}
 
 pub(super) struct Input<'a, Read> {
     prefix: &'a [u8],
@@ -101,6 +108,20 @@ impl<'a, E, Read: FnMut(u64, &mut [u8]) -> Result<(), E>> Input<'a, Read> {
         self.pdf_streams = streams;
         self.pdf_recipient = recipient;
         self
+    }
+
+    fn for_parser(&mut self) -> Input<'_, &mut ReadAt<'_, E>> {
+        Input {
+            prefix: self.prefix,
+            base: self.base,
+            extent: self.extent,
+            scratch: self.scratch,
+            allowance: Allowance::Borrowed(self.allowance.remaining()),
+            projected: self.projected,
+            pdf_streams: self.pdf_streams,
+            pdf_recipient: self.pdf_recipient,
+            read_exact_at: &mut self.read_exact_at,
+        }
     }
 
     fn charge_unread(&mut self, bytes: usize) -> Option<()> {
@@ -376,15 +397,16 @@ impl Format {
 
     pub(super) fn visit<E>(
         self,
-        input: Input<'_, impl FnMut(u64, &mut [u8]) -> Result<(), E>>,
+        mut input: Input<'_, impl FnMut(u64, &mut [u8]) -> Result<(), E>>,
         limits: FieldLimits,
-        emit: &mut impl FnMut(Field<'_>) -> Result<(), E>,
+        mut emit: &mut dyn FnMut(Field<'_>) -> Result<(), E>,
     ) -> Result<(), E> {
         if !matches!(self, Self::Tiff(_) | Self::CompressedBmff) {
             emit(Field::Text(MIME_TYPE, self.mime()))?;
         }
+        let input = input.for_parser();
         if matches!(self, Self::Pgf) {
-            return pgf::visit(input, limits, emit);
+            return pgf::visit(input, limits, &mut emit);
         }
         self.visit_leaf(input, limits, emit)
     }
@@ -401,14 +423,14 @@ impl Format {
 
     fn visit_leaf<E>(
         self,
-        input: Input<'_, impl FnMut(u64, &mut [u8]) -> Result<(), E>>,
+        input: Input<'_, &mut ReadAt<'_, E>>,
         limits: FieldLimits,
-        emit: &mut impl FnMut(Field<'_>) -> Result<(), E>,
+        mut emit: &mut dyn FnMut(Field<'_>) -> Result<(), E>,
     ) -> Result<(), E> {
         match self {
-            Self::Png => return png::visit(input, limits, emit),
-            Self::WebP => return webp::visit(input, limits, emit),
-            Self::JpegXl => return jxl::visit(input, limits, emit),
+            Self::Png => return png::visit(input, limits, &mut emit),
+            Self::WebP => return webp::visit(input, limits, &mut emit),
+            Self::JpegXl => return jxl::visit(input, limits, &mut emit),
             _ => {}
         }
         let max_text_bytes = limits.text;

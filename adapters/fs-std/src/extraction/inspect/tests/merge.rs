@@ -80,6 +80,61 @@ fn builtin_html_title_enriches_a_full_metadata_container() -> Result<(), Box<dyn
 }
 
 #[test]
+fn builtin_html_uses_first_named_tag_and_fixed_admission_order() -> Result<(), Box<dyn StdError>> {
+    let directory = Directory::new()?;
+    let path = directory.0.join("page.html");
+    fs::write(
+        &path,
+        "<!DocType HTML><meta name=subject content=last><metadata name=author content=wrong>\
+         <meta name=keywords><meta name=keywords content=ignored>\
+         <meta content='one > two' NAME=Description>\
+         <META nAmE = 'AUTHOR' content=Éva><meta name=author content=ignored>\
+         <TITLE lang=en>  日記  </Title><meta name='unfinished>",
+    )?;
+    for max_metadata_items in [4, 8] {
+        let policy = Policy {
+            max_metadata_items,
+            ..Default::default()
+        };
+        let output = extract(&path, &[], policy)?;
+        let values = decoded(&output, policy)?;
+        let field = |kind| values.items().find(|item| item.kind == kind)?.text();
+        assert_eq!(field(1), Some(b"text/html".as_slice()));
+        assert_eq!(field(4), Some("日記".as_bytes()));
+        assert_eq!(field(13), Some("Éva".as_bytes()));
+        assert_eq!(
+            field(46),
+            (max_metadata_items == 8).then_some(b"one > two".as_slice())
+        );
+        assert_eq!(field(49), None);
+        assert_eq!(
+            field(52),
+            (max_metadata_items == 8).then_some(b"last".as_slice())
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn builtin_html_keeps_byte_detection_separate_from_text_fields() -> Result<(), Box<dyn StdError>> {
+    let directory = Directory::new()?;
+    let path = directory.0.join("page.html");
+    let policy = Policy::default();
+    for input in [
+        b"\xff<hTmL><title>Bad encoding</title><meta name=author content=ignored>".as_slice(),
+        b"<html><title>One <b>two</b></title><meta name='broken><meta name=author content=ignored>",
+        b"<html><titles>not a title</titles><title>Later</title>",
+    ] {
+        fs::write(&path, input)?;
+        let output = extract(&path, &[], policy)?;
+        let values = decoded(&output, policy)?;
+        assert!(values.items().any(|item| item.text() == Some(b"text/html")));
+        assert!(!values.items().any(|item| matches!(item.kind, 4 | 13)));
+    }
+    Ok(())
+}
+
+#[test]
 fn imported_binary_identity_uses_kind_and_all_bytes_after_nul() -> Result<(), Box<dyn StdError>> {
     let directory = Directory::new()?;
     let path = directory.0.join("empty");

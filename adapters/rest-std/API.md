@@ -49,6 +49,12 @@ CONFIG/GNS/forms/conditional OIDC use the explicit capabilities described below.
 ## CONFIG and explicit GNS query source
 
 `Context::with_configuration(&config::Port)` connects official CONFIG GET/POST.
+Each context uses the smaller of its own and the port's GET output limits
+and POST JSON byte, token, depth and work limits. Direct port calls retain
+the port's limits. The port separately bounds concurrent requests, modified
+key/value pairs and the complete escaped INI image; `MAX_ITEMS` is not a
+configuration key limit.
+
 `config::Driver::start(live, explicit_output, original_clock, limits)` starts one
 bounded file worker. Foreground polls it alongside HTTP/Resolver and drains its
 original results before join. Shared Configuration parsing, setters and

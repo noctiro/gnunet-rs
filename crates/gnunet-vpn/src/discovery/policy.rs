@@ -2,8 +2,8 @@
 //! All valid rules contribute to the union, including zero-address networks.
 //! No C-array sentinel or missing-prefix grouping defect is reproduced.
 use super::EXIT_PREFIX;
-use crate::{Address, Family};
-use core::net::Ipv6Addr;
+use crate::{Address, Family, address, prefix_mask};
+use core::{net::Ipv6Addr, num::ParseIntError, str::FromStr};
 use gnunet_types::Error;
 
 /// Largest expression fitting one official ANNOUNCE including its final NUL.
@@ -119,21 +119,11 @@ pub struct Rule {
 impl Rule {
     /// Construct one CIDR rule, retaining the supplied address's original bits.
     pub fn prefix(network: Address, bits: u8, ports: Ports) -> Result<Self, Error> {
-        if usize::from(bits) > network.len() * 8 {
-            return Err(Error::InvalidInput);
-        }
-        let mask = match network {
-            Address::V4(_) => {
-                let mut mask = [0; 4];
-                prefix_mask(bits, &mut mask);
-                Address::V4(mask)
-            }
-            Address::V6(_) => {
-                let mut mask = [0; 16];
-                prefix_mask(bits, &mut mask);
-                Address::V6(mask)
-            }
-        };
+        let family = network.family();
+        let mask = address(family, prefix_mask(family, bits)?);
+        Self::new(network, mask, ports)
+    }
+    fn new(network: Address, mask: Address, ports: Ports) -> Result<Self, Error> {
         let rule = Self {
             network,
             mask,
@@ -163,42 +153,17 @@ impl Rule {
             && self.ports.contains(port)?)
     }
 }
-fn prefix_mask(bits: u8, output: &mut [u8]) {
-    for (i, byte) in output.iter_mut().enumerate() {
-        let bits = usize::from(bits).saturating_sub(i * 8);
-        *byte = if bits >= 8 {
-            255
-        } else if bits == 0 {
-            0
-        } else {
-            255 << (8 - bits)
-        };
-    }
-}
-fn decimal(text: &str, limit: u32) -> Result<u32, Error> {
-    if text.is_empty() {
+fn decimal<Value: FromStr<Err = ParseIntError>>(text: &str) -> Result<Value, Error> {
+    if text.starts_with('+') {
         return Err(Error::InvalidInput);
     }
-    let mut n = 0u32;
-    for digit in text.bytes() {
-        if !digit.is_ascii_digit() {
-            return Err(Error::InvalidInput);
-        }
-        n = n
-            .checked_mul(10)
-            .and_then(|n| n.checked_add(u32::from(digit - b'0')))
-            .ok_or(Error::InvalidInput)?;
-        if n > limit {
-            return Err(Error::InvalidInput);
-        }
-    }
-    Ok(n)
+    text.parse().map_err(|_| Error::InvalidInput)
 }
 fn ipv4(text: &str) -> Result<[u8; 4], Error> {
     let mut parts = text.split('.');
     let mut bytes = [0; 4];
     for byte in &mut bytes {
-        *byte = decimal(parts.next().ok_or(Error::InvalidInput)?, 255)? as u8;
+        *byte = decimal(parts.next().ok_or(Error::InvalidInput)?)?;
     }
     if parts.next().is_some() {
         return Err(Error::InvalidInput);
@@ -210,14 +175,18 @@ fn ports(text: Option<&str>) -> Result<Ports, Error> {
         return Ok(Ports::Any);
     };
     let (negated, text) = text.strip_prefix('!').map_or((false, text), |s| (true, s));
-    let (first, last) = text.split_once('-').unwrap_or((text, text));
-    let ports = Ports::Range {
-        first: decimal(first, 65535)? as u16,
-        last: decimal(last, 65535)? as u16,
-        negated,
+    let (first, last) = match text.split_once('-') {
+        Some((first, last)) => (decimal(first)?, decimal(last)?),
+        None => {
+            let port = decimal(text)?;
+            (port, port)
+        }
     };
-    ports.validate()?;
-    Ok(ports)
+    Ok(Ports::Range {
+        first,
+        last,
+        negated,
+    })
 }
 
 /// Parse a single rule body, without its list semicolon. IPv4 accepts optional
@@ -228,14 +197,7 @@ fn ports(text: Option<&str>) -> Result<Ports, Error> {
 /// No whitespace, signed unsigned-decimal input, interior NUL or trailing junk
 /// is accepted. Unsafe scanf quirks and partial-policy acceptance are not copied.
 pub fn parse_rule(family: Family, text: &str) -> Result<Rule, Error> {
-    if text.is_empty()
-        || text
-            .bytes()
-            .any(|b| b == 0 || b == b';' || b.is_ascii_whitespace())
-    {
-        return Err(Error::InvalidInput);
-    }
-    let rule = match family {
+    match family {
         Family::V4 => {
             let (address, port) = text
                 .split_once(':')
@@ -245,18 +207,12 @@ pub fn parse_rule(family: Family, text: &str) -> Result<Rule, Error> {
                 .map_or((address, None), |(a, m)| (a, Some(m)));
             let network = Address::V4(ipv4(address)?);
             let ports = ports(port)?;
-            if let Some(mask) = mask {
-                if mask.contains('.') {
-                    Rule {
-                        network,
-                        mask: Address::V4(ipv4(mask)?),
-                        ports,
-                    }
-                } else {
-                    Rule::prefix(network, decimal(mask, 32)? as u8, ports)?
+            match mask {
+                Some(mask) if mask.contains('.') => {
+                    Rule::new(network, Address::V4(ipv4(mask)?), ports)
                 }
-            } else {
-                Rule::prefix(network, 32, ports)?
+                Some(mask) => Rule::prefix(network, decimal(mask)?, ports),
+                None => Rule::prefix(network, 32, ports),
             }
         }
         Family::V6 => {
@@ -275,25 +231,23 @@ pub fn parse_rule(family: Family, text: &str) -> Result<Rule, Error> {
                     .map_or((suffix, None), |(m, p)| (m, Some(p)));
                 let ports = ports(port)?;
                 if mask.contains(':') {
-                    Rule {
+                    Rule::new(
                         network,
-                        mask: Address::V6(
+                        Address::V6(
                             mask.parse::<Ipv6Addr>()
                                 .map_err(|_| Error::InvalidInput)?
                                 .octets(),
                         ),
                         ports,
-                    }
+                    )
                 } else {
-                    Rule::prefix(network, decimal(mask, 128)? as u8, ports)?
+                    Rule::prefix(network, decimal(mask)?, ports)
                 }
             } else {
-                Rule::prefix(network, 128, Ports::Any)?
+                Rule::prefix(network, 128, Ports::Any)
             }
         }
-    };
-    rule.validate()?;
-    Ok(rule)
+    }
 }
 fn check_text(text: &str) -> Result<(), Error> {
     if !text.is_empty()
@@ -602,6 +556,31 @@ pub fn compile_exit(family: Family, text: &str, output: &mut [u8]) -> Result<Opt
 mod tests {
     use super::*;
     use crate::discovery::exit_search;
+
+    #[test]
+    fn decimal_policy_fields_accept_padding_but_not_signs_or_overflow() -> Result<(), Error> {
+        let rule = parse_rule(Family::V4, "000192.000.2.255/00024:00065535")?;
+        assert_eq!(rule.network, Address::V4([192, 0, 2, 255]));
+        assert_eq!(rule.mask, Address::V4([255, 255, 255, 0]));
+        assert!(rule.contains(Address::V4([192, 0, 2, 0]), 65535)?);
+        for invalid in [
+            "+1.0.0.0",
+            "256.0.0.0",
+            "1.2.3.4/+1",
+            "1.2.3.4/33",
+            "1.2.3.4:+1",
+            "1.2.3.4:1-+2",
+            "1.2.3.4:65536",
+            "1.2.3.4:1-",
+        ] {
+            assert_eq!(parse_rule(Family::V4, invalid), Err(Error::InvalidInput));
+        }
+        for invalid in ["::/+128", "::/129", "::/256", "::/64:+80"] {
+            assert_eq!(parse_rule(Family::V6, invalid), Err(Error::InvalidInput));
+        }
+        Ok(())
+    }
+
     struct Matcher<'a> {
         expression: &'a [u8],
         word: &'a [u8],

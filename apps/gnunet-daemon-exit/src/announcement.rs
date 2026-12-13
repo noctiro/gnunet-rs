@@ -1,7 +1,7 @@
 //! Actual bounded REGEX announcement MQs; a local write is never publication.
 use crate::Failure;
 use gnunet_client_host::EndpointSource;
-use gnunet_config::Configuration;
+use gnunet_config::{Configuration, usize_or};
 use gnunet_regex_client_host::{
     self as regex, Announcement, AnnouncementRequest, Deadlines, End, Instance, Job, Progress,
     RelativeTime,
@@ -37,10 +37,7 @@ pub(super) struct Definitions {
     options: Options,
 }
 fn number(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(c.get_optional_number(LOCAL, key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(c.get_optional_number(LOCAL, key)?, default)?)
 }
 fn duration(c: &Configuration, key: &[u8], default: u64) -> Result<Duration, Failure> {
     let micros = c.get_optional_time(LOCAL, key)?.unwrap_or(default);

@@ -1,13 +1,12 @@
 //! Actual STATISTICS protocol/store assembly; no private readiness/control files.
 use crate::{
     Failure, aggregate,
-    control::Control,
     reporting::Reports,
     settings::{Database, Settings},
 };
 use gnunet_program_host::policy::Level;
 use gnunet_service_runtime::{BoundListeners, clock::RuntimeClock, private_parents};
-use gnunet_service_startup::ControlReceiver;
+use gnunet_service_startup::{ControlReceiver, StopSignals};
 use gnunet_statistics::{AllocatedStatistics, ResourceLimits};
 use gnunet_statistics_host::{
     IpcError,
@@ -15,11 +14,11 @@ use gnunet_statistics_host::{
 };
 use gnunet_statistics_store::{LoadReport, SaveReport, Store, StoreError};
 use std::{
-    cell::RefCell,
     future::{Future, poll_fn},
     io::{self, Write},
     path::{Path, PathBuf},
     sync::Arc,
+    task::Poll,
 };
 type Core = AllocatedStatistics;
 fn normalized(path: &Path) -> io::Result<PathBuf> {
@@ -102,13 +101,15 @@ pub(crate) async fn run<Ready: Future<Output = Result<(), IpcError>>>(
         (None, Core::with_limits(settings.core)?)
     };
     reports.startup_check()?;
-    let mut control = Control::new(parent)?;
-    let control_error = RefCell::new(None);
+    let mut signals = StopSignals::new(parent)?;
+    let mut control_error = None;
     let shutdown = poll_fn(|cx| {
-        control.poll(cx, reports).map(|r| {
-            if let Err(error) = r {
-                *control_error.borrow_mut() = Some(error);
-            }
+        reports.register(cx);
+        if reports.failed() {
+            return Poll::Ready(());
+        }
+        signals.poll_stop(cx).map(|result| {
+            control_error = result.err().map(|error| error.into_source());
         })
     });
     let listeners = bound.listeners();
@@ -158,7 +159,7 @@ pub(crate) async fn run<Ready: Future<Output = Result<(), IpcError>>>(
     // retired their core generations before this one real snapshot save.
     let report = result.as_ref().ok().copied();
     let mut cleanup = Vec::new();
-    let outcome = match (control_error.into_inner(), result) {
+    let outcome = match (control_error, result) {
         (Some(original), Err(error)) => {
             cleanup.push(Box::new(error) as Failure);
             Err(original)

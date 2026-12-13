@@ -32,7 +32,7 @@ pub use gnunet_service_runtime::credentials::UnixAccess;
 use gnunet_service_runtime::{
     accepted::{AcceptState, SocketEvent},
     clock::RuntimeClock,
-    framing::{Accounting, Budget, Class, Framed, Limits as FrameLimits, OwnedFrame, ReadStep},
+    framing::{Class, Framed, Limits as FrameLimits, OwnedFrame, ReadStep},
     service::{Listener, PeerAddress, ServiceOptions},
 };
 use gnunet_types::Error as ProtocolError;
@@ -137,23 +137,14 @@ impl Default for Limits {
             clients: 64,
             route_slots: 128,
             index_queue: 16,
-            io_slice_bytes: 65535,
+            io_slice_bytes: MAX_MESSAGE_SIZE,
             rescan_interval: Duration::from_secs(10),
         }
     }
 }
 impl Limits {
     fn framing(self) -> FrameLimits {
-        FrameLimits {
-            frame_bytes: 65535,
-            ordinary: Budget {
-                frames: 1,
-                bytes: 65535,
-            },
-            reserved: Budget::default(),
-            accounting: Accounting::Retained,
-            io_slice_bytes: self.io_slice_bytes,
-        }
+        FrameLimits::single_frame(MAX_MESSAGE_SIZE, self.io_slice_bytes)
     }
     fn validate(self) -> Result<(), ProtocolError> {
         self.framing().validate()?;

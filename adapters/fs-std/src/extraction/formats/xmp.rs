@@ -176,19 +176,8 @@ pub(super) fn visit<E>(
 pub(super) fn parse_guid(bytes: &[u8]) -> Option<[u8; 16]> {
     let bytes: &[u8; 32] = bytes.try_into().ok()?;
     let mut id = [0; 16];
-    for (output, [hi, lo]) in id.iter_mut().zip(bytes.as_chunks::<2>().0.iter().copied()) {
-        *output = (hex_digit(hi)? << 4) | hex_digit(lo)?;
-    }
+    base16ct::mixed::decode(bytes, &mut id).ok()?;
     Some(id)
-}
-
-fn hex_digit(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }
 
 enum Name {

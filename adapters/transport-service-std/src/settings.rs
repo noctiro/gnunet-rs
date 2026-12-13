@@ -1,7 +1,7 @@
 //! Official TRANSPORT configuration plus explicit bounded Rust resource policy.
 //! Reading this policy neither opens a store/socket nor manufactures identity.
 use crate::{Failure, address_cache, discovery, pils, publication};
-use gnunet_config::{Configuration, ProcessEnvironment};
+use gnunet_config::{Configuration, ProcessEnvironment, usize_or};
 use gnunet_peerstore_client_host as peerstore;
 use gnunet_service_runtime::{
     credentials::UnixAccess,
@@ -59,16 +59,10 @@ pub struct Settings {
     pub resolver: gnunet_resolver_broker::Limits,
 }
 fn number(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(c.get_optional_number(LOCAL, key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(c.get_optional_number(LOCAL, key)?, default)?)
 }
 fn bytes(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(c.get_optional_size(LOCAL, key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(c.get_optional_size(LOCAL, key)?, default)?)
 }
 fn bounded(value: usize, min: usize, max: usize) -> Result<usize, Failure> {
     if !(min..=max).contains(&value) {

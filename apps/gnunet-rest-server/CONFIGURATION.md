@@ -38,6 +38,12 @@ entries and credentialed `*` are rejected. Dynamic responses use `Vary: Origin`.
 | `REQUEST_LIFETIME` | 30 s |
 | `OUTPUT_LIFETIME`, `SHUTDOWN_GRACE` | 5 s |
 
+`MAX_OUTPUT_BYTES` includes the complete response body for `/copying` and
+CONFIG GET. CONFIG POST uses the configured JSON budgets and also limits the
+complete serialized INI to 4 MiB. A refused update leaves both the live
+configuration and the file unchanged. The server returns HTTP 413 for a
+capacity error if the error body fits; otherwise it closes the connection.
+
 Time bounds must be finite, nonzero and representable by the native clock.
 `CONFIG_OUTPUT` selects an explicit absolute private configuration output.
 The shared `[identity]`, `[namestore]`, `[reclaim]` and `[gns]` CLIENT configuration

@@ -168,7 +168,8 @@ fn parse_declaration(count: Option<&OsStr>, names: Option<&OsStr>) -> io::Result
     };
     // The outer C predicate ignores missing, nonnumeric, zero and out-of-select
     // range counts. Unlike libc scanf, arithmetic overflow is checked safely.
-    let Some(count) = unsigned(count.as_bytes()).filter(|n| *n > 0 && *n < libc::FD_SETSIZE as u32)
+    let Some(count) =
+        parse_inherited_number(count.as_bytes()).filter(|n| *n > 0 && *n < libc::FD_SETSIZE as u32)
     else {
         return Ok(Vec::new());
     };
@@ -183,7 +184,7 @@ fn parse_declaration(count: Option<&OsStr>, names: Option<&OsStr>) -> io::Result
         if descriptors.len() == count as usize {
             return Err(invalid("more numeric listener names than LISTEN_FDS"));
         }
-        let number = unsigned(token)
+        let number = parse_inherited_number(token)
             .filter(|n| *n < libc::FD_SETSIZE as u32)
             .ok_or_else(|| invalid("malformed or out-of-range numeric inherited fd"))?;
         let fd = number as RawFd;
@@ -197,32 +198,17 @@ fn parse_declaration(count: Option<&OsStr>, names: Option<&OsStr>) -> io::Result
     }
     Ok(descriptors)
 }
-fn unsigned(mut bytes: &[u8]) -> Option<u32> {
-    while bytes
-        .first()
-        .is_some_and(|b| *b == b' ' || (9..=13).contains(b))
-    {
-        bytes = &bytes[1..];
+/// Parse a complete decimal activation count or descriptor token. Accept C
+/// whitespace and a single sign, checking the magnitude before unsigned negation.
+pub fn parse_inherited_number(bytes: &[u8]) -> Option<u32> {
+    let text = std::str::from_utf8(bytes)
+        .ok()?
+        .trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
+    match text.strip_prefix('-') {
+        Some(digits) if digits.starts_with('+') => None,
+        Some(digits) => digits.parse::<u32>().ok().map(u32::wrapping_neg),
+        None => text.parse().ok(),
     }
-    let negative = bytes.first() == Some(&b'-');
-    if negative || bytes.first() == Some(&b'+') {
-        bytes = &bytes[1..];
-    }
-    if bytes.is_empty() {
-        return None;
-    }
-    let mut value = 0_u32;
-    for b in bytes {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        value = value.checked_mul(10)?.checked_add(u32::from(*b - b'0'))?;
-    }
-    Some(if negative {
-        0_u32.wrapping_sub(value)
-    } else {
-        value
-    })
 }
 #[expect(
     unsafe_code,

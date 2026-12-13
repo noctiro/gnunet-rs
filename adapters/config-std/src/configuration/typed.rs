@@ -188,7 +188,8 @@ impl Configuration {
     }
     /// Decode the official Crockford byte-string setting into the exact output
     /// size. As in C, unknown characters/size mismatch fail and low padding bits
-    /// are not required to be zero.
+    /// are not required to be zero. A bad digit leaves complete bytes decoded
+    /// before it in the destination; a size mismatch writes nothing.
     pub fn get_data(&self, section: &[u8], key: &[u8], output: &mut [u8]) -> Result<(), Error> {
         self.get_data_observed(section, key, output, None)
     }
@@ -200,11 +201,10 @@ impl Configuration {
         output: &mut [u8],
         observer: Option<crate::diagnostic::BorrowedObserver<'_>>,
     ) -> Result<(), Error> {
-        values::decode_data(
-            self.get_observed(section, key, observer)
-                .ok_or(Error::Missing)?,
-            output,
-        )
+        let value = self
+            .get_observed(section, key, observer)
+            .ok_or(Error::Missing)?;
+        values::decode_data(value, output)
     }
 
     /// Set an unsigned decimal setting.

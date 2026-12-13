@@ -1,7 +1,7 @@
 //! Original endpoint policy and finite native/proof deployment settings.
 use crate::{Cause, Mode};
 use gnunet_abd_host::Limits;
-use gnunet_config::Configuration;
+use gnunet_config::{Configuration, usize_or};
 use gnunet_service_runtime::{
     credentials::UnixAccess,
     framing::Budget,
@@ -12,16 +12,10 @@ use gnunet_wire::official::abd::RecordLayout;
 use std::time::Duration;
 const POLICY: &[u8] = b"abd-service-rust";
 fn number(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Cause> {
-    Ok(c.get_optional_number(POLICY, key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(c.get_optional_number(POLICY, key)?, default)?)
 }
 fn bytes(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Cause> {
-    Ok(c.get_optional_size(POLICY, key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(c.get_optional_size(POLICY, key)?, default)?)
 }
 fn time(c: &Configuration, key: &[u8], default: Duration, zero: bool) -> Result<Duration, Cause> {
     let us = c

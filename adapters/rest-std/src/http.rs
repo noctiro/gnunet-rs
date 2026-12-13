@@ -643,7 +643,7 @@ async fn connection_job<I: gnunet_dns::Idna>(
                 .ok_or(Fault::Overflow)?;
             let mut send = Box::pin(tokio::time::sleep_until(send_at));
             while written < output.len() {
-                let end = (written + limits.io_bytes).min(output.len());
+                let end = slice_end(written, limits.io_bytes, output.len());
                 let n = poll_fn(|cx| {
                     if send.as_mut().poll(cx).is_ready() {
                         return Poll::Ready(Err(Error::Deadline));
@@ -689,6 +689,10 @@ async fn connection_job<I: gnunet_dns::Idna>(
         failure: result.err().or(original),
     }
 }
+fn slice_end(cursor: usize, budget: usize, length: usize) -> usize {
+    cursor.saturating_add(budget).min(length)
+}
+
 async fn write_continue(
     connection: &mut Connection,
     limits: Limits,
@@ -702,7 +706,7 @@ async fn write_continue(
         .min(hard);
     let mut send = Box::pin(tokio::time::sleep_until(send_at));
     while *written < CONTINUE.len() {
-        let end = (*written + limits.io_bytes).min(CONTINUE.len());
+        let end = slice_end(*written, limits.io_bytes, CONTINUE.len());
         let n = poll_fn(|cx| {
             if Instant::now() >= send_at || send.as_mut().poll(cx).is_ready() {
                 return Poll::Ready(Err(Error::Deadline));

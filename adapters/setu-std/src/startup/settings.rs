@@ -1,5 +1,5 @@
 //! Official configuration and bounded SETU service resources.
-use gnunet_config::Configuration;
+use gnunet_config::{Configuration, usize_or};
 use gnunet_service_runtime::{
     credentials::UnixAccess,
     service::{ServiceOptions, ShutdownMode},
@@ -8,16 +8,13 @@ use gnunet_service_runtime::{
 use gnunet_setu::{service, set, union, wire};
 use std::{error::Error, time::Duration};
 fn number(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Box<dyn Error>> {
-    Ok(c.get_optional_number(b"setu-rust", key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(
+        c.get_optional_number(b"setu-rust", key)?,
+        default,
+    )?)
 }
 fn size(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Box<dyn Error>> {
-    Ok(c.get_optional_size(b"setu-rust", key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(c.get_optional_size(b"setu-rust", key)?, default)?)
 }
 fn micros(c: &Configuration, key: &[u8], default: u64) -> Result<u64, Box<dyn Error>> {
     let value = c.get_optional_time(b"setu-rust", key)?.unwrap_or(default);

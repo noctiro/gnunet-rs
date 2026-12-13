@@ -3,6 +3,7 @@
 //! C plugin ABI is invoked. PABC is not built by the pinned Meson plugin file.
 #![no_std]
 #![forbid(unsafe_code)]
+use base64ct::{Base64UrlUnpadded, Encoding};
 use core::fmt;
 use gnunet_reclaim::{
     AttributeType, Credential, CredentialType, Presentation, PresentationRequest, Sensitive,
@@ -415,37 +416,9 @@ fn decode_url(input: &[u8], out: &mut [u8]) -> Result<usize, Fault> {
     if n > out.len() {
         return Err(Fault::Capacity);
     }
-    let decode = |b: u8| -> Result<u8, Fault> {
-        match b {
-            b'A'..=b'Z' => Ok(b - b'A'),
-            b'a'..=b'z' => Ok(b - b'a' + 26),
-            b'0'..=b'9' => Ok(b - b'0' + 52),
-            b'-' => Ok(62),
-            b'_' => Ok(63),
-            _ => Err(Fault::Malformed),
-        }
-    };
-    for b in data {
-        decode(*b)?;
-    }
-    let last = decode(*data.last().ok_or(Fault::Malformed)?)?;
-    if (remainder == 2 && last & 15 != 0) || (remainder == 3 && last & 3 != 0) {
-        return Err(Fault::Malformed);
-    }
-    let mut accumulator = 0u32;
-    let mut bits = 0u32;
-    let mut at = 0;
-    for b in data {
-        accumulator = (accumulator << 6) | u32::from(decode(*b)?);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out[at] = ((accumulator >> bits) & 255) as u8;
-            at += 1;
-        }
-        accumulator &= (1 << bits) - 1;
-    }
-    Ok(n)
+    Base64UrlUnpadded::decode(data, out)
+        .map(|decoded| decoded.len())
+        .map_err(|_| Fault::Malformed)
 }
 
 /// Public BASIC format name. Unknown plugin types are not registered here.

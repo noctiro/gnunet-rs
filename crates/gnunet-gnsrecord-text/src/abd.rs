@@ -12,9 +12,6 @@ use gnunet_wire::official::abd::{Delegate, Key, Policy, SignedDelegate, Term};
 pub(crate) fn supported(kind: RecordType) -> bool {
     matches!(kind, RecordType::DELEGATE | RecordType::ATTRIBUTE)
 }
-fn trim(text: &str) -> &str {
-    text.trim_matches(|c: char| c.is_ascii_whitespace())
-}
 fn key(text: &str) -> Result<[u8; 36], Error> {
     if text.len() != 58 {
         return Err(Error::Malformed);
@@ -58,8 +55,8 @@ fn del_parse(text: &str, out: &mut Writer<'_>) -> Result<(), Error> {
     // Only the last two bars separate signature and expiration. An original
     // attribute can itself contain a bar; it remains in the signed claim.
     let mut parts = text.rsplitn(3, '|');
-    let expiration = number(trim(parts.next().ok_or(Error::Malformed)?), u64::MAX)?;
-    let signature_text = trim(parts.next().ok_or(Error::Malformed)?);
+    let expiration = number(parts.next().ok_or(Error::Malformed)?.trim_ascii())?;
+    let signature_text = parts.next().ok_or(Error::Malformed)?.trim_ascii();
     let claim = parts.next().ok_or(Error::Malformed)?;
     let mut fields = Fields::new(claim);
     let issuer_text = fields.next()?;

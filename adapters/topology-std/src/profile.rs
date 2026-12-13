@@ -1,5 +1,5 @@
 use crate::{Lifetime, Limits, validate_duration};
-use gnunet_config::Configuration;
+use gnunet_config::{Configuration, usize_or};
 use gnunet_hello::SignatureProfile;
 use gnunet_pils::Profile;
 use std::{error::Error, time::Duration};
@@ -7,10 +7,7 @@ use std::{error::Error, time::Duration};
 type Failure = Box<dyn Error>;
 const SECTION: &[u8] = b"topology-rust";
 fn number(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(c.get_optional_number(SECTION, key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(c.get_optional_number(SECTION, key)?, default)?)
 }
 fn duration(c: &Configuration, key: &[u8], default: Duration) -> Result<Duration, Failure> {
     let n = c
@@ -68,11 +65,10 @@ impl Limits {
             profile,
             ..Self::default()
         };
-        limits.core.target = c
-            .get_optional_number(b"topology", b"TARGET-CONNECTION-COUNT")?
-            .map(usize::try_from)
-            .transpose()?
-            .unwrap_or(16);
+        limits.core.target = usize_or(
+            c.get_optional_number(b"topology", b"TARGET-CONNECTION-COUNT")?,
+            16,
+        )?;
         limits.core.peers = number(c, b"MAX_PEERS", limits.core.peers)?;
         limits.core.hello_bytes = number(c, b"HELLO_BYTES", limits.core.hello_bytes)?;
         limits.core.frame_bytes = number(c, b"HELLO_FRAME_BYTES", limits.core.frame_bytes)?;

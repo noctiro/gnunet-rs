@@ -134,7 +134,7 @@ pub struct Evicted {
 pub struct Stats {
     /// Actual live values.
     pub entries: usize,
-    /// Preallocated fixed metadata/index/work capacities in bytes.
+    /// Preallocated slot and index capacities in bytes.
     pub metadata_bytes: usize,
     /// Retained payload capacity in bytes.
     pub data_bytes: usize,

@@ -11,6 +11,64 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+#[test]
+fn task_index_matches_version_two_bytes_and_reopen_offsets() -> TestResult {
+    let uri = b"gnunet://fs/ksk/a";
+    let origin = [0xa5; 32];
+    let expected = [
+        b"\0\x02\x01".as_slice(),
+        &origin,
+        b"\0\0\0\x01\xff\0\0\0\0\0\0\0\x11gnunet://fs/ksk/a\x01\0\0\0\x02md",
+    ]
+    .concat();
+    let record = Record {
+        identifier: b"\xff",
+        update: b"",
+        uri: Uri::parse(uri, gnunet_fs::Limits::default())?,
+        metadata: Some(RecordMetadata::Encoded(b"md")),
+    };
+    let mut limits = Limits {
+        max_record_bytes: expected.len(),
+        ..Limits::default()
+    };
+    let (body, prepared) = codec::encode_task(record, origin, limits)?;
+    assert_eq!(body, expected);
+    for index in [prepared, codec::decode(&body)?] {
+        assert_eq!(index.origin, Some(origin));
+        assert_eq!(index.identifier.get(&body), b"\xff");
+        assert!(std::ptr::eq(index.update.get(&body), &body[44..44]));
+        assert_eq!(index.uri.get(&body), uri);
+        assert_eq!(index.metadata.ok_or(Error::Format)?.get(&body), b"md");
+    }
+    limits.max_record_bytes -= 1;
+    assert!(matches!(
+        codec::encode_task(record, origin, limits),
+        Err(Error::Limit)
+    ));
+    Ok(())
+}
+
+#[test]
+fn graph_framing_distinguishes_unsupported_and_malformed_records() {
+    let empty = b"\0\x02\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+    assert!(matches!(codec::decode(b"\0\x03"), Err(Error::Version)));
+    for length in 0..empty.len() {
+        assert!(matches!(
+            codec::decode(&empty[..length]),
+            Err(Error::Format)
+        ));
+    }
+    for position in [2, 15] {
+        let mut invalid = *empty;
+        invalid[position] = 2;
+        assert!(matches!(codec::decode(&invalid), Err(Error::Format)));
+    }
+    let mut trailing = empty.to_vec();
+    trailing.push(0);
+    assert!(matches!(codec::decode(&trailing), Err(Error::Format)));
+}
+
 struct Temporary(PathBuf);
 impl Temporary {
     fn new() -> io::Result<Self> {

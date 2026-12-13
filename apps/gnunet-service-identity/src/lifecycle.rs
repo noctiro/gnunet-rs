@@ -233,17 +233,3 @@ impl std::error::Error for Terminal {
             })
     }
 }
-
-/// The selected Logger already handled the terminal diagnostic.
-#[derive(Debug)]
-pub(super) struct Reported(pub Failure);
-impl fmt::Display for Reported {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.0, f)
-    }
-}
-impl std::error::Error for Reported {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.0.as_ref())
-    }
-}

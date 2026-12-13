@@ -47,12 +47,7 @@ pub(super) fn decode_raw_profile<'a>(text: &[u8], output: &'a mut Vec<u8>) -> Op
         if byte.is_ascii_whitespace() || (first_column && byte == b'=') {
             continue;
         }
-        let nibble = match byte {
-            b'0'..=b'9' => byte - b'0',
-            b'a'..=b'f' => byte - b'a' + 10,
-            b'A'..=b'F' => byte - b'A' + 10,
-            _ => return None,
-        };
+        let nibble = char::from(byte).to_digit(16)? as u8;
         if let Some(previous) = high.take() {
             if output.len() == length {
                 return None;

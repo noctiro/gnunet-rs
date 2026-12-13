@@ -1,6 +1,6 @@
 //! Owned metadata snapshots. Names remain in never-evicted original core rows.
-use super::{ClientId, Row, Statistics, Table, raw_uid};
-use crate::{PERSIST_BIT, Reply, SET_PERSISTENT, Selector, Set, Statistic};
+use super::{ClientId, Persistent, Row, Statistics, Table, raw_uid};
+use crate::{PERSIST_BIT, Reply, Selector, Set, Statistic};
 use alloc::vec::Vec;
 use core::mem::size_of;
 use gnunet_types::Error;
@@ -29,7 +29,7 @@ impl Frozen {
     fn from_row<const N: usize>(row: &Row<N>) -> Self {
         Self {
             value: row.value,
-            raw_uid: raw_uid(row.uid, row.persistent),
+            raw_uid: raw_uid(row.links.uid(), row.persistent),
         }
     }
 
@@ -46,22 +46,24 @@ pub(super) struct Active {
 impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: usize>
     Statistics<R, N, C, W, E>
 {
-    fn capture_order<T>(
+    fn capture_rows(
         &self,
         count: usize,
-        mut matching: impl Iterator<Item = Result<T, Error>>,
-        slot: impl Fn(&T) -> usize,
-    ) -> Result<(Table<T, 1>, usize), Error> {
+        mut matching: impl Iterator<Item = Result<Frozen, Error>>,
+    ) -> Result<(Table<Frozen, 1>, usize), Error> {
+        if count == 0 {
+            return Ok((Table::allocated(), 0));
+        }
         if count == 1 {
             let entry = matching.next().ok_or(Error::Conflict)??;
             return Ok((Table::fixed([entry]), 0));
         }
-        let available = self
-            .limits
-            .max_retained_bytes
-            .checked_sub(self.retained_bytes()?)
-            .ok_or(Error::Capacity)?;
-        let bytes = |entries: usize| entries.checked_mul(size_of::<T>()).ok_or(Error::Overflow);
+        let available = self.available_bytes()?;
+        let bytes = |entries: usize| {
+            entries
+                .checked_mul(size_of::<Frozen>())
+                .ok_or(Error::Overflow)
+        };
         if bytes(count)? > available {
             return Err(Error::Capacity);
         }
@@ -76,9 +78,6 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
         for entry in matching {
             entries.push(entry?);
         }
-        entries.sort_unstable_by_key(|entry| {
-            core::cmp::Reverse(self.rows[slot(entry)].as_ref().map(Row::order))
-        });
         Ok((Table::Allocated(entries), retained))
     }
 
@@ -115,7 +114,8 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
             .snapshot_generation
             .checked_add(1)
             .ok_or(Error::Overflow)?;
-        let (count, matching) = self.matching_rows(selector);
+        let matching = self.matching_rows(selector);
+        let count = matching.matching_count();
         let frozen = matching.map(|row| {
             let size = Reply::Value(row.statistic()).encoded_len()?;
             if size > frame_limit {
@@ -124,7 +124,7 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
             max_frame_bytes = max_frame_bytes.max(size);
             Ok(Frozen::from_row(row))
         });
-        let (rows, bytes) = self.capture_order(count, frozen, Frozen::slot)?;
+        let (rows, bytes) = self.capture_rows(count, frozen)?;
         self.snapshots_retained += bytes;
         self.clients[slot].snapshot_generation = generation;
         self.clients[slot].snapshot = Some(Active {
@@ -193,56 +193,22 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
         }
     }
 
-    /// Prepare one immutable persistent ordering index in O(R log R) time and
-    /// actual O(persistent rows) metadata. It borrows names/values from this
-    /// unchanged core for both preflight and writing, without encoded buffering.
+    /// Borrow the current service order for repeated linear passes over the
+    /// persistent SET stream. No extra row index or encoded buffer is allocated.
     pub fn persistent_snapshot(&self) -> Result<PersistentSnapshot<'_, N>, Error> {
-        let matching = self.rows[..self.row_count]
-            .iter()
-            .enumerate()
-            .filter_map(|(index, row)| row.as_ref()?.persistent.then_some(index));
-        let (order, bytes) =
-            self.capture_order(matching.clone().count(), matching.map(Ok), |&slot| slot)?;
-        self.persistent_retained.set(
-            self.persistent_retained
-                .get()
-                .checked_add(bytes)
-                .ok_or(Error::Overflow)?,
-        );
         Ok(PersistentSnapshot {
-            rows: &self.rows,
-            order,
-            retained: &self.persistent_retained,
-            bytes,
+            rows: self.persistent(),
         })
     }
 }
-/// An immutable borrowed database view with a bounded ordering index.
+/// An immutable borrowed database view in service order.
 /// The core borrow prevents mutation until both preflight and write passes end.
 pub struct PersistentSnapshot<'a, const N: usize> {
-    rows: &'a [Option<Row<N>>],
-    order: Table<usize, 1>,
-    retained: &'a core::cell::Cell<usize>,
-    bytes: usize,
+    rows: Persistent<'a, N>,
 }
 impl<'a, const N: usize> PersistentSnapshot<'a, N> {
     /// Repeat the same immutable absolute-persistent SET stream without allocating.
     pub fn iter(&self) -> impl Iterator<Item = Set<'a>> + '_ {
-        let rows = self.rows;
-        self.order.iter().filter_map(move |&index| {
-            rows[index].as_ref().map(|row| Set {
-                selector: row.selector(),
-                flags: SET_PERSISTENT,
-                value: row.value,
-            })
-        })
-    }
-}
-
-impl<const N: usize> Drop for PersistentSnapshot<'_, N> {
-    fn drop(&mut self) {
-        if let Some(remaining) = self.retained.get().checked_sub(self.bytes) {
-            self.retained.set(remaining);
-        }
+        self.rows.clone()
     }
 }

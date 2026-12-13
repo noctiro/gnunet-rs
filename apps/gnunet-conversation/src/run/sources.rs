@@ -19,15 +19,11 @@ pub(super) struct Selectors {
 impl Selectors {
     pub fn new(
         live: gnunet_client_host::LiveConfiguration,
-        resolver: &Resolver,
+        resolver: &Resolver<'_>,
     ) -> Result<Self, Failure> {
-        let source = |name: &'static [u8]| {
-            EndpointSource::live(
-                live.clone(),
-                name,
-                resolver.driver.context().resolution_context(),
-            )
-        };
+        let resolution = resolver.context()?.resolution_context();
+        let source =
+            |name: &'static [u8]| EndpointSource::live(live.clone(), name, resolution.clone());
         let identity = source(b"identity");
         let pils = source(b"pils");
         let gns = source(b"gns");

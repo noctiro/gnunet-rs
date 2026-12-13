@@ -8,8 +8,11 @@ use super::{
 };
 use crate::routing;
 use alloc::vec::Vec;
-use core::{num::NonZeroUsize, ops::ControlFlow};
-use entries::{Entries, Slot, Stored};
+use core::{
+    num::NonZeroUsize,
+    ops::{ControlFlow, Range},
+};
+use entries::{Entries, Slot};
 use gnunet_resources::{reclaim_sparse_above, try_reserve_bounded};
 use gnunet_types::Error;
 
@@ -103,8 +106,15 @@ impl<'source> Source<'source> {
 }
 
 enum Admission<'a> {
-    Insert { body: Reservation<'a>, serial: u64 },
-    Refresh(Slot),
+    Insert {
+        body: Reservation<'a>,
+        serial: u64,
+        group: Range<usize>,
+    },
+    Refresh {
+        slot: Slot,
+        position: usize,
+    },
 }
 
 enum Victims {
@@ -118,11 +128,7 @@ pub(super) struct Cache {
     used: Charge,
     quota: Charge,
     approximate_keys: NonZeroUsize,
-    anchor: Option<[u8; 64]>,
     serial: u64,
-    // A removed or refreshed minimum may trigger one early check. A due tick
-    // recomputes the minimum while expiring rows.
-    earliest: Option<u64>,
 }
 
 impl Cache {
@@ -139,9 +145,7 @@ impl Cache {
                 path: 0,
             },
             approximate_keys,
-            anchor: None,
             serial: 0,
-            earliest: None,
         })
     }
 
@@ -167,35 +171,24 @@ impl Cache {
     }
 
     pub(super) fn set_routing_scope(&mut self, key: &[u8; 64], path_limit: usize) {
-        self.anchor = Some(*key);
+        self.entries.set_anchor(*key);
         self.quota.path = path_limit;
     }
 
     pub(super) fn rotate_identity(&mut self, key: &[u8; 64]) {
-        self.anchor = Some(*key);
+        self.entries.set_anchor(*key);
         // The old last signature named the previous identity as its successor.
         self.entries.truncate_paths();
         self.used.path = 0;
     }
 
     pub(super) fn expire(&mut self, now: u64, pool: &mut Payloads) {
-        if self.earliest.is_none_or(|earliest| earliest >= now) {
+        if !self.entries.expire(now, |entry| {
+            self.used = self.used.minus(Charge::of(&entry, pool));
+            pool.release(entry.payload);
+        }) {
             return;
         }
-        self.earliest = None;
-        self.entries.retain(
-            |entry| {
-                if entry.expiration < now {
-                    return false;
-                }
-                lower(&mut self.earliest, entry.expiration);
-                true
-            },
-            |entry| {
-                self.used = self.used.minus(Charge::of(&entry, pool));
-                pool.release(entry.payload);
-            },
-        );
         if self.used.records == 0 {
             self.clear(pool);
         } else {
@@ -213,7 +206,6 @@ impl Cache {
         self.eviction = Vec::new();
         self.used = Charge::default();
         self.serial = 0;
-        self.earliest = None;
     }
 
     /// Retain the exact validated value and path. A prepared outbound operation
@@ -255,18 +247,19 @@ impl Cache {
     ) -> bool {
         let reply = &block.reply;
         let payload = source.bytes(pool);
-        let existing = self.entries.exact(reply.key).iter().find_map(|&slot| {
+        let (start, group) = self.entries.group(reply.key);
+        let existing = group.iter().enumerate().find_map(|(offset, &slot)| {
             let old = &self.entries.get(slot)?.entry;
             (old.kind == reply.kind
                 && old.hash == block.hash
                 && pool.bytes(&old.payload) == payload)
-                .then_some((slot, old))
+                .then_some((slot, old, start + offset))
         });
-        if existing.is_some_and(|(_, entry)| entry.expiration >= reply.expiration) {
+        if existing.is_some_and(|(_, entry, _)| entry.expiration >= reply.expiration) {
             return true;
         }
         let original_charge =
-            existing.map_or(Charge::default(), |(_, entry)| Charge::of(entry, pool));
+            existing.map_or(Charge::default(), |(_, entry, _)| Charge::of(entry, pool));
         let minimum = Charge {
             records: 1,
             payload: payload.len(),
@@ -282,8 +275,8 @@ impl Cache {
         let Ok(path) = block.retain_path() else {
             return false;
         };
-        let admission = if let Some((slot, _)) = existing {
-            Admission::Refresh(slot)
+        let admission = if let Some((slot, _, position)) = existing {
+            Admission::Refresh { slot, position }
         } else {
             let Some(serial) = self.serial.checked_add(1) else {
                 return false;
@@ -291,13 +284,17 @@ impl Cache {
             let Ok(body) = source.prepare(pool) else {
                 return false;
             };
-            Admission::Insert { body, serial }
+            Admission::Insert {
+                body,
+                serial,
+                group: start..start + group.len(),
+            }
         };
         let charge = Charge {
             records: 1,
             payload: match &admission {
                 Admission::Insert { body, .. } => body.capacity(pool),
-                Admission::Refresh(_) => original_charge.payload,
+                Admission::Refresh { .. } => original_charge.payload,
             },
             path: path.capacity(),
         };
@@ -310,9 +307,9 @@ impl Cache {
         let victims = if after.fits(self.quota) {
             None
         } else {
-            let incoming = priority(reply.key, reply.expiration, self.anchor.as_ref(), now);
+            let incoming = self.entries.priority(reply.key, reply.expiration, now);
             let Some((planned, victims)) =
-                self.plan_eviction(after, existing.map(|(slot, _)| slot), incoming, now, pool)
+                self.plan_eviction(after, existing.map(|(slot, ..)| slot), incoming, now, pool)
             else {
                 self.eviction.clear();
                 return false;
@@ -338,7 +335,6 @@ impl Cache {
         if victims.is_some() {
             self.reclaim_after_removal();
         }
-        lower(&mut self.earliest, reply.expiration);
         true
     }
 
@@ -350,19 +346,14 @@ impl Cache {
         now: u64,
         pool: &Payloads,
     ) -> Option<(Charge, Victims)> {
-        let entries = &self.entries;
         let quota = self.quota;
-        let rank = |stored: &Stored| {
-            let entry = &stored.entry;
-            (
-                priority(&entry.key, entry.expiration, self.anchor.as_ref(), now),
-                stored.serial,
-            )
+        let eligible = |slot, entry: &Entry| {
+            Some(slot) != protected && after.contributes(quota, Charge::of(entry, pool))
         };
-        let candidates = || entries.iter().filter(|(slot, _)| Some(*slot) != protected);
-        let (slot, victim) = candidates()
-            .filter(|(_, victim)| after.contributes(quota, Charge::of(&victim.entry, pool)))
-            .min_by_key(|(_, victim)| rank(victim))?;
+        let slot = self.entries.first_victim(now, eligible)?;
+        let entries = &self.entries;
+        let victim = entries.get(slot)?;
+        let rank = |stored| entries.rank(stored, now);
         // A new offer wins a tie, while retained values keep insertion order.
         if rank(victim).0 > incoming {
             return None;
@@ -373,7 +364,11 @@ impl Cache {
         }
 
         try_reserve_bounded(&mut self.eviction, quota.records, entries.len()).ok()?;
-        self.eviction.extend(candidates().map(|(slot, _)| slot));
+        self.eviction.extend(
+            entries
+                .iter()
+                .filter_map(|(slot, stored)| eligible(slot, &stored.entry).then_some(slot)),
+        );
         self.eviction
             .sort_unstable_by_key(|&slot| entries.get(slot).map(rank));
         let mut victims = 0;
@@ -459,10 +454,6 @@ impl Cache {
     }
 }
 
-fn lower(earliest: &mut Option<u64>, expiration: u64) {
-    *earliest = Some(earliest.map_or(expiration, |old| old.min(expiration)));
-}
-
 type Priority = (bool, usize, u64);
 
 fn priority(key: &[u8; 64], expiration: u64, anchor: Option<&[u8; 64]>, now: u64) -> Priority {
@@ -537,6 +528,40 @@ mod tests {
         assert_eq!(flow, ControlFlow::Continue(()));
         assert_eq!(found, [4, 3, 2]);
         assert_eq!(cache.eviction.capacity(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn directory_preserves_equal_expiry_order_across_refresh_and_eviction() -> Result<(), Error> {
+        let mut cache = Cache::new(Limits {
+            cache_records: 6,
+            cache_bytes: 6,
+            ..Limits::default()
+        })?;
+        let mut pool = Payloads::default();
+        for (key, value, expiration) in [
+            (4, 1, 10),
+            (2, 2, 12),
+            (4, 3, 30),
+            (6, 4, 11),
+            (4, 5, 20),
+            (4, 6, 30),
+            (4, 1, 30),
+            (4, 5, 30),
+            (4, 7, 30),
+        ] {
+            assert!(cache.store(&block(&[key; 64], &[value], expiration), 0, &mut pool, None));
+        }
+        let values = |cache: &Cache, pool: &Payloads| -> Result<Vec<u8>, Error> {
+            Ok(cache
+                .exact_at(&[4; 64], 8, 0)?
+                .map(|entry| pool.bytes(&entry.payload)[0])
+                .collect())
+        };
+        assert_eq!(values(&cache, &pool)?, [1, 3, 5, 6, 7]);
+        assert!(cache.store(&block(&[4; 64], b"new", 30), 0, &mut pool, None));
+        assert_eq!(values(&cache, &pool)?, [5, 6, 7, b'n']);
+        assert_eq!(cache.len(), 4);
         Ok(())
     }
 
@@ -659,6 +684,87 @@ mod tests {
         assert_eq!(cache.entries.row_capacity(), 0);
         assert_eq!(cache.eviction.capacity(), 0);
         assert_eq!(cache.payload_bytes(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn live_eviction_tracks_refresh_ties_and_expiry_before_the_next_tick() -> Result<(), Error> {
+        let mut pool = Payloads::default();
+        let mut cache = Cache::new(Limits {
+            cache_records: 3,
+            ..Limits::default()
+        })?;
+        cache.set_routing_scope(&[0; 64], 0);
+        for (key, expiration) in [(0, 10), (0x80, 100), (0x90, 100), (0xa0, 100)] {
+            assert!(cache.store(&block(&[key; 64], &[key], expiration), 10, &mut pool, None));
+        }
+        assert!(cache.entries.exact(&[0x80; 64]).is_empty());
+        assert!(cache.store(&block(&[0x90; 64], &[0x90], 120), 10, &mut pool, None));
+        assert!(cache.store(&block(&[0xb0; 64], &[0xb0], 100), 10, &mut pool, None));
+        assert!(cache.entries.exact(&[0xa0; 64]).is_empty());
+        let next = block(&[0xc0; 64], &[0xc0], 11);
+        assert!(!cache.store(&next, 10, &mut pool, None));
+        assert!(cache.store(&next, 11, &mut pool, None));
+        assert!(cache.entries.exact(&[0; 64]).is_empty());
+        cache.expire(11, &mut pool);
+        for key in [0x90, 0xb0, 0xc0] {
+            assert_eq!(cache.exact_at(&[key; 64], 8, 11)?.count(), 1);
+        }
+        assert_eq!(cache.eviction.capacity(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn adopting_and_rotating_an_identity_reorders_existing_cache_rows() -> Result<(), Error> {
+        let mut pool = Payloads::default();
+        let mut cache = Cache::new(Limits {
+            cache_records: 2,
+            ..Limits::default()
+        })?;
+        assert!(cache.store(&block(&[0; 64], b"left", 30), 0, &mut pool, None));
+        assert!(cache.store(&block(&[0x80; 64], b"right", 40), 0, &mut pool, None));
+        assert!(!cache.store(&block(&[1; 64], b"older", 5), 0, &mut pool, None));
+        cache.set_routing_scope(&[0; 64], 0);
+        assert!(!cache.store(&block(&[0x81; 64], b"far", 35), 0, &mut pool, None));
+        cache.rotate_identity(&[0x80; 64]);
+        assert!(cache.store(&block(&[1; 64], b"new", 35), 0, &mut pool, None));
+        assert_eq!(cache.exact_at(&[0; 64], 8, 0)?.count(), 0);
+        assert_eq!(cache.exact_at(&[0x80; 64], 8, 0)?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn batch_rollback_then_expiry_and_slot_reuse_preserve_the_oldest_tie() -> Result<(), Error> {
+        let mut pool = Payloads::default();
+        let mut cache = Cache::new(Limits {
+            cache_records: 6,
+            cache_bytes: 6,
+            ..Limits::default()
+        })?;
+        for key in 1..=6 {
+            assert!(cache.store(
+                &block(&[key; 64], &[key], 10 + u64::from(key)),
+                0,
+                &mut pool,
+                None
+            ));
+        }
+        assert!(!cache.store(&block(&[7; 64], b"wide", 12), 0, &mut pool, None));
+        assert_eq!(cache.len(), 6);
+        assert!(cache.store(&block(&[7; 64], b"wide", 17), 0, &mut pool, None));
+        assert_eq!(cache.len(), 3);
+        cache.expire(16, &mut pool);
+        assert_eq!(cache.payload_bytes(), 5);
+        for key in [8, 9] {
+            assert!(cache.store(&block(&[key; 64], &[key], 16), 16, &mut pool, None));
+        }
+        assert!(cache.entries.exact(&[6; 64]).is_empty());
+        for key in [7, 8, 9] {
+            assert_eq!(cache.exact_at(&[key; 64], 8, 16)?.count(), 1);
+        }
+        cache.expire(17, &mut pool);
+        assert_eq!(cache.payload_bytes(), 4);
+        assert_eq!(cache.len(), 1);
         Ok(())
     }
 

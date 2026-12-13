@@ -337,6 +337,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "crc"
+version = "3.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5eb8a2a1cd12ab0d987a5d5e825195d372001a4094a0376319d5a0ad71c1ba0d"
+dependencies = [
+ "crc-catalog",
+]
+
+[[package]]
+name = "crc-catalog"
+version = "2.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853"
+
+[[package]]
 name = "crypto-bigint"
 version = "0.7.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1060,7 +1075,6 @@ version = "0.1.0"
 dependencies = [
  "gnunet-abd",
  "gnunet-abd-client-host",
- "gnunet-client-host",
  "gnunet-config",
  "gnunet-gnsrecord",
  "gnunet-gnsrecord-text",
@@ -1069,7 +1083,6 @@ dependencies = [
  "gnunet-idna",
  "gnunet-namestore-client-host",
  "gnunet-program-host",
- "gnunet-resolver-broker",
  "gnunet-service-runtime",
  "gnunet-service-startup",
  "gnunet-types",
@@ -1195,7 +1208,6 @@ dependencies = [
  "gnunet-fs-host",
  "gnunet-program-host",
  "gnunet-resolver-broker",
- "gnunet-service-runtime",
  "gnunet-service-startup",
  "tokio",
 ]
@@ -1337,6 +1349,7 @@ dependencies = [
 name = "gnunet-cli"
 version = "0.1.0"
 dependencies = [
+ "base16ct",
  "gnunet",
  "gnunet-client",
  "gnunet-client-host",
@@ -1420,7 +1433,6 @@ version = "0.1.0"
 dependencies = [
  "gnunet-config",
  "gnunet-program-host",
- "gnunet-service-runtime",
  "gnunet-service-startup",
  "gnunet-udp-communicator-runtime",
  "tokio",
@@ -1435,7 +1447,6 @@ dependencies = [
  "gnunet-pils",
  "gnunet-program-host",
  "gnunet-resolver-broker",
- "gnunet-service-runtime",
  "gnunet-service-startup",
  "gnunet-statistics-host",
  "gnunet-unix-communicator-host",
@@ -1455,6 +1466,7 @@ name = "gnunet-config"
 version = "0.1.0"
 dependencies = [
  "gnunet-native",
+ "gnunet-types",
  "nix",
 ]
 
@@ -1509,6 +1521,7 @@ dependencies = [
 name = "gnunet-conversation-audio-host"
 version = "0.1.0"
 dependencies = [
+ "crc",
  "getrandom 0.4.4",
  "gnunet-native",
  "gnunet-types",
@@ -1550,7 +1563,6 @@ dependencies = [
  "gnunet-pils",
  "gnunet-pils-host",
  "gnunet-program-host",
- "gnunet-resolver-broker",
  "gnunet-service-runtime",
  "gnunet-service-startup",
  "gnunet-types",
@@ -1734,7 +1746,6 @@ dependencies = [
  "gnunet-config",
  "gnunet-program-host",
  "gnunet-resolver-broker",
- "gnunet-service-runtime",
  "gnunet-service-startup",
  "gnunet-statistics-host",
  "gnunet-topology-host",
@@ -2103,7 +2114,6 @@ dependencies = [
  "gnunet-dns2gns-host",
  "gnunet-program-host",
  "gnunet-resolver-broker",
- "gnunet-service-runtime",
  "gnunet-service-startup",
  "gnunet-types",
  "tokio",
@@ -2228,6 +2238,7 @@ dependencies = [
  "gnunet-session-crypto",
  "gnunet-types",
  "gnunet-wire",
+ "itoa",
  "libm",
  "subtle",
  "zeroize",
@@ -2246,6 +2257,7 @@ name = "gnunet-fs-host"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "base16ct",
  "brotli-decompressor",
  "crypto-bigint",
  "crypto-primes",
@@ -2281,6 +2293,7 @@ dependencies = [
  "jpxl-decode",
  "jpxl-entropy",
  "md-5",
+ "memchr",
  "nix",
  "p256",
  "p384",
@@ -2497,11 +2510,13 @@ dependencies = [
 name = "gnunet-gnsrecord-text"
 version = "0.1.0"
 dependencies = [
+ "base64ct",
  "gnunet-dns",
  "gnunet-gnsrecord",
  "gnunet-idna",
  "gnunet-types",
  "gnunet-wire",
+ "itoa",
  "zeroize",
 ]
 
@@ -2509,6 +2524,7 @@ dependencies = [
 name = "gnunet-hash"
 version = "0.1.0"
 dependencies = [
+ "crc",
  "gnunet-types",
  "sha2",
  "zeroize",
@@ -2521,6 +2537,7 @@ dependencies = [
  "gnunet-eddsa",
  "gnunet-types",
  "gnunet-wire",
+ "itoa",
  "sha2",
 ]
 
@@ -2627,6 +2644,7 @@ dependencies = [
 name = "gnunet-http-host"
 version = "0.1.0"
 dependencies = [
+ "base64ct",
  "bytes",
  "gnunet-client-host",
  "gnunet-native",
@@ -3502,6 +3520,7 @@ dependencies = [
 name = "gnunet-reclaim-credentials"
 version = "0.1.0"
 dependencies = [
+ "base64ct",
  "gnunet-identity",
  "gnunet-json",
  "gnunet-reclaim",
@@ -3683,12 +3702,14 @@ dependencies = [
 name = "gnunet-rest"
 version = "0.1.0"
 dependencies = [
+ "base64ct",
  "gnunet-crypto",
  "gnunet-gnsrecord",
  "gnunet-json",
  "gnunet-reclaim",
  "gnunet-types",
  "gnunet-wire",
+ "memchr",
  "zeroize",
 ]
 
@@ -3818,13 +3839,11 @@ dependencies = [
 name = "gnunet-rps-command"
 version = "0.1.0"
 dependencies = [
- "gnunet-client-host",
  "gnunet-config",
  "gnunet-program-host",
- "gnunet-resolver-broker",
  "gnunet-rps-client-host",
- "gnunet-service-runtime",
  "gnunet-service-startup",
+ "gnunet-types",
  "tokio",
 ]
 
@@ -3899,12 +3918,9 @@ dependencies = [
 name = "gnunet-scalarproduct-command"
 version = "0.1.0"
 dependencies = [
- "gnunet-client-host",
  "gnunet-config",
  "gnunet-program-host",
- "gnunet-resolver-broker",
  "gnunet-scalarproduct-client-host",
- "gnunet-service-runtime",
  "gnunet-service-startup",
  "num-bigint 0.5.1",
  "sha2",
@@ -4225,6 +4241,7 @@ dependencies = [
 name = "gnunet-service-messenger"
 version = "0.1.0"
 dependencies = [
+ "base16ct",
  "gnunet-client",
  "gnunet-client-host",
  "gnunet-config",
@@ -4392,7 +4409,6 @@ dependencies = [
  "gnunet-service-startup",
  "gnunet-types",
  "gnunet-wire",
- "tokio",
 ]
 
 [[package]]
@@ -4463,7 +4479,6 @@ dependencies = [
  "gnunet-set",
  "gnunet-set-host",
  "gnunet-types",
- "tokio",
 ]
 
 [[package]]
@@ -4495,7 +4510,6 @@ dependencies = [
  "gnunet-service-runtime",
  "gnunet-service-startup",
  "gnunet-setu-host",
- "tokio",
 ]
 
 [[package]]
@@ -4735,6 +4749,7 @@ dependencies = [
 name = "gnunet-statistics"
 version = "0.1.0"
 dependencies = [
+ "gnunet-resources",
  "gnunet-types",
  "gnunet-wire",
 ]
@@ -4748,6 +4763,7 @@ dependencies = [
  "gnunet-config",
  "gnunet-native",
  "gnunet-resolver-broker",
+ "gnunet-resources",
  "gnunet-service-runtime",
  "gnunet-statistics",
  "gnunet-types",
@@ -4939,6 +4955,7 @@ name = "gnunet-transport"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "base64ct",
  "gnunet-client",
  "gnunet-eddsa",
  "gnunet-hash",
@@ -4947,6 +4964,7 @@ dependencies = [
  "gnunet-resources",
  "gnunet-types",
  "gnunet-wire",
+ "itoa",
  "zeroize",
 ]
 
@@ -5113,6 +5131,7 @@ dependencies = [
  "gnunet-resources",
  "gnunet-types",
  "gnunet-wire",
+ "itoa",
  "zeroize",
 ]
 
@@ -5377,7 +5396,6 @@ dependencies = [
  "gnunet-native",
  "gnunet-program-host",
  "gnunet-resolver-broker",
- "gnunet-service-runtime",
  "gnunet-service-startup",
  "gnunet-statistics-host",
  "gnunet-wire",

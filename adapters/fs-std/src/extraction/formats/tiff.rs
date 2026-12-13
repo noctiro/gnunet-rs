@@ -97,13 +97,15 @@ impl ProfileKind {
     }
 }
 
+type ExifSink<'a, E> = dyn FnMut(u32, &[u8]) -> Result<(), E> + 'a;
+
 pub(super) fn visit_exif<E>(
     bytes: &[u8],
     limit: usize,
-    emit: &mut impl FnMut(u32, &[u8]) -> Result<(), E>,
+    mut emit: &mut ExifSink<'_, E>,
 ) -> Result<(), E> {
     let input = Input::new(bytes, bytes.len() as u64, &mut [], |_, _: &mut [u8]| Ok(()));
-    visit_embedded(input, limit, emit)
+    visit_embedded(input, limit, &mut emit)
 }
 
 fn visit_embedded<E>(

@@ -1,21 +1,19 @@
 use crate::{
     Failure,
     bounds::{Check, Due, Guard},
-    control::Signals,
     early::Inherited,
     reporting::{Cleanup, Reports},
     settings::Settings,
 };
 use gnunet_client_host::{EndpointSource, LiveConfiguration};
 use gnunet_core_client_host::{ConnectionEpoch, LossCause, Monitor, MonitorEvent, MonitorProgress};
-use gnunet_program_host::{program::Prepared, shared_clock::SharedClock};
+use gnunet_program_host::{broker::run_task, program::Prepared, shared_clock::SharedClock};
 use gnunet_resolver_broker::Driver;
 use gnunet_service_runtime::clock::RuntimeClock;
+use gnunet_service_startup::StopSignals;
 use std::{
-    cell::RefCell,
     future::{Future, poll_fn},
     io::{self, Write},
-    rc::Rc,
     sync::Arc,
     task::Poll,
 };
@@ -187,60 +185,32 @@ pub(super) async fn scheduled(
         closed: false,
         reports: reports.clone(),
     };
-    let result = Rc::new(RefCell::new(None));
-    let receiving = result.clone();
-    let task_reports = reports.clone();
-    let program = prepared
-        .run_scheduled(&mut context, clock, 1, move |_main, scope| {
-            let destination = receiving.clone();
-            let stopping = scope.clone();
-            let reports = task_reports.clone();
-            if let Err(error) = scope.spawn(async move {
-                let completed = run(
-                    Setup {
-                        settings,
-                        inherited,
-                        live,
-                        resolution,
-                        clock: runtime,
-                        overall,
-                        initial,
-                    },
-                    resolver,
-                    reports,
-                )
-                .await;
-                *destination.borrow_mut() = Some(completed);
-                if let Err(error) = stopping.shutdown() {
-                    let prior = destination.borrow_mut().take().and_then(Result::err);
-                    *destination.borrow_mut() = Some(
-                        Failures {
-                            program: Some(Box::new(error)),
-                            task: prior,
-                            ..Default::default()
-                        }
-                        .finish(),
-                    );
-                }
-            }) {
-                *receiving.borrow_mut() = Some(Err(error.into()));
-                if let Err(cleanup) = scope.shutdown() {
-                    let prior = receiving.borrow_mut().take().and_then(Result::err);
-                    *receiving.borrow_mut() = Some(
-                        Failures {
-                            program: Some(Box::new(cleanup)),
-                            task: prior,
-                            ..Default::default()
-                        }
-                        .finish(),
-                    );
-                }
-            }
-        })
-        .await;
-    let task = match result.borrow_mut().take() {
-        Some(outcome) => outcome.err(),
-        None => Some("PROGRAM ended without the original CORE CLI task completion".into()),
+    let (program, outcome) = run_task(prepared, &mut context, clock, async move |_| {
+        run(
+            Setup {
+                settings,
+                inherited,
+                live,
+                resolution,
+                clock: runtime,
+                overall,
+                initial,
+            },
+            resolver,
+            reports,
+        )
+        .await
+    })
+    .await;
+    let (task, shutdown) =
+        outcome.into_parts(|| "PROGRAM ended without the original CORE CLI task completion".into());
+    let task = match shutdown {
+        None => task.err(),
+        Some(error) => Some(Box::new(Failures {
+            program: Some(Box::new(error)),
+            task: task.err(),
+            ..Default::default()
+        }) as Failure),
     };
     let program = match program {
         Ok(1) => None,
@@ -267,14 +237,14 @@ fn prepare<'a>(
     instance: &'a mut gnunet_core_client_host::Instance,
     setup: &Setup,
     parent: Option<gnunet_service_startup::ParentControl>,
-) -> Result<(Monitor<'a>, Guard, Signals), Failure> {
+) -> Result<(Monitor<'a>, Guard, StopSignals), Failure> {
     let source =
         EndpointSource::live(setup.live.clone(), b"core", setup.resolution.clone()).snapshot()?;
     if !Arc::ptr_eq(&setup.clock, &source.clock()) {
         return Err("CORE CLI clock domains differ".into());
     }
     let guard = Guard::new(setup.clock.clone())?;
-    let signals = Signals::new(parent)?;
+    let signals = StopSignals::for_client(parent)?;
     let monitor = Monitor::new(instance, source, setup.settings.native)?;
     Ok((monitor, guard, signals))
 }
@@ -347,7 +317,7 @@ async fn run(
                 if reports.failed() {
                     return Poll::Ready(Ok(Wake::ReportingFailed));
                 }
-                match signals.poll(cx) {
+                match signals.poll_stop(cx) {
                     Poll::Ready(Ok(())) => return Poll::Ready(Ok(Wake::Signal)),
                     Poll::Ready(Err(error)) => {
                         return Poll::Ready(Err((Box::new(error) as Failure, false)));

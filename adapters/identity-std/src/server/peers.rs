@@ -199,8 +199,7 @@ impl Peers {
     }
 
     pub(super) fn input_parked(&self, slot: PackedSlot) -> bool {
-        self.eligible.first_from(slot.offset()) == Some(slot)
-            || self.blocked.first_from(slot.offset()) == Some(slot)
+        self.eligible.contains(slot) || self.blocked.contains(slot)
     }
 
     pub(super) fn has_waiter(&self) -> bool {
@@ -208,13 +207,7 @@ impl Peers {
     }
 
     pub(super) fn next_waiter(&mut self) -> Option<PackedSlot> {
-        let slot = self
-            .eligible
-            .first_from(self.waiter_cursor)
-            .or_else(|| self.eligible.first())?;
-        self.eligible.remove(slot);
-        self.waiter_cursor = slot.after();
-        Some(slot)
+        self.eligible.pop_rotating(&mut self.waiter_cursor)
     }
 
     pub(super) const fn inventory_blocked_at(&self) -> Option<usize> {

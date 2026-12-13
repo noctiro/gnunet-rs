@@ -18,6 +18,7 @@ gnunet-types.workspace = true
 gnunet-wire.workspace = true
 gnunet-crypto = { workspace = true, features = ["zone-keys"] }
 gnunet-session-crypto = { workspace = true, features = ["aead"] }
+itoa.workspace = true
 libm.workspace = true
 subtle.workspace = true
 zeroize.workspace = true

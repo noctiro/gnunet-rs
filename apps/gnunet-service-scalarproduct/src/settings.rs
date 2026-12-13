@@ -1,6 +1,6 @@
 //! Official endpoint policy and separate finite Rust resource configuration.
 use crate::{Cause, Mode};
-use gnunet_config::Configuration;
+use gnunet_config::{Configuration, usize_or};
 use gnunet_scalarproduct::{DlogLimits, HashOrder};
 use gnunet_scalarproduct_host::{Limits, Profile};
 use gnunet_service_runtime::{
@@ -12,16 +12,10 @@ use std::time::Duration;
 
 const POLICY: &[u8] = b"scalarproduct-service-rust";
 fn number(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Cause> {
-    Ok(c.get_optional_number(POLICY, key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(c.get_optional_number(POLICY, key)?, default)?)
 }
 fn bytes(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Cause> {
-    Ok(c.get_optional_size(POLICY, key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(c.get_optional_size(POLICY, key)?, default)?)
 }
 fn time(c: &Configuration, key: &[u8], default: Duration) -> Result<Duration, Cause> {
     let value = c

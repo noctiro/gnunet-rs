@@ -1,10 +1,9 @@
 //! The actual gateway, shared Resolver and retained PROGRAM future through close.
-use crate::{Cause, control::Control, settings::Settings};
+use crate::{Cause, settings::Settings};
 use gnunet_client_host::{EndpointSource, LiveConfiguration};
 use gnunet_dns2gns_host as gateway;
-use gnunet_program_host::reporting::Reporter;
-use gnunet_resolver_broker::{BrokerError, Context as Broker, Driver, DriverEvent};
-use gnunet_service_runtime::clock::RuntimeClock;
+use gnunet_program_host::{foreground::Stop as Control, reporting::Reporter};
+use gnunet_resolver_broker::{BrokerError, Context as Broker, Driver, DriverEvent, RuntimeClock};
 use gnunet_service_startup::{ParentControl, StopError};
 use gnunet_types::Error as Fault;
 use std::{

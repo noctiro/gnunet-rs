@@ -1,6 +1,6 @@
 //! Bounded official caller options; secrets never enter Debug or diagnostics.
 use crate::Failure;
-use gnunet_config::Configuration;
+use gnunet_config::{Configuration, usize_or};
 use gnunet_messenger_api_host::{Limits, crypto, wire::profile::Profile};
 use gnunet_program_host::{
     getopt::{self, Argument, Context, Definition, Output, Spec},
@@ -235,11 +235,7 @@ fn number(
     min: usize,
     max: usize,
 ) -> Result<usize, Failure> {
-    let value = config
-        .get_optional_number(b"messenger-rust", key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default);
+    let value = usize_or(config.get_optional_number(b"messenger-rust", key)?, default)?;
     if !(min..=max).contains(&value) {
         return Err("Messenger resource option outside its finite bound".into());
     }

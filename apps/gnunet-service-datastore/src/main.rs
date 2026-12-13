@@ -7,8 +7,6 @@ use std::{
 };
 type Failure = Box<dyn Error>;
 #[cfg(any(unix, windows))]
-mod control;
-#[cfg(any(unix, windows))]
 mod foreground;
 #[cfg(any(unix, windows))]
 mod reporting;

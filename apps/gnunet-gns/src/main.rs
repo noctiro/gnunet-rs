@@ -1,7 +1,6 @@
 //! Standard GNS user-name PROGRAM through the actual with-TLD client owner.
 #![deny(unsafe_code)]
 mod budget;
-mod control;
 mod early;
 mod options;
 mod output;
@@ -147,12 +146,9 @@ fn execute() -> Result<u8, Cause> {
             {
                 Err(error) => Err(Box::new(error) as Cause),
                 Ok(runtime) => runtime.block_on(async {
-                    use gnunet_resolver_broker::{Family, FamilyProfile};
                     use gnunet_service_runtime::clock::RuntimeClock;
                     let source: Arc<dyn RuntimeClock> = Arc::new(clock.clone());
-                    let native = gnunet_resolver_broker::native_profile()?;
-                    let family =
-                        FamilyProfile::new(native.encode(Family::V4), native.encode(Family::V6))?;
+                    let family = gnunet_resolver_broker::native_profile()?;
                     let live =
                         gnunet_client_host::LiveConfiguration::new(configuration.duplicate()?);
                     let (mut context, resolver) = gnunet_resolver_broker::broker::<16, 64>(

@@ -1,6 +1,6 @@
 //! Finite policies and observations that distinguish IPC from REGEX processing.
 use crate::{Epoch, Error, Job, WriteId, ipc::SearchResult};
-use gnunet_service_runtime::framing::{Accounting, Budget, Limits as FrameLimits};
+use gnunet_service_runtime::framing::Limits as FrameLimits;
 use gnunet_types::Error as ProtocolError;
 use gnunet_wire::official::{MAX_MESSAGE_SIZE, regex::RESULT_PREFIX};
 use std::{io, time::Duration};
@@ -93,16 +93,7 @@ impl Default for Limits {
 }
 impl Limits {
     pub(crate) fn framing(self) -> FrameLimits {
-        FrameLimits {
-            frame_bytes: self.frame_bytes,
-            ordinary: Budget {
-                frames: 1,
-                bytes: self.frame_bytes,
-            },
-            reserved: Budget::default(),
-            accounting: Accounting::Retained,
-            io_slice_bytes: self.io_slice_bytes,
-        }
+        FrameLimits::single_frame(self.frame_bytes, self.io_slice_bytes)
     }
     pub(crate) fn validate(self) -> Result<(), ProtocolError> {
         self.framing().validate()?;

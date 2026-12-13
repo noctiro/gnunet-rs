@@ -3,7 +3,7 @@ use super::{Preparation, Selected};
 use crate::{
     logging::Logger,
     program::{Environment, PreparationIo},
-    reporting::Reporter,
+    reporting::{Reported, Reporter},
     shared_clock::SharedClock,
 };
 use gnunet_config::Configuration;
@@ -11,11 +11,12 @@ use gnunet_service_runtime::{BoundListeners, credentials::UnixAccess};
 use gnunet_service_startup::{StopSignals, StopSubscription};
 use std::{
     error::Error,
-    fmt,
     future::Future,
     io::{self, Write},
     process::ExitCode,
 };
+mod guard;
+pub use guard::{Grace, check_stop, stop_requested};
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -89,28 +90,8 @@ impl Readiness<'_> {
     }
 }
 
-#[derive(Debug)]
-struct Reported(Failure);
-impl fmt::Display for Reported {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(out)
-    }
-}
-impl Error for Reported {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(self.0.as_ref())
-    }
-}
 fn finish<A: Application>(result: Result<(), Failure>, reports: &Reporter) -> Result<(), Failure> {
-    if let Err(error) = &result {
-        reports.message(
-            crate::policy::Level::ERROR,
-            "service.failure",
-            format_args!("{}: {error}", A::BINARY),
-        );
-    }
-    super::retain_diagnostic(result, reports.take_error())
-        .map_err(|error| Box::new(Reported(error)) as Failure)
+    reports.finish_service("service.failure", A::BINARY, result)
 }
 
 /// Enter a normal service process, including configured native detachment.

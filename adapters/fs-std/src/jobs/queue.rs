@@ -5,7 +5,10 @@
 //! Permit. Removing a running entry is refused and never claims physical cancel.
 
 use crate::FileIdentity;
-use gnunet_types::{AbsoluteTime, Error};
+use gnunet_types::{
+    AbsoluteTime, Error,
+    slot_heap::{Cell, Heap},
+};
 use std::{
     collections::{HashMap, VecDeque},
     sync::atomic::{AtomicU64, Ordering},
@@ -16,7 +19,7 @@ static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug)]
 enum State {
-    Queued(usize),
+    Queued(Due),
     Parked,
     Running(u64),
     Vacant(Option<usize>),
@@ -26,6 +29,15 @@ struct Slot {
     key: Key,
     graph: Option<FileIdentity>,
     state: State,
+    rank: Cell,
+}
+impl Slot {
+    fn due(&self) -> Option<Due> {
+        match self.state {
+            State::Queued(due) => Some(due),
+            _ => None,
+        }
+    }
 }
 #[derive(Debug)]
 struct Lane {
@@ -33,16 +45,10 @@ struct Lane {
     owner: usize,
     waiting: VecDeque<usize>,
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct Due {
-    slot: usize,
     at: AbsoluteTime,
     order: u64,
-}
-impl Due {
-    fn before(self, other: Self) -> bool {
-        (self.at, self.order) < (other.at, other.order)
-    }
 }
 
 /// One runtime admission. Only the queue that issued it may settle this exact
@@ -52,7 +58,7 @@ impl Due {
 pub(crate) struct Permit {
     owner: u64,
     serial: u64,
-    key: Key,
+    slot: usize,
 }
 pub(super) struct Admission<'a> {
     queue: &'a mut Queue,
@@ -66,30 +72,27 @@ impl Admission<'_> {
     }
 
     pub(super) fn start(self) -> Permit {
-        let key = self.key();
         let queue = self.queue;
-        let due = queue.remove_due(0);
-        debug_assert_eq!(due.slot, self.slot);
         if let Some(graph) = queue.slots[self.slot].graph {
             queue.lanes.entry(graph).or_insert_with(|| Lane {
                 owner: self.slot,
                 waiting: VecDeque::new(),
             });
         }
-        queue.slots[self.slot].state = State::Running(self.serial);
+        queue.set_state(self.slot, State::Running(self.serial));
         queue.running += 1;
         queue.next_serial = self.serial;
         queue.last_now = Some(self.now);
         Permit {
             owner: queue.owner,
             serial: self.serial,
-            key,
+            slot: self.slot,
         }
     }
 }
 
 enum RemoveFrom {
-    Due(usize),
+    Due(Due),
     Parked,
 }
 pub(super) struct Removal<'a> {
@@ -101,16 +104,16 @@ impl Removal<'_> {
     pub(super) fn commit(self) {
         let queue = self.queue;
         let graph = queue.slots[self.slot].graph;
+        queue.unregister(self.slot);
         match self.from {
-            RemoveFrom::Due(position) => {
-                let due = queue.remove_due(position);
+            RemoveFrom::Due(due) => {
                 if let Some(graph) = graph
                     && let Some(lane) = queue.lanes.get_mut(&graph)
                     && lane.owner == self.slot
                 {
                     if let Some(next) = lane.waiting.pop_front() {
                         lane.owner = next;
-                        queue.push_due(Due { slot: next, ..due });
+                        queue.set_state(next, State::Queued(due));
                     } else {
                         queue.lanes.remove(&graph);
                     }
@@ -124,7 +127,6 @@ impl Removal<'_> {
                 }
             }
         }
-        queue.unregister(self.slot);
     }
 }
 
@@ -145,7 +147,7 @@ pub(crate) struct Queue {
     keys: HashMap<Key, usize>,
     slots: Vec<Slot>,
     free: Option<usize>,
-    heap: Vec<Due>,
+    heap: Heap,
     lanes: HashMap<FileIdentity, Lane>,
     running: usize,
     next_order: u64,
@@ -164,12 +166,12 @@ impl Queue {
             .map_err(|_| Error::Overflow)?;
         Ok(Self {
             owner,
-            max_jobs,
+            max_jobs: max_jobs.min(u32::MAX as usize),
             max_running,
             keys: HashMap::new(),
             slots: Vec::new(),
             free: None,
-            heap: Vec::new(),
+            heap: Heap::default(),
             lanes: HashMap::new(),
             running: 0,
             next_order: 0,
@@ -194,10 +196,6 @@ impl Queue {
         }
         let order = self.next_order.checked_add(1).ok_or(Error::Overflow)?;
         self.keys.try_reserve(1).map_err(|_| Error::Capacity)?;
-        // Every registered job can return to the heap without allocating.
-        self.heap
-            .try_reserve(self.keys.len() + 1 - self.heap.len())
-            .map_err(|_| Error::Capacity)?;
         if self.free.is_none() {
             self.slots.try_reserve(1).map_err(|_| Error::Capacity)?;
         }
@@ -217,11 +215,12 @@ impl Queue {
                 key,
                 graph,
                 state: State::Vacant(None),
+                rank: Cell::EMPTY,
             });
             index
         };
         self.keys.insert(key, slot);
-        self.push_due(Due { slot, at, order });
+        self.set_state(slot, State::Queued(Due { at, order }));
         self.next_order = order;
         Ok(())
     }
@@ -234,16 +233,16 @@ impl Queue {
             return Err(Error::TimeUncertain);
         }
         while self.running < self.max_running
-            && let Some(due) = self.heap.first().copied().filter(|due| due.at <= now)
+            && let Some((slot, at)) = self.first_due()
+            && at <= now
         {
             let serial = self.next_serial.checked_add(1).ok_or(Error::Overflow)?;
-            if let Some(graph) = self.slots[due.slot].graph {
+            if let Some(graph) = self.slots[slot].graph {
                 match self.lanes.get_mut(&graph) {
-                    Some(lane) if lane.owner != due.slot => {
+                    Some(lane) if lane.owner != slot => {
                         lane.waiting.try_reserve(1).map_err(|_| Error::Capacity)?;
-                        lane.waiting.push_back(due.slot);
-                        self.remove_due(0);
-                        self.slots[due.slot].state = State::Parked;
+                        lane.waiting.push_back(slot);
+                        self.set_state(slot, State::Parked);
                         self.last_now = Some(now);
                         continue;
                     }
@@ -253,7 +252,7 @@ impl Queue {
             }
             return Ok(Some(Admission {
                 queue: self,
-                slot: due.slot,
+                slot,
                 serial,
                 now,
             }));
@@ -269,7 +268,7 @@ impl Queue {
         if self.running >= self.max_running {
             None
         } else {
-            self.heap.first().map(|due| due.at)
+            self.first_due().map(|(_, at)| at)
         }
     }
 
@@ -279,20 +278,20 @@ impl Queue {
     pub(super) fn finish(&mut self, permit: &Permit, resume: Option<Resume>) -> Result<(), Error> {
         let slot = self.running_slot(permit)?;
         let mut order = self.next_order;
-        let mut due = |slot, at| -> Result<Due, Error> {
+        let mut due = |at| -> Result<Due, Error> {
             order = order.checked_add(1).ok_or(Error::Overflow)?;
-            Ok(Due { slot, at, order })
+            Ok(Due { at, order })
         };
         let graph = self.slots[slot].graph;
         let plan = (|| {
             let Some(resume) = resume else {
                 return Ok((None, None));
             };
-            let repeat = resume.repeat_at.map(|at| due(slot, at)).transpose()?;
+            let repeat = resume.repeat_at.map(&mut due).transpose()?;
             let wake = graph
                 .and_then(|graph| self.lanes.get(&graph))
                 .and_then(|lane| lane.waiting.front().copied())
-                .map(|next| due(next, resume.now))
+                .map(|next| due(resume.now).map(|wake| (next, wake)))
                 .transpose()?;
             Ok((repeat, wake))
         })();
@@ -309,17 +308,17 @@ impl Queue {
             }
         };
         if let Some(repeat) = repeat {
-            self.push_due(repeat);
+            self.set_state(slot, State::Queued(repeat));
         } else {
             self.unregister(slot);
         }
-        if let Some(wake) = wake {
+        if let Some((next, wake)) = wake {
             if let Some(lane) = graph.and_then(|graph| self.lanes.get_mut(&graph)) {
                 let promoted = lane.waiting.pop_front();
-                debug_assert_eq!(promoted, Some(wake.slot));
-                lane.owner = wake.slot;
+                debug_assert_eq!(promoted, Some(next));
+                lane.owner = next;
             }
-            self.push_due(wake);
+            self.set_state(next, State::Queued(wake));
         } else {
             self.retire_lane(graph);
         }
@@ -334,7 +333,7 @@ impl Queue {
         };
         let from = match self.slots[slot].state {
             State::Running(_) => return Err(Error::WouldBlock),
-            State::Queued(position) => RemoveFrom::Due(position),
+            State::Queued(due) => RemoveFrom::Due(due),
             State::Parked => RemoveFrom::Parked,
             State::Vacant(_) => return Err(Error::Stale),
         };
@@ -349,15 +348,14 @@ impl Queue {
         if permit.owner != self.owner {
             return Err(Error::StaleGeneration);
         }
-        let slot = *self.keys.get(&permit.key).ok_or(Error::StaleGeneration)?;
-        match self.slots[slot].state {
-            State::Running(serial) if serial == permit.serial => Ok(slot),
+        match self.slots[permit.slot].state {
+            State::Running(serial) if serial == permit.serial => Ok(permit.slot),
             _ => Err(Error::StaleGeneration),
         }
     }
     fn unregister(&mut self, slot: usize) {
         self.keys.remove(&self.slots[slot].key);
-        self.slots[slot].state = State::Vacant(self.free);
+        self.set_state(slot, State::Vacant(self.free));
         self.free = Some(slot);
     }
     fn retire_lane(&mut self, graph: Option<FileIdentity>) {
@@ -367,73 +365,30 @@ impl Queue {
             }
         }
     }
-    fn push_due(&mut self, due: Due) {
-        let position = self.heap.len();
-        self.slots[due.slot].state = State::Queued(position);
-        self.heap.push(due);
-        self.sift_up(position);
+    fn first_due(&self) -> Option<(usize, AbsoluteTime)> {
+        let slot = self.heap.first(&self.slots, |row| &row.rank)?;
+        Some((slot, self.slots[slot].due()?.at))
     }
-    fn swap_due(&mut self, left: usize, right: usize) {
-        self.heap.swap(left, right);
-        self.slots[self.heap[left].slot].state = State::Queued(left);
-        self.slots[self.heap[right].slot].state = State::Queued(right);
-    }
-    fn sift_up(&mut self, mut position: usize) {
-        while position > 0 {
-            let parent = (position - 1) / 2;
-            if !self.heap[position].before(self.heap[parent]) {
-                break;
-            }
-            self.swap_due(position, parent);
-            position = parent;
-        }
-    }
-    fn sift_down(&mut self, mut position: usize) {
-        loop {
-            let Some(left) = position
-                .checked_mul(2)
-                .and_then(|value| value.checked_add(1))
-            else {
-                return;
-            };
-            if left >= self.heap.len() {
-                return;
-            }
-            let right = left + 1;
-            let child = if right < self.heap.len() && self.heap[right].before(self.heap[left]) {
-                right
-            } else {
-                left
-            };
-            if !self.heap[child].before(self.heap[position]) {
-                return;
-            }
-            self.swap_due(position, child);
-            position = child;
-        }
-    }
-    fn remove_due(&mut self, position: usize) -> Due {
-        let removed = self.heap.swap_remove(position);
-        if position < self.heap.len() {
-            self.slots[self.heap[position].slot].state = State::Queued(position);
-            if position > 0 && self.heap[position].before(self.heap[(position - 1) / 2]) {
-                self.sift_up(position);
-            } else {
-                self.sift_down(position);
-            }
-        }
-        removed
+    fn set_state(&mut self, slot: usize, state: State) {
+        self.slots[slot].state = state;
+        self.heap.update(
+            &mut self.slots,
+            slot,
+            |row| &mut row.rank,
+            |row, _| row.due(),
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn take(queue: &mut Queue, now: u64) -> Result<Permit, Error> {
-        queue
+    fn take(queue: &mut Queue, now: u64, expected: Key) -> Result<Permit, Error> {
+        let admission = queue
             .select(AbsoluteTime::from_micros(now))?
-            .map(Admission::start)
-            .ok_or(Error::NotReady)
+            .ok_or(Error::NotReady)?;
+        assert_eq!(admission.key(), expected);
+        Ok(admission.start())
     }
     fn repeat(now: u64) -> Option<Resume> {
         let at = AbsoluteTime::from_micros(now);
@@ -447,6 +402,24 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn reusing_a_non_root_job_preserves_other_ranks_and_fifo() -> Result<(), Error> {
+        let mut queue = Queue::new(usize::MAX, 1)?;
+        for (key, at) in [(1, 8), (2, 2), (3, 4), (4, 2), (5, 6)] {
+            queue.insert(key, AbsoluteTime::from_micros(at), None)?;
+        }
+        remove(&mut queue, 1)?;
+        queue.insert(6, AbsoluteTime::from_micros(2), None)?;
+        assert!(queue.prepare_remove(4)?.is_some());
+        for (key, at) in [(2, 2), (4, 2), (6, 2), (3, 4), (5, 6)] {
+            assert_eq!(queue.next_due(), Some(AbsoluteTime::from_micros(at)));
+            let permit = take(&mut queue, at, key)?;
+            queue.finish(&permit, None)?;
+        }
+        assert_eq!(queue.next_due(), None);
+        Ok(())
+    }
+
+    #[test]
     fn due_fifo_concurrency_and_requeue_share_one_bounded_heap() -> Result<(), Error> {
         let mut queue = Queue::new(3, 2)?;
         queue.insert(1, AbsoluteTime::from_micros(10), None)?;
@@ -454,19 +427,15 @@ mod tests {
         queue.insert(3, AbsoluteTime::from_micros(5), None)?;
         assert_eq!(queue.next_due(), Some(AbsoluteTime::from_micros(5)));
         assert!(queue.select(AbsoluteTime::from_micros(4))?.is_none());
-        let first = take(&mut queue, 5)?;
-        assert_eq!(first.key, 3);
-        let second = take(&mut queue, 10)?;
-        assert_eq!(second.key, 1);
+        let first = take(&mut queue, 5, 3)?;
+        let second = take(&mut queue, 10, 1)?;
         assert!(queue.select(AbsoluteTime::from_micros(10))?.is_none());
         assert_eq!(queue.next_due(), None);
         assert_eq!(remove(&mut queue, 1), Err(Error::WouldBlock));
         queue.finish(&first, repeat(10))?;
-        let third = take(&mut queue, 10)?;
-        assert_eq!(third.key, 2);
+        let third = take(&mut queue, 10, 2)?;
         queue.finish(&second, None)?;
-        let fourth = take(&mut queue, 10)?;
-        assert_eq!(fourth.key, 3);
+        let fourth = take(&mut queue, 10, 3)?;
         queue.finish(&third, None)?;
         queue.finish(&fourth, None)?;
         assert!(queue.keys.is_empty() && queue.heap.is_empty());
@@ -479,18 +448,27 @@ mod tests {
         let mut b = Queue::new(1, 1)?;
         a.insert(1, AbsoluteTime::from_micros(1), None)?;
         b.insert(1, AbsoluteTime::from_micros(1), None)?;
-        let original = take(&mut a, 1)?;
-        let foreign = take(&mut b, 1)?;
+        let original = take(&mut a, 1, 1)?;
+        let foreign = take(&mut b, 1, 1)?;
         assert_eq!(b.finish(&original, None), Err(Error::StaleGeneration));
         assert_eq!(b.running, 1);
         a.finish(&original, None)?;
         a.insert(1, AbsoluteTime::from_micros(1), None)?;
-        let newer = take(&mut a, 1)?;
+        let newer = take(&mut a, 1, 1)?;
         assert_eq!(a.finish(&original, None), Err(Error::StaleGeneration));
         assert_eq!(a.running, 1);
         a.finish(&newer, None)?;
         b.finish(&foreign, None)?;
         assert_eq!(a.finish(&newer, None), Err(Error::StaleGeneration));
+        a.insert(2, AbsoluteTime::from_micros(1), None)?;
+        let replacement = take(&mut a, 1, 2)?;
+        assert_eq!(a.finish(&newer, None), Err(Error::StaleGeneration));
+        let mut empty = Queue::new(1, 1)?;
+        assert_eq!(
+            empty.finish(&replacement, None),
+            Err(Error::StaleGeneration)
+        );
+        a.finish(&replacement, None)?;
         Ok(())
     }
     #[test]
@@ -520,8 +498,7 @@ mod tests {
         assert_eq!(queue.last_now, None);
         assert_eq!(queue.heap.len(), 2);
         queue.next_serial = 0;
-        let running = take(&mut queue, 5)?;
-        assert_eq!(running.key, 3);
+        let running = take(&mut queue, 5, 3)?;
         assert!(matches!(
             queue.select(AbsoluteTime::from_micros(4)),
             Err(Error::TimeUncertain)
@@ -531,8 +508,7 @@ mod tests {
         assert_eq!(queue.finish(&running, repeat(5)), Err(Error::Overflow));
         assert_eq!(queue.running, 0);
         assert_eq!(queue.finish(&running, None), Err(Error::StaleGeneration));
-        let last = take(&mut queue, 6)?;
-        assert_eq!(last.key, 2);
+        let last = take(&mut queue, 6, 2)?;
         queue.finish(&last, None)?;
         assert_eq!(queue.next_due(), None);
         assert!(queue.select(AbsoluteTime::from_micros(10))?.is_none());
@@ -556,10 +532,10 @@ mod tests {
         assert_eq!(queue.running, 0);
         assert!(queue.lanes.is_empty());
 
-        let owner = take(&mut queue, 1)?;
-        assert_eq!((owner.key, owner.serial), (1, 1));
-        let independent = take(&mut queue, 1)?;
-        assert_eq!((independent.key, independent.serial), (4, 2));
+        let owner = take(&mut queue, 1, 1)?;
+        assert_eq!(owner.serial, 1);
+        let independent = take(&mut queue, 1, 4)?;
+        assert_eq!(independent.serial, 2);
         queue.finish(
             &owner,
             Some(Resume {
@@ -568,10 +544,13 @@ mod tests {
             }),
         )?;
         assert_eq!(queue.select(now)?.ok_or(Error::NotReady)?.key(), 2);
+        queue.insert(5, now, None)?;
         remove(&mut queue, 2)?;
-        let successor = take(&mut queue, 1)?;
-        assert_eq!((successor.key, successor.serial), (3, 3));
+        let successor = take(&mut queue, 1, 3)?;
+        assert_eq!(successor.serial, 3);
         queue.finish(&successor, None)?;
+        let later = take(&mut queue, 1, 5)?;
+        queue.finish(&later, None)?;
         queue.finish(&independent, None)?;
         assert!(queue.keys.is_empty() && queue.lanes.is_empty());
         Ok(())

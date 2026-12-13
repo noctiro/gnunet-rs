@@ -1,6 +1,6 @@
 //! Official RPS options and separate bounded native/core resources.
 use crate::Cause;
-use gnunet_config::Configuration;
+use gnunet_config::{Configuration, usize_or};
 use gnunet_rps::{Config, Limits};
 use gnunet_rps_host::server;
 use gnunet_service_runtime::{
@@ -11,16 +11,10 @@ use gnunet_service_runtime::{
 use std::time::Duration;
 
 fn number(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Cause> {
-    Ok(c.get_optional_number(b"rps-rust", key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(c.get_optional_number(b"rps-rust", key)?, default)?)
 }
 fn size(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Cause> {
-    Ok(c.get_optional_size(b"rps-rust", key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(c.get_optional_size(b"rps-rust", key)?, default)?)
 }
 fn time(c: &Configuration, section: &[u8], key: &[u8], default: u64) -> Result<u64, Cause> {
     let value = c.get_optional_time(section, key)?.unwrap_or(default);
@@ -51,11 +45,7 @@ pub(super) struct Settings {
 }
 impl Settings {
     pub fn read(c: &Configuration) -> Result<Self, Cause> {
-        let minimum = c
-            .get_optional_number(b"rps", b"MINSIZE")?
-            .map(usize::try_from)
-            .transpose()?
-            .unwrap_or(10);
+        let minimum = usize_or(c.get_optional_number(b"rps", b"MINSIZE")?, 10)?;
         let d = Limits::default();
         let limits = Limits {
             groups: number(c, b"MAX_GROUPS", d.groups)?,

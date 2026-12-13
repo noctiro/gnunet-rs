@@ -3,6 +3,8 @@ use super::{
     association::{Link, MAX_PATH_BYTES},
     model::{Counts, Event, Manifest, ModelError, Observation, Phase, Query},
 };
+use crate::record::Reader;
+pub(super) use crate::record::copy;
 use crate::{
     FileIdentity, durable::store::ManifestBinding, ipc, keyword_list::OwnedKeywords, search,
 };
@@ -13,6 +15,7 @@ use std::path::PathBuf;
 
 /// Independent hard local record-body cap, separate from Store policy.
 pub const MAX_EVENT_BYTES: usize = 8 * 1024 * 1024;
+type Writer = crate::record::Writer<MAX_EVENT_BYTES>;
 /// Hard original query input cap, independent of the recorded caller limits.
 pub(super) const MAX_QUERY_BYTES: usize = 16_384;
 /// Leave room for term headers when an equivalent URI used one-byte separators.
@@ -117,11 +120,11 @@ pub fn encode_event(event: &Event<'_>) -> Result<(u16, Vec<u8>), ModelError> {
         }),
         Event::Observation(observation) => {
             let observation = observation_parts(*observation)?;
-            let mut writer = Writer(Vec::new());
+            let mut writer = Writer::new();
             for part in observation.parts() {
                 writer.raw(part)?;
             }
-            Ok((observation.kind(), writer.0))
+            Ok((observation.kind(), writer.finish()))
         }
         Event::Phase { phase, counts } => encode_body(PHASE, |writer| {
             writer.u8(phase_tag(*phase))?;
@@ -140,11 +143,13 @@ pub fn encode_event(event: &Event<'_>) -> Result<(u16, Vec<u8>), ModelError> {
             writer.raw(link.physical.as_bytes())?;
             writer.raw(&link.manifest.task_id)?;
             writer.raw(&link.manifest.digest)?;
-            writer.blob(&os_bytes::encode(link.path.as_os_str()), MAX_PATH_BYTES)
+            writer
+                .blob(&os_bytes::encode(link.path.as_os_str()), MAX_PATH_BYTES)
+                .map_err(ModelError::from)
         }),
         Event::Unlink { result, child } => encode_body(UNLINK, |writer| {
             writer.raw(result)?;
-            writer.raw(child)
+            writer.raw(child).map_err(ModelError::from)
         }),
     }
 }
@@ -153,17 +158,17 @@ fn encode_body(
     kind: u16,
     write: impl FnOnce(&mut Writer) -> Result<(), ModelError>,
 ) -> Result<(u16, Vec<u8>), ModelError> {
-    let mut writer = Writer(Vec::new());
+    let mut writer = Writer::new();
     writer.u16(VERSION)?;
     write(&mut writer)?;
-    Ok((kind, writer.0))
+    Ok((kind, writer.finish()))
 }
 /// Decode one exact bounded record. Observations borrow raw encrypted bodies.
 pub fn decode_event(kind: u16, bytes: &[u8]) -> Result<Event<'_>, ModelError> {
     if bytes.len() > MAX_EVENT_BYTES {
         return Err(ModelError::Limit);
     }
-    let mut reader = Reader(bytes);
+    let mut reader = Reader::new(bytes);
     if reader.u16()? != VERSION {
         return Err(ModelError::Version);
     }
@@ -248,9 +253,7 @@ pub fn decode_event(kind: u16, bytes: &[u8]) -> Result<Event<'_>, ModelError> {
         },
         _ => return Err(ModelError::Version),
     };
-    if !reader.0.is_empty() {
-        return Err(ModelError::Format);
-    }
+    reader.finish()?;
     Ok(event)
 }
 /// Borrow one original observation record. This does not authenticate its bytes.
@@ -291,7 +294,9 @@ fn put_options(writer: &mut Writer, options: search::Options) -> Result<(), Mode
         ipc::SeenReplay::Continued => 1,
     })?;
     writer.usize(options.native.frame_bytes)?;
-    writer.usize(options.native.io_slice_bytes)
+    writer
+        .usize(options.native.io_slice_bytes)
+        .map_err(ModelError::from)
 }
 fn get_options(reader: &mut Reader<'_>) -> Result<search::Options, ModelError> {
     let anonymity = reader.u32()?;
@@ -374,95 +379,13 @@ fn get_phase(tag: u8) -> Result<Phase, ModelError> {
         _ => Err(ModelError::Format),
     }
 }
-pub(super) fn copy(bytes: &[u8]) -> Result<Vec<u8>, ModelError> {
-    let mut output = Vec::new();
-    output
-        .try_reserve_exact(bytes.len())
-        .map_err(|_| ModelError::Limit)?;
-    output.extend_from_slice(bytes);
-    Ok(output)
-}
-struct Writer(Vec<u8>);
-impl Writer {
-    fn raw(&mut self, bytes: &[u8]) -> Result<(), ModelError> {
-        if self
-            .0
-            .len()
-            .checked_add(bytes.len())
-            .is_none_or(|n| n > MAX_EVENT_BYTES)
-        {
-            return Err(ModelError::Limit);
+
+impl From<crate::record::Error> for ModelError {
+    fn from(error: crate::record::Error) -> Self {
+        match error {
+            crate::record::Error::Format => Self::Format,
+            crate::record::Error::Limit => Self::Limit,
         }
-        self.0
-            .try_reserve(bytes.len())
-            .map_err(|_| ModelError::Limit)?;
-        self.0.extend_from_slice(bytes);
-        Ok(())
-    }
-    fn blob(&mut self, bytes: &[u8], cap: usize) -> Result<(), ModelError> {
-        if bytes.len() > cap {
-            return Err(ModelError::Limit);
-        }
-        self.u32(u32::try_from(bytes.len()).map_err(|_| ModelError::Limit)?)?;
-        self.raw(bytes)
-    }
-    fn u8(&mut self, value: u8) -> Result<(), ModelError> {
-        self.raw(&[value])
-    }
-    fn u16(&mut self, value: u16) -> Result<(), ModelError> {
-        self.raw(&value.to_be_bytes())
-    }
-    fn u32(&mut self, value: u32) -> Result<(), ModelError> {
-        self.raw(&value.to_be_bytes())
-    }
-    fn u64(&mut self, value: u64) -> Result<(), ModelError> {
-        self.raw(&value.to_be_bytes())
-    }
-    fn usize(&mut self, value: usize) -> Result<(), ModelError> {
-        self.u64(u64::try_from(value).map_err(|_| ModelError::Limit)?)
-    }
-}
-struct Reader<'a>(&'a [u8]);
-impl<'a> Reader<'a> {
-    fn raw(&mut self, n: usize) -> Result<&'a [u8], ModelError> {
-        let (head, tail) = self.0.split_at_checked(n).ok_or(ModelError::Format)?;
-        self.0 = tail;
-        Ok(head)
-    }
-    fn array_ref<const N: usize>(&mut self) -> Result<&'a [u8; N], ModelError> {
-        self.raw(N)?.try_into().map_err(|_| ModelError::Format)
-    }
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], ModelError> {
-        self.raw(N)?.try_into().map_err(|_| ModelError::Format)
-    }
-    fn u8(&mut self) -> Result<u8, ModelError> {
-        Ok(self.array::<1>()?[0])
-    }
-    fn u16(&mut self) -> Result<u16, ModelError> {
-        Ok(u16::from_be_bytes(self.array()?))
-    }
-    fn u32(&mut self) -> Result<u32, ModelError> {
-        Ok(u32::from_be_bytes(self.array()?))
-    }
-    fn u64(&mut self) -> Result<u64, ModelError> {
-        Ok(u64::from_be_bytes(self.array()?))
-    }
-    fn usize(&mut self) -> Result<usize, ModelError> {
-        usize::try_from(self.u64()?).map_err(|_| ModelError::Limit)
-    }
-    fn boolean(&mut self) -> Result<bool, ModelError> {
-        match self.u8()? {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(ModelError::Format),
-        }
-    }
-    fn blob(&mut self, cap: usize) -> Result<&'a [u8], ModelError> {
-        let n = usize::try_from(self.u32()?).map_err(|_| ModelError::Limit)?;
-        if n > cap {
-            return Err(ModelError::Limit);
-        }
-        self.raw(n)
     }
 }
 

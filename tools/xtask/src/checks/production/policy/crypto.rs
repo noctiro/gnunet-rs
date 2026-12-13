@@ -48,7 +48,7 @@ pub(super) const BOUNDARIES: &[ProductionBoundary] = &[
         &["crypto-bigint", "aes", "ctr", "salsa20", "poly1305"],
     )
     .with_features("pow"),
-    crypto("gnunet-abd", ZONE),
+    ProductionBoundary::inactive("gnunet-abd", TargetScope::Combined).with_features(""),
     crypto("gnunet-abd", ZONE).with_features("alloc"),
     crypto("gnunet-identity", ZONE),
     crypto("gnunet-conversation", ZONE).with_features("alloc"),

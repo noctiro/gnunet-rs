@@ -23,6 +23,17 @@ pub struct StopError {
     cause: Cause,
 }
 
+impl StopError {
+    /// Return the original platform error for callers that report the native
+    /// cause directly, without adding a subscription diagnostic prefix.
+    pub fn into_source(self) -> Box<dyn std::error::Error> {
+        match self.cause {
+            Cause::Parent(error) => Box::new(error),
+            Cause::Native(error) => Box::new(error),
+        }
+    }
+}
+
 /// Caller-polled stop observation. Wrappers may retain application cancellation
 /// state while delegating the original native subscription and error unchanged.
 /// A successful stop requests local cancellation; it grants no peer or process
@@ -93,5 +104,56 @@ impl StopSignals {
                 cause: Cause::Native(error),
             })
         })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+    use std::{io::Write, task::Waker};
+
+    #[test]
+    fn parent_stop_bytes_are_distinct_and_eof_only_retires_the_parent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let _entered = runtime.enter();
+        let (reader, mut writer) = io::pipe()?;
+        fcntl(&reader, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
+        let parent = ControlReceiver::from_owned(reader.into()).map_err(|failure| failure.error)?;
+        let mut signals = StopSignals::new(Some(parent))?;
+        writer.write_all(&[0xff, 2, 15])?;
+        drop(writer);
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(signals.poll_stop(&mut context).is_pending());
+        assert!(matches!(
+            signals.poll_stop(&mut context),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(matches!(
+            signals.poll_stop(&mut context),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(signals.poll_stop(&mut context).is_pending());
+        assert!(signals.parent.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn unwrapped_errors_preserve_the_native_os_code() {
+        for cause in [
+            Cause::Parent(io::Error::from_raw_os_error(libc::EBADF)),
+            Cause::Native(io::Error::from_raw_os_error(libc::EBADF)),
+        ] {
+            let error = StopError { cause }.into_source();
+            assert_eq!(
+                error
+                    .downcast_ref::<io::Error>()
+                    .and_then(io::Error::raw_os_error),
+                Some(libc::EBADF)
+            );
+        }
     }
 }

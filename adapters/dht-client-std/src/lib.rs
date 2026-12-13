@@ -10,12 +10,9 @@ pub use gnunet_client_host::ConnectError as Error;
 pub use gnunet_client_host::EndpointSource;
 /// Explicit live CLIENT configuration; replacement does not start or reconnect IO.
 pub use gnunet_client_host::LiveConfiguration;
+use gnunet_client_host::channel::{Channel, ConnectionStep};
 /// Caller-owned clock, timer and lookup ports; no Resolver broker is imported.
 pub use gnunet_client_host::resolution;
-use gnunet_client_host::{
-    ConnectionAttempt, Endpoint,
-    resolution::{PortError, ResolutionTimer},
-};
 use gnunet_dht_client::Client as Core;
 pub use gnunet_dht_client::{
     Action, Attempt, AttemptId, Cancel, Completion, Epoch, Event, Get, GetId, HelloId, Ignored,
@@ -25,22 +22,27 @@ pub use gnunet_dht_client::{
 pub use gnunet_hello::{Limits as HelloOfferLimits, SignatureCoverage};
 /// Canonical process clock traits.
 pub use gnunet_service_runtime::clock;
-use gnunet_service_runtime::{
-    clock::{ClockSubscription, RuntimeClock},
-    framing::{Accounting, Budget, Class, Framed, Limits as FrameLimits, OwnedFrame, ReadStep},
+use gnunet_service_runtime::framing::{
+    Accounting, Budget, Class, Limits as FrameLimits, OwnedFrame, ReadStep, ReceiveLayout,
+    ReceiveStorage,
 };
 use gnunet_types::{Error as ProtocolError, Rejected};
+use gnunet_wire::official::message_type;
 use std::{
-    future::{Future, poll_fn},
+    future::poll_fn,
     io,
-    pin::Pin,
-    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::time::{Instant, Sleep};
-mod physical;
-use physical::{ConnectionStep, Physical};
+use tokio::time::Instant;
+
+const RECEIVE_STORAGE: ReceiveStorage = ReceiveStorage::TransferSelected(&[
+    ReceiveLayout::exact(message_type::DHT_CLIENT_RESULT),
+    ReceiveLayout::large(message_type::DHT_MONITOR_GET_RESP, 0),
+    ReceiveLayout::large(message_type::DHT_MONITOR_PUT, 0),
+    ReceiveLayout::large(message_type::DHT_CLIENT_HELLO_URL, 0),
+]);
+
 /// Parser limits used by [`Client::offer_hello`].
 #[cfg(feature = "hello-offer")]
 pub const DEFAULT_HELLO_OFFER_LIMITS: HelloOfferLimits = HelloOfferLimits {
@@ -155,10 +157,9 @@ pub enum Progress<'a> {
 }
 /// Movable caller-driven native DHT owner. Instances outlive all logical tokens.
 pub struct Client<'a> {
-    physical: Physical<'a>,
+    channel: Channel<Attempt<'a>>,
     core: Core<'a>,
     read_first: bool,
-    closed: bool,
 }
 impl<'a> Client<'a> {
     /// Reserve bounded protocol metadata and a canonical clock subscription
@@ -170,12 +171,11 @@ impl<'a> Client<'a> {
     ) -> Result<Self, Error> {
         let framing = limits.framing()?;
         let core = Core::new(instance, limits.protocol)?;
-        let physical = Physical::new(source, framing)?;
+        let channel = Channel::new(source, framing)?;
         Ok(Self {
-            physical,
+            channel,
             core,
             read_first: false,
-            closed: false,
         })
     }
     /// Admit an original logical GET, including while a socket is unavailable.
@@ -269,9 +269,10 @@ impl<'a> Client<'a> {
     }
     fn retire_failed(&mut self, cause: LossCause) -> Result<Progress<'a>, Error> {
         let epoch = self.core.epoch().ok_or(ProtocolError::NotReady)?;
-        self.physical.stop();
+        self.channel.detach();
         self.core.lost(epoch)?;
-        self.physical.schedule();
+        self.channel.schedule_retry()?;
+        self.channel.reserve_retry_timer();
         Ok(Progress::Lost {
             epoch,
             cause,
@@ -287,7 +288,7 @@ impl<'a> Client<'a> {
     /// Deliberate retirement adds no failure delay; an existing native failure
     /// retry keeps its original source-domain timer.
     pub fn reconnect(&mut self) -> Result<Progress<'a>, Error> {
-        if self.closed {
+        if self.channel.is_closed() {
             return Err(ProtocolError::Closed.into());
         }
         if self.core.epoch().is_none() {
@@ -305,11 +306,11 @@ impl<'a> Client<'a> {
     /// retirement neither increments failure backoff nor renews a pending retry:
     /// its original timer remains owned until it expires or the client closes.
     pub fn retire_io(&mut self) -> Result<Option<Progress<'a>>, Error> {
-        if self.closed {
+        if self.channel.is_closed() {
             return Err(ProtocolError::Closed.into());
         }
         let epoch = self.core.epoch();
-        self.physical.detach();
+        self.channel.detach_preserving_retry();
         if let Some(epoch) = epoch {
             self.core.lost(epoch)?;
             Ok(Some(Progress::Lost {
@@ -324,14 +325,12 @@ impl<'a> Client<'a> {
     /// Permanently retire original IO. Drain `drive` for outstanding one-shot
     /// notices before Closed when their terminal outcomes are needed.
     pub fn close(&mut self) -> Option<Progress<'a>> {
-        if self.closed {
+        if self.channel.is_closed() {
             return None;
         }
         let epoch = self.core.epoch();
-        self.physical.stop();
+        self.channel.close();
         self.core.close();
-        self.physical.subscription = None;
-        self.closed = true;
         epoch.map(|epoch| Progress::Lost {
             epoch,
             cause: LossCause::Closed,
@@ -341,17 +340,10 @@ impl<'a> Client<'a> {
     /// Explicit recovery of an original refused clock/timer/Resolver port. Closed
     /// clients cannot allocate another listener or revive a native connection.
     pub fn recover_ports(&mut self) -> Result<(), Error> {
-        if self.closed {
-            return Err(ProtocolError::Closed.into());
-        }
-        self.physical.recover_ports()
+        self.channel.recover_ports()
     }
     fn dispatch(&mut self, epoch: Epoch<'a>) -> Result<Progress<'a>, Error> {
-        let framed = self
-            .physical
-            .framed
-            .as_mut()
-            .ok_or(ProtocolError::NotReady)?;
+        let framed = self.channel.framing_mut().ok_or(ProtocolError::NotReady)?;
         let received = match framed
             .with_frame_input(|input| self.core.receive_input(epoch, input))
             .ok_or(ProtocolError::NotReady)?
@@ -366,7 +358,7 @@ impl<'a> Client<'a> {
         // failure streak only after a whole valid response addresses an
         // original live recipient; unrelated/canceled input grants no health.
         if !matches!(received.event(), Event::Ignored(_)) {
-            self.physical.backoff = 0;
+            self.channel.reset_backoff();
         }
         Ok(Progress::Inbound(received))
     }
@@ -374,11 +366,7 @@ impl<'a> Client<'a> {
         let Some(n) = self.core.next_size() else {
             return Ok(None);
         };
-        let framed = self
-            .physical
-            .framed
-            .as_mut()
-            .ok_or(ProtocolError::NotReady)?;
+        let framed = self.channel.framing_mut().ok_or(ProtocolError::NotReady)?;
         if !framed.capacity(n, Class::Ordinary) {
             return Ok(None);
         }
@@ -398,9 +386,8 @@ impl<'a> Client<'a> {
         epoch: Epoch<'a>,
     ) -> Poll<Result<Progress<'a>, Error>> {
         match self
-            .physical
-            .framed
-            .as_mut()
+            .channel
+            .framing_mut()
             .ok_or(ProtocolError::NotReady)?
             .poll_write(cx)
         {
@@ -431,9 +418,8 @@ impl<'a> Client<'a> {
         epoch: Epoch<'a>,
     ) -> Poll<Result<Progress<'a>, Error>> {
         match self
-            .physical
-            .framed
-            .as_mut()
+            .channel
+            .framing_mut()
             .ok_or(ProtocolError::NotReady)?
             .poll_read(cx)
         {
@@ -468,20 +454,20 @@ impl<'a> Client<'a> {
         if let Some(completion) = self.core.completion() {
             return Poll::Ready(Ok(Progress::Completed(completion)));
         }
-        if self.closed {
+        if self.channel.is_closed() {
             return Poll::Ready(Ok(Progress::Closed));
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Poll::Ready(Ok(Progress::WaitDeadline));
         }
-        match self.physical.clock(cx) {
+        match self.channel.poll_clock(cx) {
             // The caller's fixed native observation target remains live even
             // while the canonical clock is waiting for a consistent revision.
             Poll::Pending => {
                 return self
-                    .physical
+                    .channel
                     .poll_wait(cx, deadline)
-                    .map(|result| result.map(|()| Progress::WaitDeadline));
+                    .map_ok(|()| Progress::WaitDeadline);
             }
             Poll::Ready(result) => result?,
         }
@@ -490,20 +476,25 @@ impl<'a> Client<'a> {
         if deadline.is_some_and(|target| Instant::now() >= target) {
             return Poll::Ready(Ok(Progress::WaitDeadline));
         }
-        if self.physical.framed.is_none() {
-            match self.physical.poll_connect(cx) {
+        if self.channel.framing().is_none() {
+            match self
+                .channel
+                .poll_connect_with_receive_storage(cx, RECEIVE_STORAGE)
+            {
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Ready(Ok(ConnectionStep::Retry(error, retry_after))) => {
+                Poll::Ready(Ok(ConnectionStep::Retry { error, retry_after })) => {
+                    self.channel.reserve_retry_timer();
                     return Poll::Ready(Ok(Progress::ConnectRetry { error, retry_after }));
                 }
                 Poll::Ready(Ok(ConnectionStep::Unavailable(error))) => {
+                    self.channel.reserve_retry_timer();
                     return Poll::Ready(Ok(Progress::Unavailable(error)));
                 }
                 Poll::Ready(Ok(ConnectionStep::Attached)) => {
                     let epoch = match self.core.connect() {
                         Ok(epoch) => epoch,
                         Err(error) => {
-                            self.physical.stop();
+                            self.channel.detach();
                             return Poll::Ready(Err(error.into()));
                         }
                     };
@@ -511,7 +502,7 @@ impl<'a> Client<'a> {
                 }
                 Poll::Pending => {
                     return self
-                        .physical
+                        .channel
                         .poll_wait(cx, deadline)
                         .map_ok(|()| Progress::WaitDeadline);
                 }
@@ -520,10 +511,9 @@ impl<'a> Client<'a> {
         let epoch = self.core.epoch().ok_or(ProtocolError::NotReady)?;
         if receive
             && self
-                .physical
-                .framed
-                .as_ref()
-                .is_some_and(|f| f.frame().is_some())
+                .channel
+                .framing()
+                .is_some_and(|framed| framed.frame().is_some())
         {
             return Poll::Ready(self.dispatch(epoch));
         }
@@ -545,7 +535,7 @@ impl<'a> Client<'a> {
                 return Poll::Ready(event);
             }
         }
-        self.physical
+        self.channel
             .poll_wait(cx, deadline)
             .map_ok(|()| Progress::WaitDeadline)
     }
@@ -558,9 +548,7 @@ impl<'a> Client<'a> {
 
 impl Drop for Client<'_> {
     fn drop(&mut self) {
-        self.physical.stop();
-        self.core.close();
-        self.physical.subscription = None;
+        self.close();
     }
 }
 

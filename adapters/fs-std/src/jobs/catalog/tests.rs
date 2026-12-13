@@ -47,6 +47,94 @@ fn registration(path: &Path) -> Result<Registration, Error> {
 }
 
 #[test]
+fn registration_fits_the_exact_wal_and_retained_budgets() -> TestResult {
+    let temp = Temporary::new()?;
+    let mut binding = registration(&temp.0.join("task"))?;
+    binding.policy = Policy {
+        slice_us: 1,
+        quota: None,
+        repeat_delay_us: Some(2),
+    };
+    let path = gnunet_native::os_bytes::encode(binding.task.path().as_os_str());
+    let mut expected = binding.task_id.to_vec();
+    expected.push(1);
+    expected.extend_from_slice(&u32::try_from(path.len())?.to_be_bytes());
+    expected.extend_from_slice(&path);
+    expected.extend_from_slice(binding.task.identity.as_bytes());
+    expected.extend_from_slice(&[0, 0, 0]);
+    expected.extend_from_slice(&1u64.to_be_bytes());
+    expected.extend_from_slice(&[0, 1]);
+    expected.extend_from_slice(&2u64.to_be_bytes());
+    let mut limits = Limits {
+        max_retained_bytes: size_of::<Owned>()
+            + 32
+            + size_of::<PathBuf>()
+            + size_of::<crate::FileIdentity>()
+            + 2 * path.len(),
+        ..Limits::default()
+    };
+    limits.storage.max_body_bytes = expected.len() - 1;
+    let mut short = Catalog::create(temp.0.join("short"), limits)?;
+    assert!(matches!(
+        short.register(binding.clone()),
+        Err(Error::Storage(_))
+    ));
+    assert_eq!(short.store.record_count(), 1);
+    assert!(short.entries.is_empty());
+    assert_eq!(short.retained, 0);
+    limits.storage.max_body_bytes = expected.len();
+    let directory = temp.0.join("exact");
+    let mut catalog = Catalog::create(&directory, limits)?;
+    let id = catalog.register(binding)?;
+    assert_eq!(
+        catalog
+            .store
+            .read_record(1)?
+            .ok_or("missing registration")?
+            .bytes,
+        expected
+    );
+    assert_eq!(catalog.retained, limits.max_retained_bytes);
+    drop(catalog);
+    let reopened = Catalog::open(&directory, limits)?;
+    assert_eq!(
+        reopened
+            .entry(id)
+            .ok_or("missing entry")?
+            .registration
+            .policy
+            .repeat_delay_us,
+        Some(2)
+    );
+    drop(reopened);
+    limits.max_retained_bytes -= 1;
+    assert!(matches!(
+        Catalog::open(&directory, limits),
+        Err(Error::Protocol(ProtocolError::Capacity))
+    ));
+    Ok(())
+}
+
+#[test]
+fn malformed_catalog_fields_remain_distinct_from_path_capacity() {
+    let mut bytes = [0; 37];
+    bytes[33..].copy_from_slice(&4097u32.to_be_bytes());
+    assert!(matches!(
+        decode_registration(&bytes, Limits::default()),
+        Err(Error::Protocol(ProtocolError::Capacity))
+    ));
+    bytes[33..].copy_from_slice(&4096u32.to_be_bytes());
+    assert!(matches!(
+        decode_registration(&bytes, Limits::default()),
+        Err(Error::Malformed)
+    ));
+    assert!(matches!(
+        read_policy(&mut Reader::new(&[0, 0, 0, 0, 0, 0, 0, 1, 2])),
+        Err(Error::Malformed)
+    ));
+}
+
+#[test]
 fn original_registration_policy_reopen_and_foreign_catalog_indexes_are_distinct() -> TestResult {
     let temp = Temporary::new()?;
     let binding = registration(&temp.0.join("task"))?;

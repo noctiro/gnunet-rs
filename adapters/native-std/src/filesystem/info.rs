@@ -11,6 +11,16 @@ pub struct FileInfo {
     /// Native modification and metadata-change fences.
     pub times: FileTimes,
 }
+#[cfg(unix)]
+impl FileInfo {
+    pub(super) fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+        Self {
+            identity: FileIdentity::from_metadata(metadata),
+            bytes: metadata.len(),
+            times: FileTimes::from_metadata(metadata),
+        }
+    }
+}
 /// Observed ordinary file/directory or an unsupported special/name-surrogate entry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EntryInfo {
@@ -31,11 +41,7 @@ pub fn file_info(file: &File) -> io::Result<EntryInfo> {
         if !metadata.is_file() && !metadata.is_dir() {
             return Ok(EntryInfo::Other);
         }
-        let info = FileInfo {
-            identity: FileIdentity::from_metadata(&metadata),
-            bytes: metadata.len(),
-            times: FileTimes::from_metadata(&metadata),
-        };
+        let info = FileInfo::from_metadata(&metadata);
         Ok(if metadata.is_dir() {
             EntryInfo::Directory(info)
         } else {

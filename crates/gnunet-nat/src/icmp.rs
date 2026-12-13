@@ -1,6 +1,7 @@
 //! Raw IPv4/ICMP format used by GNUnet's reversal technique. This is an
 //! unauthenticated networking observation, never a remote authorization token.
 use gnunet_types::Error;
+pub use gnunet_wire::ip::checksum;
 use gnunet_wire::official::nat::Endian;
 /// Official reserved dummy destination.
 pub const DUMMY: [u8; 4] = [192, 0, 2, 86];
@@ -30,18 +31,6 @@ impl IpLengthProfile {
             Self::Native(e) => e.u16(b),
         }
     }
-}
-/// Correct Internet ones-complement checksum, including odd byte counts.
-pub fn checksum(bytes: &[u8]) -> u16 {
-    let mut sum = 0u32;
-    for b in bytes.chunks(2) {
-        sum += u32::from(u16::from_be_bytes([b[0], *b.get(1).unwrap_or(&0)]));
-        sum = (sum & 65535) + (sum >> 16);
-    }
-    while sum >> 16 != 0 {
-        sum = (sum & 65535) + (sum >> 16);
-    }
-    !(sum as u16)
 }
 struct IpHeader {
     source: [u8; 4],

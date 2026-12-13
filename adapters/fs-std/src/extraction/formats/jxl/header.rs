@@ -2,6 +2,7 @@
 
 use super::super::{Dimensions, IMAGE_ORIENTATION, ORIENTATION_LABELS};
 use super::CODESTREAM;
+use jpxl_decode::headers::size::aspect_ratio_width;
 
 // Marker, two SizeHeaders, and ImageMetadata through the intrinsic-size flag.
 pub(super) const MAX_BYTES: usize = (16usize + 2 * 68 + 6).div_ceil(8);
@@ -67,9 +68,7 @@ impl Bits<'_> {
         let width = if ratio == 0 {
             self.dimension(small)?
         } else {
-            let (numerator, denominator) =
-                [(1, 1), (12, 10), (4, 3), (3, 2), (16, 9), (5, 4), (2, 1)][(ratio - 1) as usize];
-            u32::try_from(u64::from(height) * numerator / denominator).ok()?
+            u32::try_from(aspect_ratio_width(height, ratio).ok()?).ok()?
         };
         Dimensions::new(width, height)
     }

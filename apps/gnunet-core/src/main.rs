@@ -7,7 +7,6 @@ use std::{
 };
 type Failure = Box<dyn Error>;
 mod bounds;
-mod control;
 mod early;
 mod foreground;
 mod output;

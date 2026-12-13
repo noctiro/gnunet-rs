@@ -32,8 +32,8 @@ enum Tick {
 /// Ordinary full user-name API: direct zTLD, [gns] mapping and actual IDENTITY
 /// suffix selection all belong to the shared owner, without a private parser.
 pub(super) async fn call(
-    state: &mut State<'_, '_>,
-    control: &mut Control,
+    state: &mut State<'_, '_, '_>,
+    control: &mut Control<'_>,
     name: &[u8],
     bounds: Bounds,
 ) -> Result<bool, Failure> {
@@ -46,7 +46,7 @@ pub(super) async fn call(
             gns: state.selectors.gns.duplicate()?,
             identity: state.selectors.identity.duplicate()?,
         },
-        &state.config,
+        state.config,
         lookup::Request::new(name, gns::RecordType::PHONE, gns::LocalOptions::DEFAULT),
         lookup::Bounds::Bounded(bounds),
         lookup::Limits::default(),

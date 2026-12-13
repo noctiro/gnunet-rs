@@ -3,6 +3,8 @@ use crate::{Error, Idna, RecordType};
 use core::{
     fmt::Write as _,
     net::{Ipv4Addr, Ipv6Addr},
+    num::ParseIntError,
+    str::FromStr,
 };
 use gnunet_dns::{Arena, Mx, Name, RData, Reader, Soa, Srv, Type};
 pub(crate) fn supported(kind: RecordType) -> bool {
@@ -32,11 +34,14 @@ fn name<'a>(
 ) -> Result<Name<'a>, Error> {
     Name::from_native_text(text.as_bytes(), idna, work, arena, gnunet_dns::Limits::DNS)
 }
-fn named_number(text: &str, names: &[(&str, u64)], maximum: u64) -> Result<u64, Error> {
+fn named_number<Value: Copy + FromStr<Err = ParseIntError>>(
+    text: &str,
+    names: &[(&str, Value)],
+) -> Result<Value, Error> {
     names
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case(text))
-        .map_or_else(|| number(text, maximum), |(_, v)| Ok(*v))
+        .map_or_else(|| number(text), |(_, value)| Ok(*value))
 }
 pub(crate) fn parse(
     kind: RecordType,
@@ -118,7 +123,7 @@ pub(crate) fn parse(
             out.advance(n)
         }
         RecordType::CERT => {
-            let cert = named_number(
+            let cert: u16 = named_number(
                 f.next()?,
                 &[
                     ("PKIX", 1),
@@ -132,10 +137,9 @@ pub(crate) fn parse(
                     ("URI", 253),
                     ("OID", 254),
                 ],
-                u16::MAX.into(),
-            )? as u16;
+            )?;
             let tag = f.u16()?;
-            let algorithm = named_number(
+            let algorithm: u8 = named_number(
                 f.next()?,
                 &[
                     ("RSAMD5", 1),
@@ -147,8 +151,7 @@ pub(crate) fn parse(
                     ("PRIVATEDNS", 253),
                     ("PRIVATEOID", 254),
                 ],
-                u8::MAX.into(),
-            )? as u8;
+            )?;
             let payload = f.next()?;
             f.end()?;
             out.bytes(&cert.to_be_bytes())?;

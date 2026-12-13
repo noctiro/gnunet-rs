@@ -155,10 +155,10 @@ impl Configuration {
         profile: &CaseSnapshot,
         observer: Option<BorrowedObserver<'_>>,
     ) -> Result<&mut Entry, Error> {
-        self.checked_string(section)?;
-        self.checked_string(key)?;
+        self.limits.check_value(section)?;
+        self.limits.check_value(key)?;
         if let Some(value) = value {
-            self.checked_string(value)?;
+            self.limits.check_value(value)?;
         }
         let existing = match self.locate(section, key, profile, observer) {
             Position::Occupied { section, entry } => {

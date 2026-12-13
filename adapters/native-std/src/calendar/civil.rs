@@ -1,4 +1,6 @@
 //! Checked proleptic Gregorian arithmetic, independent of native epoch limits.
+pub(crate) use crate::calendar_fields::month_days;
+use crate::calendar_fields::{days, leap_year};
 use std::io;
 const DAY: i64 = 86_400;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -11,28 +13,6 @@ pub(crate) struct Civil {
     pub second: u8,
     pub weekday: u8,
     pub ordinal: u16,
-}
-pub(crate) fn leap(year: i32) -> bool {
-    leap_year(i64::from(year))
-}
-fn leap_year(year: i64) -> bool {
-    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
-}
-pub(crate) fn month_days(year: i32, month: u8) -> u8 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => 28 + u8::from(leap(year)),
-        _ => 0,
-    }
-}
-fn days(year: i32, month: u8, day: u8) -> i64 {
-    let year = i64::from(year) - i64::from(month <= 2);
-    let era = year.div_euclid(400);
-    let within = year - era * 400;
-    let month = i64::from(month) + if month > 2 { -3 } else { 9 };
-    let ordinal = (153 * month + 2) / 5 + i64::from(day) - 1;
-    era * 146_097 + within * 365 + within / 4 - within / 100 + ordinal - 719_468
 }
 pub(crate) fn invalid() -> io::Error {
     io::Error::new(

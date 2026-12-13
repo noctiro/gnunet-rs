@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod crc32;
-pub use crc32::crc32_n;
+pub use crc32::{crc32_n, crc32_parts};
 pub mod fingerprint;
 mod hmac;
 mod kdf;

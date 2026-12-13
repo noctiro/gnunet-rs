@@ -20,7 +20,7 @@ fn main() -> ExitCode {
         Ok(code) => code,
         Err(error) => {
             #[cfg(any(unix, windows))]
-            if error.downcast_ref::<lifecycle::Reported>().is_some() {
+            if error.is::<gnunet_program_host::reporting::Reported>() {
                 return ExitCode::FAILURE;
             }
             let _actual = writeln!(io::stderr().lock(), "gnunet-service-identity: {error}");
@@ -62,7 +62,7 @@ fn finish(
             };
             original
                 .map(|()| ExitCode::SUCCESS)
-                .map_err(|error| Box::new(lifecycle::Reported(error)) as Failure)
+                .map_err(gnunet_program_host::reporting::Reported::boxed)
         }
     }
 }

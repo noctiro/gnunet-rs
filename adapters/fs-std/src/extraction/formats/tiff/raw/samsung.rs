@@ -8,6 +8,7 @@ use super::{
     },
     Compression, Selection, Tiff,
 };
+use crate::extraction::formats::split_nul;
 
 pub(in crate::extraction::formats::tiff) const MAKE_BYTES: usize = 48;
 const STRIP_OFFSETS: u16 = 0x0111;
@@ -38,8 +39,8 @@ pub(in crate::extraction::formats::tiff) fn make_token(entry: Entry<'_>) -> Opti
 }
 
 fn terminated_ascii(bytes: &[u8]) -> Option<&str> {
-    let end = bytes.iter().position(|&byte| byte == 0)?;
-    let text = bytes[..end].trim_ascii();
+    let (field, _) = split_nul(bytes)?;
+    let text = field.trim_ascii();
     if !text.is_ascii() {
         return None;
     }

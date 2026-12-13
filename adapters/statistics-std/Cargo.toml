@@ -7,11 +7,12 @@ license.workspace = true
 
 [features]
 default = []
-server = ["dep:gnunet-statistics"]
+server = ["dep:gnunet-resources", "dep:gnunet-statistics"]
 
 [dependencies]
 gnunet-client-host.workspace = true
 gnunet-client = { workspace = true, features = ["alloc"] }
+gnunet-resources = { workspace = true, features = ["alloc"], optional = true }
 gnunet-statistics = { workspace = true, features = ["alloc"], optional = true }
 gnunet-types.workspace = true
 gnunet-wire.workspace = true

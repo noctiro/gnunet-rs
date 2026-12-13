@@ -34,6 +34,49 @@ fn frame(value: u8) -> Vec<u8> {
     vec![0, 8, 0, 99, value, value, value, value]
 }
 
+#[test]
+fn single_frame_limits_reject_invalid_extents_without_clamping() {
+    for (bytes, slice) in [(HEADER_LEN - 1, 1), (MAX_MESSAGE_SIZE + 1, 1), (8, 0)] {
+        assert_eq!(
+            Limits::single_frame(bytes, slice).validate(),
+            Err(Error::Capacity)
+        );
+    }
+    assert!(Limits::single_frame(HEADER_LEN, 1).validate().is_ok());
+    assert!(
+        Limits::single_frame(MAX_MESSAGE_SIZE, usize::MAX)
+            .validate()
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn single_frame_retains_credit_until_the_last_byte() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (connection, mut peer) = pair().await?;
+    let mut stream = Framed::new(connection, Limits::single_frame(16, 3))?;
+    let message = frame(7);
+    stream.enqueue_copy(&message, 1u8, Class::Ordinary)?;
+    while stream.remaining_bytes() != 0 {
+        assert_eq!(stream.charged_bytes(), message.len());
+        for class in [Class::Ordinary, Class::Reserved] {
+            assert_eq!(
+                stream.enqueue_copy(&message, 2, class),
+                Err(Error::WouldBlock)
+            );
+        }
+        let progress = poll_fn(|cx| stream.poll_write(cx)).await?;
+        assert!((1..=3).contains(&progress.bytes));
+    }
+    assert_eq!(stream.charged_bytes(), 0);
+    assert!(stream.capacity(16, Class::Ordinary));
+    assert!(!stream.capacity(17, Class::Reserved));
+    let mut received = [0; 8];
+    peer.read_exact(&mut received).await?;
+    assert_eq!(received.as_slice(), message);
+    Ok(())
+}
+
 #[tokio::test]
 async fn connection_forwards_vectored_writes() -> io::Result<()> {
     let (mut connection, mut peer) = pair().await?;

@@ -54,18 +54,15 @@ impl Default for Limits {
 /// or waiting for a concurrently substituted FIFO. Ancestors select the parent
 /// once; subsequent checks and opens use that original directory handle.
 pub fn open_regular(path: impl AsRef<Path>) -> Result<File, SourceError> {
-    let file = open_source(path.as_ref())?;
-    if !matches!(
-        gnunet_native::filesystem::file_info(&file)?,
-        EntryInfo::File(_)
-    ) {
+    let (file, info) = open_source(path.as_ref())?;
+    if !matches!(info, EntryInfo::File(_)) {
         return Err(SourceError::Unsupported);
     }
     Ok(file)
 }
 /// Open one file/directory through a held original parent. The name must map to
 /// the opened identity both before and after the native open.
-pub(crate) fn open_source(path: &Path) -> Result<File, SourceError> {
+fn open_source(path: &Path) -> Result<(File, EntryInfo), SourceError> {
     let name = path
         .file_name()
         .ok_or(SourceError::Protocol(ProtocolError::InvalidInput))?;
@@ -74,16 +71,22 @@ pub(crate) fn open_source(path: &Path) -> Result<File, SourceError> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let parent = Directory::open(&std::fs::canonicalize(parent)?)?;
-    observe(&parent, name).map(|(file, _)| file)
+    observe(&parent, name)
 }
 fn observe(parent: &Directory, name: &OsStr) -> Result<(File, EntryInfo), SourceError> {
     let before = parent.entry_info(name)?;
-    let file = match before {
-        EntryInfo::File(_) => parent.open_file(name)?,
-        EntryInfo::Directory(_) => parent.open_source_directory(name)?.into_file(),
+    let (file, actual) = match before {
+        EntryInfo::File(_) => {
+            let (file, info) = parent.open_file_with_info(name)?;
+            (file, EntryInfo::File(info))
+        }
+        EntryInfo::Directory(_) => {
+            let directory = parent.open_source_directory(name)?;
+            let info = gnunet_native::filesystem::file_info(directory.as_file())?;
+            (directory.into_file(), info)
+        }
         EntryInfo::Other => return Err(SourceError::Unsupported),
     };
-    let actual = gnunet_native::filesystem::file_info(&file)?;
     fn identity(info: EntryInfo) -> Result<(bool, crate::FileIdentity), SourceError> {
         match info {
             EntryInfo::File(info) => Ok((false, info.identity)),
@@ -146,12 +149,18 @@ pub(crate) struct Selected {
 #[cfg(feature = "extraction")]
 impl Selected {
     pub(crate) fn open(path: &Path) -> Result<Self, SourceError> {
-        let file = if path.file_name().is_some() {
-            open_source(path)?
-        } else {
-            Directory::open_source(path)?.into_file()
-        };
-        Self::from_file(path.to_path_buf(), file)
+        if path.file_name().is_none() {
+            return Self::from_file(
+                path.to_path_buf(),
+                Directory::open_source(path)?.into_file(),
+            );
+        }
+        let (file, info) = open_source(path)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            file,
+            stamp: Stamp::from_info(info)?,
+        })
     }
 
     pub(crate) fn from_file(path: PathBuf, file: File) -> Result<Self, SourceError> {

@@ -1,7 +1,6 @@
 //! Normal official CONSENSUS service over shared native process startup.
 #![deny(unsafe_code)]
 mod foreground;
-mod lifecycle;
 mod settings;
 use gnunet_program_host::service::native::{self, Application, Context};
 use std::error::Error;
@@ -29,7 +28,7 @@ impl Application for Service {
         settings.access
     }
     async fn serve(context: Context<'_, Self::Settings>) -> Result<(), Cause> {
-        let cleanup = lifecycle::Cleanup::default();
+        let mut cleanup = gnunet_program_host::broker::ResolverCleanup::default();
         let result = foreground::run(foreground::Inputs {
             mode: Mode,
             config: context.config,
@@ -39,10 +38,10 @@ impl Application for Service {
             clock: context.clock,
             reports: context.reports,
             ready: context.readiness,
-            cleanup: cleanup.clone(),
+            cleanup: &mut cleanup,
         })
         .await;
-        cleanup.finish(result)
+        cleanup.finish("CONSENSUS", result)
     }
 }
 /// Enter the ordinary installed CONSENSUS service executable.

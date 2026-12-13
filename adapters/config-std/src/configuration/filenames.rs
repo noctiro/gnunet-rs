@@ -108,7 +108,7 @@ impl Configuration {
         key: &[u8],
         filename: &[u8],
     ) -> Result<bool, Error> {
-        self.checked_string(filename)?;
+        self.limits.check_value(filename)?;
         let mut names = self.filename_list(section, key);
         while let Some(name) = names.next() {
             if name.decoded == filename {
@@ -131,7 +131,7 @@ impl Configuration {
         key: &[u8],
         filename: &[u8],
     ) -> Result<bool, Error> {
-        self.checked_string(filename)?;
+        self.limits.check_value(filename)?;
         let Some(value) = self.get(section, key) else {
             return Ok(false);
         };

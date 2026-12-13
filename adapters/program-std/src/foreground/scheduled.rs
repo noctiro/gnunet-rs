@@ -4,20 +4,80 @@ use crate::{
     program::{self, Prepared},
     shared_clock::SharedClock,
 };
-use std::{
-    cell::{Cell, RefCell},
-    error::Error,
-    fmt,
-    future::{Future, poll_fn},
-    pin::Pin,
-    rc::Rc,
-    task::Poll,
-};
+use std::{cell::Cell, error::Error, fmt, future::Future, rc::Rc};
+
 type Cause = Box<dyn Error>;
-struct Original<F: Future> {
-    future: Pin<Box<F>>,
-    result: Option<F::Output>,
+
+/// How the single foreground task ends its PROGRAM scope.
+#[derive(Clone, Copy)]
+pub enum Shutdown {
+    /// Let the scheduler stop when no live task remains.
+    WhenIdle,
+    /// Request shutdown after completion or refused admission.
+    Explicit,
 }
+
+/// Independent PROGRAM observations and the actual foreground result.
+#[must_use]
+pub struct Completion<T> {
+    /// Outcome of scheduler startup, polling and retirement.
+    pub program: Result<i32, program::Failure>,
+    /// Refusal to admit the wrapper, if PROGRAM reached its main callback.
+    pub admission: Option<gnunet_types::Error>,
+    /// Failure of the explicit shutdown request, if selected and attempted.
+    pub shutdown: Option<gnunet_types::Error>,
+    /// Terminal output of the original future, including any native cleanup.
+    pub task: T,
+}
+
+/// Lend one future to PROGRAM and finish it even if the scheduler stops early.
+/// The stop callback runs once after PROGRAM returns, before any further poll
+/// of the original future. The future must check that signal before new work
+/// and own its cleanup bounds. Dropping the outer wait drops the future too.
+pub async fn run_retained<T>(
+    prepared: Prepared,
+    context: &mut impl program::ResolverConnect,
+    clock: SharedClock,
+    shutdown: Shutdown,
+    request_stop: impl FnOnce(),
+    original: impl Future<Output = T>,
+) -> Completion<T> {
+    let mut original = Box::pin(original);
+    let mut result = None;
+    let mut admission = None;
+    let shutdown_error = Cell::new(None);
+    let finish = |scope: &crate::runtime::Scope<'_>| {
+        if matches!(shutdown, Shutdown::Explicit) {
+            shutdown_error.set(scope.shutdown().err());
+        }
+    };
+    let program = prepared
+        .run_scoped(context, clock, 1, None, |_, scope| {
+            let running = original.as_mut();
+            let destination = &mut result;
+            let stopping = scope.clone();
+            if let Err(error) = scope.spawn(async move {
+                *destination = Some(running.await);
+                finish(&stopping);
+            }) {
+                admission = Some(error);
+                finish(&scope);
+            }
+        })
+        .await;
+    request_stop();
+    let task = match result {
+        Some(completed) => completed,
+        None => original.await,
+    };
+    Completion {
+        program,
+        admission,
+        shutdown: shutdown_error.into_inner(),
+        task,
+    }
+}
+
 /// All independent terminal facts, including a successful product cleanup when
 /// PROGRAM itself failed. No scheduler exit is a fabricated product completion.
 struct Failure<T: fmt::Debug> {
@@ -65,56 +125,27 @@ pub async fn run<const REQUESTS: usize, const ANSWERS: usize, F, T>(
     original: F,
 ) -> Result<T, Cause>
 where
-    F: Future<Output = Result<T, Cause>> + 'static,
+    F: Future<Output = Result<T, Cause>>,
     T: fmt::Debug + 'static,
 {
-    // The wrapper admitted to PROGRAM never owns the product future. Its
-    // cancellation releases only its Rc; this external slot remains until the
-    // same product future returns after original fixed-hard retirement.
-    let state = Rc::new(RefCell::new(Original {
-        future: Box::pin(original),
-        result: None,
-    }));
-    let task = state.clone();
-    let admission = Rc::new(RefCell::new(None));
-    let admitted = admission.clone();
-    let program = prepared
-        .run_scheduled(context, clock, 1, move |_main, scope| {
-            if let Err(error) = scope.spawn(poll_fn(move |cx| {
-                let mut current = task.borrow_mut();
-                match current.future.as_mut().poll(cx) {
-                    Poll::Ready(result) => {
-                        current.result = Some(result);
-                        Poll::Ready(())
-                    }
-                    Poll::Pending => Poll::Pending,
-                }
-            })) {
-                *admitted.borrow_mut() = Some(program::Failure::State(error));
-            }
-        })
-        .await;
-    let program = match program {
+    let completion = run_retained(
+        prepared,
+        context,
+        clock,
+        Shutdown::WhenIdle,
+        || stop.set(true),
+        original,
+    )
+    .await;
+    let program = match completion.program {
         Ok(1) => None,
         Ok(code) => Some(Box::new(std::io::Error::other(format!(
             "PROGRAM returned non-invocation code {code}"
         ))) as Cause),
         Err(error) => Some(Box::new(error) as Cause),
     };
-    stop.set(true);
-    if state.borrow().result.is_none() {
-        // No new source, deadline, time sample or future is constructed. The
-        // original failure latch makes the same foreground stop before new
-        // work and settle its actual Pool under its existing native hard.
-        let result = poll_fn(|cx| state.borrow_mut().future.as_mut().poll(cx)).await;
-        state.borrow_mut().result = Some(result);
-    }
-    let result = state.borrow_mut().result.take().ok_or_else(|| {
-        Box::new(std::io::Error::other(
-            "original foreground future has no terminal result",
-        )) as Cause
-    })?;
-    let admission = admission.borrow_mut().take();
+    let admission = completion.admission.map(program::Failure::State);
+    let result = completion.task;
     if program.is_none() && admission.is_none() {
         return result;
     }

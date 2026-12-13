@@ -138,12 +138,7 @@ impl Sessions {
         if let Some(idle) = &mut self.idle {
             idle.index.remove(self.sources.rows(), slot, |row| row.due);
         }
-        let len = self.len();
-        if len == 0 {
-            self.by_client = HashMap::new();
-        } else if len <= self.by_client.capacity() / 4 {
-            self.by_client.shrink_to(len * 2);
-        }
+        gnunet_service_runtime::reclaim_sparse_index(&mut self.by_client, 0);
         true
     }
 

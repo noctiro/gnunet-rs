@@ -666,21 +666,18 @@ where
             let Some(value) = value else {
                 return -1;
             };
-            let mut cfg = gnunet_config::Configuration::new(gnunet_config::Limits::default());
-            let installed = cfg.set_value(b"helper", b"value", Some(value));
-            let decoded = if installed.is_ok() {
-                target.update(|v| cfg.get_data(b"helper", b"value", v.as_mut()))
-            } else {
-                return -1;
-            };
-            if matches!(decoded, Ok(Ok(()))) {
-                1
-            } else {
-                out.error(
-                    b"Argument `%s' malformed. Expected base32 (Crockford) encoded value.\n",
-                    &[Value::Bytes(name)],
-                );
-                -1
+            match target
+                .update(|destination| gnunet_config::parse_data(value, destination.as_mut()))
+            {
+                Ok(Ok(())) => 1,
+                Ok(Err(gnunet_config::Error::InvalidInput | gnunet_config::Error::Capacity)) => -1,
+                _ => {
+                    out.error(
+                        b"Argument `%s' malformed. Expected base32 (Crockford) encoded value.\n",
+                        &[Value::Bytes(name)],
+                    );
+                    -1
+                }
             }
         },
     )

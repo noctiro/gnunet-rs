@@ -1,5 +1,5 @@
 //! Once-only early fd capture. Ordinary pipes are valid CLOSE_LSOCKS inputs.
-use gnunet_service_runtime::{Activation, BoundListeners};
+use gnunet_service_runtime::{Activation, BoundListeners, activation::parse_inherited_number};
 use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
 use std::{
     collections::BTreeSet,
@@ -130,6 +130,93 @@ impl ParentControl {
         &self.file
     }
 }
+/// Parent environment hint for an independently transferred TUN descriptor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TunHint {
+    /// `GNUNET_VPN_TUN_FD`.
+    Vpn,
+    /// `GNUNET_EXIT_TUN_FD`.
+    Exit,
+}
+impl TunHint {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Vpn => "GNUNET_VPN_TUN_FD",
+            Self::Exit => "GNUNET_EXIT_TUN_FD",
+        }
+    }
+
+    fn descriptor(
+        self,
+        value: &OsStr,
+        names: Option<&OsStr>,
+        control: Option<&OsStr>,
+    ) -> io::Result<RawFd> {
+        let raw = parse_inherited_number(value.as_bytes())
+            .and_then(|number| RawFd::try_from(number).ok())
+            .filter(|number| *number >= 3)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "{} must be an exclusively transferred open decimal fd >=3",
+                        self.key()
+                    ),
+                )
+            })?;
+        if names.is_some_and(|names| {
+            names
+                .as_bytes()
+                .split(|byte| *byte == b':')
+                .any(|token| parse_inherited_number(token) == Some(raw as u32))
+        }) || control.is_some_and(|hint| hex_prefix(hint.as_bytes()) == Some(raw))
+        {
+            return Err(invalid("preopened TUN aliases a shared startup descriptor"));
+        }
+        Ok(raw)
+    }
+}
+
+/// Capture startup resources and a separate optional preopened TUN. Even when
+/// the listener count is ignored, no listed number may alias the TUN.
+///
+/// # Safety
+/// The requirements of [`capture_from_environment`] apply. The parent must
+/// also exclusively transfer the open descriptor named by `hint`, if present.
+#[expect(
+    unsafe_code,
+    reason = "The initial single-threaded process transfers one explicitly parent-owned FD and the shared startup descriptors exactly once"
+)]
+pub unsafe fn capture_with_tun(
+    mode: InheritedMode,
+    hint: TunHint,
+) -> io::Result<(CapturedStartup, Option<OwnedFd>)> {
+    let raw = std::env::var_os(hint.key())
+        .map(|value| {
+            let descriptor = hint.descriptor(
+                &value,
+                std::env::var_os("LISTEN_FDNAMES").as_deref(),
+                std::env::var_os("GNUNET_OS_CONTROL_PIPE").as_deref(),
+            )?;
+            flags(descriptor)?;
+            Ok::<_, io::Error>(descriptor)
+        })
+        .transpose()?;
+    // SAFETY: this function is the first operation in main; hints designate
+    // exclusively parent-transferred descriptors and aliases were excluded.
+    let captured = unsafe { capture_from_environment(mode)? };
+    let tun = raw
+        .map(|fd| {
+            // SAFETY: validated open, stable, foreign-owned FD; startup capture did
+            // not adopt it, and this creates its only Rust owner.
+            close_on_exec(unsafe { OwnedFd::from_raw_fd(fd) })
+        })
+        .transpose()?;
+    // SAFETY: still initial single-threaded startup, consuming only our hint.
+    unsafe { std::env::remove_var(hint.key()) };
+    Ok((captured, tun))
+}
+
 /// Capture the one inherited declaration plus optional signal-control fd.
 /// Invalid outer listener counts are ignored as in C; malformed positive sets
 /// are rejected atomically before transfer. Control invalidity is ignored with
@@ -236,7 +323,8 @@ fn declaration(count: Option<&OsStr>, names: Option<&OsStr>) -> io::Result<Vec<R
     let (Some(count), Some(names)) = (count, names) else {
         return Ok(Vec::new());
     };
-    let Some(count) = unsigned(count.as_bytes()).filter(|n| *n > 0 && *n < libc::FD_SETSIZE as u32)
+    let Some(count) =
+        parse_inherited_number(count.as_bytes()).filter(|n| *n > 0 && *n < libc::FD_SETSIZE as u32)
     else {
         return Ok(Vec::new());
     };
@@ -251,7 +339,7 @@ fn declaration(count: Option<&OsStr>, names: Option<&OsStr>) -> io::Result<Vec<R
         if out.len() == count as usize {
             return Err(invalid("more inherited descriptors than count"));
         }
-        let fd = unsigned(token)
+        let fd = parse_inherited_number(token)
             .filter(|n| *n < libc::FD_SETSIZE as u32)
             .ok_or_else(|| invalid("invalid inherited descriptor number"))?;
         out.push(fd as RawFd);
@@ -260,29 +348,6 @@ fn declaration(count: Option<&OsStr>, names: Option<&OsStr>) -> io::Result<Vec<R
         return Err(invalid("fewer inherited descriptors than count"));
     }
     Ok(out)
-}
-fn unsigned(mut b: &[u8]) -> Option<u32> {
-    while b
-        .first()
-        .is_some_and(|x| *x == b' ' || (9..=13).contains(x))
-    {
-        b = &b[1..]
-    }
-    let neg = b.first() == Some(&b'-');
-    if neg || b.first() == Some(&b'+') {
-        b = &b[1..]
-    }
-    if b.is_empty() {
-        return None;
-    }
-    let mut n = 0u32;
-    for c in b {
-        if !c.is_ascii_digit() {
-            return None;
-        }
-        n = n.checked_mul(10)?.checked_add(u32::from(*c - b'0'))?;
-    }
-    Some(if neg { 0u32.wrapping_sub(n) } else { n })
 }
 fn hex_prefix(mut b: &[u8]) -> Option<RawFd> {
     while b
@@ -300,15 +365,12 @@ fn hex_prefix(mut b: &[u8]) -> Option<RawFd> {
     }
     let mut n = 0u64;
     let mut seen = false;
-    for c in b {
-        let v = match c {
-            b'0'..=b'9' => c - b'0',
-            b'a'..=b'f' => c - b'a' + 10,
-            b'A'..=b'F' => c - b'A' + 10,
-            _ => break,
+    for byte in b {
+        let Some(digit) = char::from(*byte).to_digit(16) else {
+            break;
         };
         seen = true;
-        n = n.checked_mul(16)?.checked_add(u64::from(v))?;
+        n = n.checked_mul(16)?.checked_add(u64::from(digit))?;
     }
     if !seen {
         return None;
@@ -377,9 +439,12 @@ fn adopt(fds: &[RawFd]) -> io::Result<Vec<OwnedFd>> {
             // before any original descriptor was adopted or stdio slot restored.
             unsafe { OwnedFd::from_raw_fd(*fd) }
         };
-        fcntl(&value, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).map_err(io::Error::from)?;
-        owned.push(value)
+        owned.push(close_on_exec(value)?);
     }
+    Ok(owned)
+}
+fn close_on_exec(owned: OwnedFd) -> io::Result<OwnedFd> {
+    fcntl(&owned, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
     Ok(owned)
 }
 fn invalid(m: &'static str) -> io::Error {
@@ -404,10 +469,27 @@ mod tests {
         ] {
             assert_eq!(hex_prefix(input), expected);
         }
-        assert_eq!(unsigned(b"  +128"), Some(128));
-        assert_eq!(unsigned(b"128tail"), None);
-        assert_eq!(unsigned(b"-0"), Some(0));
-        assert_eq!(unsigned(b"-1"), Some(u32::MAX));
+        assert_eq!(parse_inherited_number(b"  +128"), Some(128));
+        assert_eq!(parse_inherited_number(b"128tail"), None);
+        assert_eq!(parse_inherited_number(b"-0"), Some(0));
+        assert_eq!(parse_inherited_number(b"-1"), Some(u32::MAX));
+    }
+    #[test]
+    fn tun_excludes_all_listed_numbers_and_control_prefixes() -> io::Result<()> {
+        for hint in [TunHint::Vpn, TunHint::Exit] {
+            let value = OsStr::new("\x0b+128");
+            assert_eq!(hint.descriptor(value, None, None)?, 128);
+            assert_eq!(hint.descriptor(OsStr::new("-4294967168"), None, None)?, 128);
+            for invalid in ["", "2", "-1", "-+128", "128 ", "2147483648", "4294967296"] {
+                assert!(hint.descriptor(OsStr::new(invalid), None, None).is_err());
+            }
+            let names = Some(OsStr::new(":3::bad: +0128:"));
+            let control = Some(OsStr::new("\t+0X80tail"));
+            assert!(hint.descriptor(value, names, None).is_err());
+            assert!(hint.descriptor(value, None, control).is_err());
+            assert_eq!(hint.descriptor(OsStr::new("129"), names, control)?, 129);
+        }
+        Ok(())
     }
     #[test]
     fn full_count_preflight_rejects_missing_extra_and_preserves_empty_components() -> io::Result<()>

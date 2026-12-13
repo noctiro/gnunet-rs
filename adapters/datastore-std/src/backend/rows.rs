@@ -125,6 +125,9 @@ impl Rows {
     }
 
     fn page_for(&self, uid: u64) -> usize {
+        if self.pages.back().is_some_and(|page| page.last_uid < uid) {
+            return self.pages.len();
+        }
         self.pages.partition_point(|page| page.last_uid < uid)
     }
 

@@ -1,5 +1,9 @@
 //! Bounded actual MHD form contracts: urlencoded and multipart/form-data fields.
 //! The complete original HTTP body is already framed; no upload/socket is owned.
+use crate::{
+    http::{self, token, trim, trim_start},
+    route::{Query, percent_bytes},
+};
 use gnunet_types::Error;
 /// Finite original body, metadata, part/value and scanning bounds.
 #[derive(Clone, Copy, Debug)]
@@ -114,22 +118,13 @@ impl<'a> Form<'a> {
             Kind::Urlencoded => {
                 let mut work = limits.work;
                 let mut count = 0;
-                for field in body.split(|b| *b == b'&').filter(|b| !b.is_empty()) {
+                for (name, value) in Query::new(body).fields() {
                     count += 1;
                     if count > limits.fields {
                         return Err(Error::Capacity);
                     }
-                    let equal = field.iter().position(|b| *b == b'=').unwrap_or(field.len());
-                    component(&field[..equal], limits.header_bytes, &mut work)?;
-                    component(
-                        if equal < field.len() {
-                            &field[equal + 1..]
-                        } else {
-                            &[]
-                        },
-                        limits.value_bytes,
-                        &mut work,
-                    )?;
+                    component(name, limits.header_bytes, &mut work)?;
+                    component(value, limits.value_bytes, &mut work)?;
                 }
             }
             Kind::Multipart { .. } => {
@@ -150,9 +145,7 @@ impl<'a> Form<'a> {
         out: &mut [u8],
     ) -> Result<Option<usize>, Error> {
         match self.kind {
-            Kind::Urlencoded => {
-                crate::route::Query::new(self.body).get_bytes(key, key_scratch, out)
-            }
+            Kind::Urlencoded => Query::new(self.body).get_bytes(key, key_scratch, out),
             Kind::Multipart { .. } => {
                 let mut value = None;
                 for field in self.parts() {
@@ -184,7 +177,6 @@ impl<'a> Form<'a> {
                 Kind::Urlencoded => 0,
             },
             at: 0,
-            first: true,
             ended: false,
             count: 0,
             limits: self.limits,
@@ -319,7 +311,6 @@ struct Parts<'a> {
     boundary: [u8; 70],
     boundary_len: usize,
     at: usize,
-    first: bool,
     ended: bool,
     count: usize,
     limits: Limits,
@@ -330,35 +321,38 @@ impl<'a> Parts<'a> {
         self.work = self.work.checked_sub(n).ok_or(Error::Capacity)?;
         Ok(())
     }
-    fn delimiter(&mut self, start: usize, first: bool) -> Result<usize, Error> {
-        for at in start..self.body.len() {
-            self.tick(1)?;
-            if self.body[at] != b'-'
-                || (!first || at != 0) && self.body.get(at.saturating_sub(2)..at) != Some(b"\r\n")
-            {
-                continue;
+    fn delimiter(&mut self, line_start: usize) -> Result<usize, Error> {
+        let mut rest = &self.body[line_start..];
+        loop {
+            if rest.starts_with(b"-") {
+                self.tick(self.boundary_len + 3)?;
+                if let Some(suffix) = rest
+                    .strip_prefix(b"--")
+                    .and_then(|tail| tail.strip_prefix(&self.boundary[..self.boundary_len]))
+                    && (suffix.starts_with(b"\r\n") || suffix.starts_with(b"--"))
+                {
+                    return Ok(self.body.len() - rest.len());
+                }
+                rest = &rest[1..];
             }
-            self.tick(self.boundary_len + 2)?;
-            if !self.body[at..].starts_with(b"--")
-                || !self.body[at + 2..].starts_with(&self.boundary[..self.boundary_len])
-            {
-                continue;
-            }
-            let end = at + 2 + self.boundary_len;
-            if self.body.get(end..end + 2) == Some(b"\r\n")
-                || self.body.get(end..end + 2) == Some(b"--")
-            {
-                return Ok(at);
-            }
+            let scan = &rest[..rest.len().min(self.work)];
+            let skip = if scan.starts_with(b"\r\n") {
+                2
+            } else if let Some(offset) = memchr::memmem::find(scan, b"\r\n-") {
+                offset + 2
+            } else {
+                self.tick(rest.len())?;
+                return Err(Error::Truncated);
+            };
+            self.tick(skip)?;
+            rest = &rest[skip..];
         }
-        Err(Error::Truncated)
     }
     fn field(&mut self) -> Result<Option<Field<'a>>, Error> {
         if self.ended {
             return Ok(None);
         }
-        let marker = self.delimiter(self.at, self.first)?;
-        self.first = false;
+        let marker = self.delimiter(self.at)?;
         let after = marker + 2 + self.boundary_len;
         if self.body.get(after..after + 2) == Some(b"--") {
             let rest = &self.body[after + 2..];
@@ -373,9 +367,7 @@ impl<'a> Parts<'a> {
             .body
             .len()
             .min(start.saturating_add(self.limits.header_bytes));
-        let end = self.body[start..bound]
-            .windows(4)
-            .position(|b| b == b"\r\n\r\n")
+        let end = http::separator(&self.body[start..bound], b"\r\n\r\n")
             .map(|n| start + n)
             .ok_or(if bound == self.body.len() {
                 Error::Truncated
@@ -395,23 +387,12 @@ impl<'a> Parts<'a> {
             if count > self.limits.headers {
                 return Err(Error::Capacity);
             }
-            let colon = line
-                .iter()
-                .position(|b| *b == b':')
-                .ok_or(Error::Malformed)?;
-            let name = &line[..colon];
-            let value = trim(&line[colon + 1..]);
-            if name.is_empty()
-                || !name.iter().all(|b| token(*b))
-                || value.iter().any(|b| (*b < 32 && *b != b'\t') || *b == 127)
-            {
-                return Err(Error::Malformed);
-            }
-            if name.eq_ignore_ascii_case(b"content-disposition") {
+            let header = http::field(line)?;
+            if header.name.eq_ignore_ascii_case(b"content-disposition") {
                 if disposition.is_some() {
                     return Err(Error::Conflict);
                 }
-                disposition = Some(value);
+                disposition = Some(header.value);
             }
         }
         let disposition = disposition.ok_or(Error::Malformed)?;
@@ -434,7 +415,7 @@ impl<'a> Parts<'a> {
         }
         let name = name.ok_or(Error::Malformed)?;
         let value_start = end + 4;
-        let next = self.delimiter(value_start, false)?;
+        let next = self.delimiter(value_start)?;
         let value_end = next.checked_sub(2).ok_or(Error::Malformed)?;
         if value_end < value_start {
             return Err(Error::Malformed);
@@ -466,68 +447,14 @@ impl<'a> Iterator for Parts<'a> {
     }
 }
 fn component(input: &[u8], maximum: usize, work: &mut usize) -> Result<(), Error> {
-    let mut at = 0;
-    let mut n = 0;
-    while at < input.len() {
+    for (index, byte) in percent_bytes(input, true).enumerate() {
         *work = work.checked_sub(1).ok_or(Error::Capacity)?;
-        let byte = if input[at] == b'%' {
-            let h = hex(*input.get(at + 1).ok_or(Error::Malformed)?)?;
-            let l = hex(*input.get(at + 2).ok_or(Error::Malformed)?)?;
-            at += 3;
-            (h << 4) | l
-        } else {
-            let b = input[at];
-            at += 1;
-            b
-        };
-        if byte == 0 {
+        if byte? == 0 {
             return Err(Error::Malformed);
         }
-        n += 1;
-        if n > maximum {
+        if index >= maximum {
             return Err(Error::Capacity);
         }
     }
     Ok(())
-}
-fn trim_start(mut b: &[u8]) -> &[u8] {
-    while b.first().is_some_and(|b| matches!(b, b' ' | b'\t')) {
-        b = &b[1..]
-    }
-    b
-}
-fn trim(mut b: &[u8]) -> &[u8] {
-    b = trim_start(b);
-    while b.last().is_some_and(|b| matches!(b, b' ' | b'\t')) {
-        b = &b[..b.len() - 1]
-    }
-    b
-}
-fn token(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
-        )
-}
-fn hex(b: u8) -> Result<u8, Error> {
-    match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(Error::Malformed),
-    }
 }

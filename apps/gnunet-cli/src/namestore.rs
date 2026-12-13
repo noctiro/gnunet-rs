@@ -114,25 +114,13 @@ fn text(value: &OsStr) -> Result<&str> {
         .to_str()
         .ok_or_else(|| "expected UTF-8 option/input".into())
 }
-fn unhex(text: &str) -> Result<Vec<u8>> {
-    if !text.len().is_multiple_of(2) || text.len() / 2 > usize::from(u16::MAX) {
-        return Err("data_hex must contain an even, bounded number of hex digits".into());
-    }
-    let digit = |v| match v {
-        b'0'..=b'9' => Some(v - b'0'),
-        b'a'..=b'f' => Some(v - b'a' + 10),
-        b'A'..=b'F' => Some(v - b'A' + 10),
-        _ => None,
-    };
-    let mut output = Vec::new();
-    output.try_reserve_exact(text.len() / 2)?;
-    for pair in text.as_bytes().as_chunks::<2>().0 {
-        output.push(
-            digit(pair[0]).ok_or("invalid hexadecimal value")? << 4
-                | digit(pair[1]).ok_or("invalid hexadecimal value")?,
-        );
-    }
-    Ok(output)
+fn unhex(text: &str) -> Result<Zeroizing<Vec<u8>>> {
+    crate::argument::bounded_hex(
+        text,
+        usize::from(u16::MAX),
+        "data_hex must contain an even, bounded number of hex digits",
+        "invalid hexadecimal value",
+    )
 }
 fn json_value(value: &OsStr) -> Result<Value> {
     let value = text(value)?;
@@ -168,12 +156,12 @@ fn records(value: &Value, limits: Limits) -> Result<SerializedRecords> {
     payloads.try_reserve_exact(records.len())?;
     for record in records {
         keys(record, &["type", "flags", "expiration_us", "data_hex"])?;
-        payloads.push(Zeroizing::new(unhex(
+        payloads.push(unhex(
             record
                 .get("data_hex")
                 .and_then(Value::as_str)
                 .ok_or("record requires data_hex string")?,
-        )?));
+        )?);
     }
     let mut borrowed = Vec::new();
     borrowed.try_reserve_exact(records.len())?;

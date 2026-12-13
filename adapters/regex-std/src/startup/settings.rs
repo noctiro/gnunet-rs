@@ -4,7 +4,7 @@ use crate::{
     dht::IpcLimits,
     driver::{self, Failure},
 };
-use gnunet_config::Configuration;
+use gnunet_config::{Configuration, usize_or};
 use gnunet_service_runtime::{
     credentials::UnixAccess,
     service::{ServiceOptions, ShutdownMode},
@@ -105,11 +105,7 @@ fn size(
     min: usize,
     max: usize,
 ) -> Result<usize, Failure> {
-    let value = config
-        .get_optional_size(b"regex", key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default);
+    let value = usize_or(config.get_optional_size(b"regex", key)?, default)?;
     if !(min..=max).contains(&value) {
         return Err(format!(
             "REGEX resource {} outside {min}..={max}",

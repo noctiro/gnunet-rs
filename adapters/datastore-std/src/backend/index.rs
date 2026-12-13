@@ -6,7 +6,8 @@ mod selection;
 use super::{Error, Mutation, Stored, codec, rows::Rows};
 use gnunet_datastore::backend::Usage;
 use gnunet_types::Error as ProtocolError;
-use keys::{Keys, Member};
+use keys::Keys;
+use std::collections::HashMap;
 
 pub(super) struct Index {
     pub(super) sequence: u64,
@@ -40,7 +41,37 @@ enum Upsert<'ops> {
     Replace(&'ops Stored),
 }
 
+pub(super) struct MapTrim<T>(Option<HashMap<u64, T>>);
+
+impl<T> MapTrim<T> {
+    pub(super) fn publish(self, map: &mut HashMap<u64, T>) {
+        if let Some(mut smaller) = self.0
+            && map.len() <= smaller.capacity()
+        {
+            smaller.extend(map.drain());
+            *map = smaller;
+        }
+    }
+}
+
 impl<'ops> Change<'ops> {
+    pub(super) fn prepare_trim<T>(&self, rows: usize, map: &HashMap<u64, T>) -> MapTrim<T> {
+        let Kind::Batch {
+            upsert: None,
+            deletes,
+        } = &self.kind
+        else {
+            return MapTrim(None);
+        };
+        let remaining = rows.saturating_sub(deletes.len());
+        if deletes.is_empty() || remaining > deletes.len() || remaining.max(4) > map.capacity() / 4
+        {
+            return MapTrim(None);
+        }
+        let mut smaller = HashMap::with_hasher(map.hasher().clone());
+        MapTrim(smaller.try_reserve(remaining * 2).ok().map(|()| smaller))
+    }
+
     pub(super) fn upsert(&self) -> Option<&'ops Stored> {
         match &self.kind {
             Kind::Batch {
@@ -186,10 +217,20 @@ impl Index {
             }
             last = uid;
         }
-        Ok(Change {
-            highwater,
-            kind: Kind::Batch { upsert, deletes },
-        })
+        let kind = if upsert.is_none()
+            && deletes.len() > 1
+            && deletes.len() == self.rows.len()
+            && self
+                .rows
+                .iter()
+                .map(|row| row.meta.uid)
+                .eq(deletes.iter().copied())
+        {
+            Kind::Clear
+        } else {
+            Kind::Batch { upsert, deletes }
+        };
+        Ok(Change { highwater, kind })
     }
 
     pub(super) fn transact(
@@ -213,6 +254,7 @@ impl Index {
         mut publish: impl FnMut(Published<'_>),
         persist: impl FnOnce() -> Result<(), E>,
     ) -> Result<(), E> {
+        let removals = self.keys.prepare_removals(&change, self.rows.len())?;
         match change.kind {
             Kind::Clear => {
                 persist()?;
@@ -222,12 +264,6 @@ impl Index {
                 publish(Published::Clear);
             }
             Kind::Batch { upsert, deletes } => {
-                let mut removed = Vec::new();
-                if deletes.len() > 1 {
-                    removed.try_reserve_exact(deletes.len()).map_err(|_| {
-                        Error::protocol("index-delete-allocation", ProtocolError::Capacity)
-                    })?;
-                }
                 match upsert {
                     Some(Upsert::Insert(row)) => {
                         // A put may temporarily append one row before applying
@@ -270,32 +306,20 @@ impl Index {
                     }
                     None => persist()?,
                 }
-                self.delete(deletes, &mut removed, |row| publish(Published::Remove(row)));
+                if let Some(mut removals) = removals {
+                    self.rows.delete_sorted(deletes.iter().copied(), |row| {
+                        publish(Published::Remove(row));
+                        self.usage.entries -= 1;
+                        self.usage.value_bytes -= row.len;
+                        removals.remove(&mut self.keys, row);
+                    });
+                    removals.publish(&mut self.keys);
+                }
             }
         }
         self.sequence = sequence;
         self.highwater = change.highwater;
         Ok(())
-    }
-
-    fn delete(
-        &mut self,
-        deletes: &[u64],
-        removed: &mut Vec<Member>,
-        mut publish: impl FnMut(&Stored),
-    ) {
-        self.rows.delete_sorted(deletes.iter().copied(), |row| {
-            publish(row);
-            self.usage.entries -= 1;
-            self.usage.value_bytes -= row.len;
-            let member = self.keys.member(row);
-            if deletes.len() == 1 {
-                self.keys.remove(member);
-            } else {
-                removed.push(member);
-            }
-        });
-        self.keys.remove_all(removed);
     }
 }
 

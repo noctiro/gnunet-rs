@@ -330,7 +330,7 @@ pub(super) fn observe(
     let mut retained_names = frame.names_bytes;
     for name in frame.names.drain(..) {
         cancelled(stop)?;
-        let child = open_observed(&frame.file, original, &name)?;
+        let child = open_observed(&frame.directory, original, &name)?;
         let listed_bytes = name.native.as_encoded_bytes().len();
         let local_name = gnunet_native::os_bytes::encode_owned(name.native);
         retained_names = retained_names

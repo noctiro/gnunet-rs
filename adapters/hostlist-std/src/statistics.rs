@@ -6,7 +6,7 @@ use gnunet_client_host::{
     channel::{Channel, ConnectionStep},
 };
 use gnunet_service_runtime::clock::DeadlineGuard;
-use gnunet_service_runtime::framing::{Accounting, Budget, Class, Limits, OwnedFrame, ReadStep};
+use gnunet_service_runtime::framing::{Class, Limits, MAX_MESSAGE_SIZE, OwnedFrame, ReadStep};
 use std::{
     task::{Context, Poll},
     time::Duration,
@@ -131,16 +131,7 @@ impl Statistics {
         io: usize,
     ) -> Result<Self, Error> {
         let clock = source.clock();
-        let limits = Limits {
-            frame_bytes: 65535,
-            ordinary: Budget {
-                frames: 1,
-                bytes: 65535,
-            },
-            reserved: Budget::default(),
-            accounting: Accounting::Retained,
-            io_slice_bytes: io,
-        };
+        let limits = Limits::single_frame(MAX_MESSAGE_SIZE, io);
         Ok(Self {
             channel: Channel::new(source, limits)?,
             clock,

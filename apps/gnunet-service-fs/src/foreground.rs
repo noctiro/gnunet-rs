@@ -4,10 +4,7 @@ mod gap;
 
 use self::datastore::DatastoreSlot;
 use crate::{
-    Cause,
-    control::Signals,
-    lifecycle::{Cleanup, Resolver},
-    peer,
+    Cause, peer,
     settings::{Settings, filled},
 };
 use gnunet_cadet_host::{
@@ -43,12 +40,14 @@ use gnunet_fs_host::{
 };
 use gnunet_pils::{HelloLimits, client::Instance as PilsInstance};
 use gnunet_pils_host::client::{Client as PilsClient, Limits as PilsLimits};
-use gnunet_program_host::{reporting::Reporter, shared_clock::SharedClock};
+use gnunet_program_host::{
+    broker::ResolverCleanup, reporting::Reporter, shared_clock::SharedClock,
+};
 use gnunet_resolver_broker::{LiveConfiguration, broker, native_profile};
 use gnunet_service_runtime::{
     BoundListeners, accepted::SocketEvent, clock::RuntimeClock, private_parents,
 };
-use gnunet_service_startup::ControlReceiver;
+use gnunet_service_startup::{ControlReceiver, StopError, StopSignals};
 use gnunet_types::Error as ProtocolError;
 use std::{
     error::Error,
@@ -104,7 +103,7 @@ pub(super) struct Inputs<'a> {
     pub parent: Option<ControlReceiver>,
     pub clock: SharedClock,
     pub reports: Reporter,
-    pub cleanup: Cleanup,
+    pub cleanup: &'a mut ResolverCleanup,
 }
 
 pub(super) async fn run<Ready: Future<Output = Result<(), crate::Cause>>>(
@@ -120,16 +119,18 @@ pub(super) async fn run<Ready: Future<Output = Result<(), crate::Cause>>>(
         reports,
         cleanup,
     } = input;
-    let mut signals = Signals::new(parent)?;
+    let mut signals = StopSignals::new(parent)?;
     if reports.failed() {
         return Ok(());
     }
     let early_stop = poll_fn(|cx| {
         reports.register(cx);
-        Poll::Ready(match signals.poll(cx) {
-            Poll::Ready(result) => result.map(|()| true),
-            Poll::Pending => Ok(false),
-        })
+        Poll::Ready(
+            match signals.poll_stop(cx).map_err(StopError::into_source) {
+                Poll::Ready(result) => result.map(|()| true),
+                Poll::Pending => Ok(false),
+            },
+        )
     })
     .await?;
     if early_stop {
@@ -145,7 +146,7 @@ pub(super) async fn run<Ready: Future<Output = Result<(), crate::Cause>>>(
         native_profile()?,
         clock.clone(),
     )?;
-    let mut resolver = Resolver::new(resolver, cleanup.clone());
+    let mut resolver = cleanup.attach(resolver, "fs.resolver.activity");
     let datastore_source =
         || EndpointSource::live(live.clone(), b"datastore", context.resolution_context());
     let datastore_timeout = settings.datastore_timeout;
@@ -447,7 +448,7 @@ pub(super) async fn run<Ready: Future<Output = Result<(), crate::Cause>>>(
         if reports.failed() {
             return Poll::Ready(Ok(()));
         }
-        signals.poll(cx)
+        signals.poll_stop(cx).map_err(StopError::into_source)
     });
     let mut shutdown = std::pin::pin!(shutdown);
     if startup_ok {
@@ -562,7 +563,7 @@ pub(super) async fn run<Ready: Future<Output = Result<(), crate::Cause>>>(
                                     }
                                 }
                             }
-                            2 if resolver_alive && !reports.failed() => match resolver.poll(cx,&reports) {
+                            2 if resolver_alive && !reports.failed() => match resolver.poll(cx, &reports, None) {
                                 Poll::Pending => {}
                                 Poll::Ready(Ok(_)) => ready = true,
                                 Poll::Ready(Err(error)) => {
@@ -645,16 +646,18 @@ pub(super) async fn run<Ready: Future<Output = Result<(), crate::Cause>>>(
                             }
                         }
                     }
-                    2 if resolver_alive && !reports.failed() => match resolver.poll(cx, &reports) {
-                        Poll::Pending => {}
-                        Poll::Ready(Ok(_)) => ready = true,
-                        Poll::Ready(Err(error)) => {
-                            failures.record(Stage::ResolverDrive, Box::new(error));
-                            resolver_alive = false;
-                            resolver.close();
-                            ready = true;
+                    2 if resolver_alive && !reports.failed() => {
+                        match resolver.poll(cx, &reports, None) {
+                            Poll::Pending => {}
+                            Poll::Ready(Ok(_)) => ready = true,
+                            Poll::Ready(Err(error)) => {
+                                failures.record(Stage::ResolverDrive, Box::new(error));
+                                resolver_alive = false;
+                                resolver.close();
+                                ready = true;
+                            }
                         }
-                    },
+                    }
                     _ => {}
                 }
             }
@@ -699,7 +702,7 @@ pub(super) async fn run<Ready: Future<Output = Result<(), crate::Cause>>>(
                                 }
                             }
                             1 if resolver_alive && !reports.failed() => {
-                                match resolver.poll(cx, &reports) {
+                                match resolver.poll(cx, &reports, None) {
                                     Poll::Pending => {}
                                     Poll::Ready(Ok(_)) => ready = true,
                                     Poll::Ready(Err(error)) => {
@@ -738,8 +741,7 @@ pub(super) async fn run<Ready: Future<Output = Result<(), crate::Cause>>>(
             )),
         );
     }
-    resolver.close();
-    if let Some(error) = cleanup.take_error() {
+    if let Some(error) = resolver.retire() {
         failures.record(Stage::ResolverClose, error);
     }
     let peer_causes = server

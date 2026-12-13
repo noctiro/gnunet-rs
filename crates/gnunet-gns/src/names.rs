@@ -1,4 +1,6 @@
-use crate::{Error, ZoneKey};
+use crate::{Error, RecordType, ZoneKey};
+use gnunet_gnsrecord::ZoneKeyType;
+use gnunet_types::base32;
 /// Local administrator's complete suffix-to-public-zone mapping.
 #[derive(Clone, Copy, Debug)]
 pub struct Mapping<'a> {
@@ -84,23 +86,10 @@ pub fn select_start_zone<'a>(
     })
 }
 fn supported_prefix(text: &str) -> bool {
-    let mut bits = 0_u64;
-    let mut n = 0;
-    for b in text.bytes().take(7) {
-        let b = match b.to_ascii_uppercase() {
-            b'O' => b'0',
-            b'I' | b'L' => b'1',
-            b'U' => b'V',
-            b => b,
-        };
-        let Some(i) = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ"
-            .iter()
-            .position(|&x| x == b)
-        else {
-            return false;
-        };
-        bits = (bits << 5) | i as u64;
-        n += 5;
-    }
-    n >= 32 && matches!(bits >> (n - 32), 65536 | 65556)
+    let Some(prefix) = text.as_bytes().first_chunk::<7>() else {
+        return false;
+    };
+    let mut kind = [0; 4];
+    base32::decode_exact(prefix, &mut kind).is_ok()
+        && ZoneKeyType::from_record_type(RecordType::new(u32::from_be_bytes(kind))).is_ok()
 }

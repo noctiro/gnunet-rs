@@ -18,7 +18,7 @@ use header::{Header, Prefix};
 
 pub(super) const SIGNATURE: &[u8; 12] = b"\0\0\0\x0cJXL \x0d\x0a\x87\x0a";
 pub(super) const HEADER_BYTES: usize = SIGNATURE.len() + EXTENDED_BOX_BYTES + 8;
-const CODESTREAM: &[u8; 2] = b"\xff\x0a";
+const CODESTREAM: &[u8; 2] = &jpxl_decode::signature::SIGNATURE_BYTES;
 const BRAND: &[u8; 4] = b"jxl ";
 
 enum FileVersion {
@@ -607,6 +607,29 @@ mod tests {
             } else {
                 assert!(fields.is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn reports_ratio_dimensions_without_requiring_a_decodable_pixel_buffer() {
+        for (bytes, dimensions) in [
+            (b"\xff\x0a\xf8\xaf".as_slice(), b"614x512".as_slice()),
+            (b"\xff\x0a\xfc\xff\xbf\x01", b"466033x262144"),
+            (b"\xff\x0a\xfe\xff\xff\xff\x1f", b"2147483648x1073741824"),
+        ] {
+            let input = Input::new(bytes, bytes.len() as u64, &mut [], |_, _: &mut [u8]| {
+                Err("unexpected read beyond the cached prefix")
+            });
+            let mut fields = Vec::new();
+            let result = visit(input, 32, &mut |kind, value| {
+                fields.push((kind, value.to_vec()));
+                Ok(())
+            });
+            assert_eq!(result, Ok(()));
+            assert_eq!(
+                fields,
+                [(112, dimensions.to_vec()), (110, b"top, left".to_vec())]
+            );
         }
     }
 

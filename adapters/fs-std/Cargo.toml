@@ -10,6 +10,7 @@ auto-share = ["network", "extraction", "tokio/sync"]
 default = []
 extraction = [
     "dep:aes",
+    "dep:base16ct",
     "dep:brotli-decompressor",
     "dep:crypto-bigint",
     "dep:crypto-primes",
@@ -26,6 +27,7 @@ extraction = [
     "dep:jpxl-decode",
     "dep:jpxl-entropy",
     "dep:md-5",
+    "dep:memchr",
     "dep:p256",
     "dep:p384",
     "dep:p521",
@@ -92,6 +94,7 @@ gnunet-types.workspace = true
 gnunet-crypto = { workspace = true, features = ["zone-keys"] }
 gnunet-datastore-host = { workspace = true, optional = true }
 aes = { workspace = true, optional = true }
+base16ct = { workspace = true, optional = true }
 crypto-bigint = { workspace = true, features = ["alloc"], optional = true }
 crypto-primes = { version = "0.7.2", default-features = false, features = ["alloc"], optional = true }
 fips203 = { workspace = true, optional = true, features = ["ml-kem-512", "ml-kem-768", "ml-kem-1024"] }
@@ -117,6 +120,7 @@ jpxl-core = { workspace = true, optional = true }
 jpxl-decode = { workspace = true, optional = true }
 jpxl-entropy = { workspace = true, optional = true }
 md-5 = { workspace = true, optional = true }
+memchr = { workspace = true, features = ["std"], optional = true }
 sha2 = { workspace = true, optional = true }
 subtle = { workspace = true, optional = true }
 zeroize = { workspace = true, features = ["alloc"], optional = true }

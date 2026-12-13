@@ -20,40 +20,10 @@ pub(super) fn parse(value: &OsStr) -> Result<[u8; 32], Box<dyn Error>> {
         .as_bytes();
     let mut peer = [0; 32];
     if text.len() == 64 {
-        let hex = |byte: u8| match byte {
-            b'0'..=b'9' => Some(byte - b'0'),
-            b'a'..=b'f' => Some(byte - b'a' + 10),
-            b'A'..=b'F' => Some(byte - b'A' + 10),
-            _ => None,
-        };
-        for (output, pair) in peer.iter_mut().zip(text.as_chunks::<2>().0) {
-            *output = hex(pair[0]).ok_or("invalid hex peer identity")? << 4
-                | hex(pair[1]).ok_or("invalid hex peer identity")?;
-        }
+        base16ct::mixed::decode(text, &mut peer).map_err(|_| "invalid hex peer identity")?;
     } else if text.len() == 52 {
-        let mut accumulator = 0_u16;
-        let mut available = 0;
-        let mut at = 0;
-        for byte in text {
-            let canonical = match byte.to_ascii_uppercase() {
-                b'O' => b'0',
-                b'I' | b'L' => b'1',
-                b'U' => b'V',
-                byte => byte,
-            };
-            let digit = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ"
-                .iter()
-                .position(|byte| *byte == canonical)
-                .ok_or("invalid GNUnet peer identity")?;
-            accumulator = ((accumulator & ((1 << available) - 1)) << 5) | digit as u16;
-            available += 5;
-            if available >= 8 {
-                available -= 8;
-                *peer.get_mut(at).ok_or("invalid peer identity length")? =
-                    (accumulator >> available) as u8;
-                at += 1;
-            }
-        }
+        gnunet::types::base32::decode_exact(text, &mut peer)
+            .map_err(|_| "invalid GNUnet peer identity")?;
     } else {
         return Err("expected a 52-character GNUnet peer identity or 64 hex digits".into());
     }
@@ -69,12 +39,35 @@ pub(super) fn parse(value: &OsStr) -> Result<[u8; 32], Box<dyn Error>> {
     feature = "reclaim",
     feature = "regex"
 ))]
-pub(super) fn hexadecimal(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        output.push(char::from(HEX[usize::from(*byte >> 4)]));
-        output.push(char::from(HEX[usize::from(*byte & 15)]));
+pub(super) use base16ct::lower::encode_string as hexadecimal;
+
+#[cfg(all(test, feature = "vpn"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_and_vpn_accept_the_same_peer_spellings() -> Result<(), Box<dyn Error>> {
+        let expected = std::array::from_fn(|index| index as u8);
+        for text in [
+            "000G40R40M30E209185GR38E1W8124GK2GAHC5RR34D1P70X3RFG",
+            "oooG4oR4om3oE209i85GR38ElW8124GK2GAHC5RR34D1P70X3RFZ",
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+            "000102030405060708090A0b0C0d0E0f101112131415161718191A1b1C1d1E1f",
+        ] {
+            assert_eq!(parse(OsStr::new(text))?, expected);
+            assert_eq!(gnunet::vpn::parse_peer_identity(text)?, expected);
+        }
+        for text in [
+            "short",
+            "+00102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+            "000G40R40M30E209185GR38E1W8124GK2GAHC5RR34D1P70X3RF!",
+        ] {
+            assert!(parse(OsStr::new(text)).is_err());
+            assert_eq!(
+                gnunet::vpn::parse_peer_identity(text),
+                Err(gnunet::types::Error::InvalidInput)
+            );
+        }
+        Ok(())
     }
-    output
 }

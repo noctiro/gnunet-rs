@@ -65,11 +65,15 @@ impl<const N: usize> ReceiveAhead<N> {
         })
     }
 
-    pub(in crate::framing) fn poll(
+    pub(in crate::framing) fn poll_bounded<R: AsyncRead + Unpin, E: From<FrameReadError>>(
         &mut self,
-        reader: &mut FrameReader,
+        reader: &mut FrameReader<R>,
         cx: &mut Context<'_>,
-    ) -> Poll<Result<BufferedReadStep, FrameReadError>> {
+        storage_limit: impl FnOnce() -> Result<usize, E>,
+    ) -> Poll<Result<BufferedReadStep, E>> {
+        if !reader.is_reading() {
+            return Poll::Pending;
+        }
         let mut native_bytes = 0;
         if self.pending.is_empty() {
             let limit = N.min(usize::from(reader.bounds.slice));
@@ -77,7 +81,9 @@ impl<const N: usize> ReceiveAhead<N> {
             // staging if this read cannot cross the rest of the header.
             if !matches!(reader.phase, Phase::Header(used) if limit > usize::from(HEADER_BYTES - used))
             {
-                return reader.poll_read(cx).map_ok(BufferedReadStep::from_native);
+                return reader
+                    .poll_read_bounded(cx, storage_limit)
+                    .map_ok(BufferedReadStep::from_native);
             }
             let mut buffer = ReadBuf::new(&mut self.bytes[..limit]);
             match Pin::new(&mut reader.source).poll_read(cx, &mut buffer) {
@@ -85,29 +91,78 @@ impl<const N: usize> ReceiveAhead<N> {
                     reader.trim_idle();
                     return Poll::Pending;
                 }
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(reader.read_error(error))),
+                Poll::Ready(Err(error)) => {
+                    return Poll::Ready(Err(reader.read_error(error).into()));
+                }
                 Poll::Ready(Ok(())) => native_bytes = buffer.filled().len(),
             }
             if native_bytes == 0 {
-                return Poll::Ready(reader.end_input().map(BufferedReadStep::from_native));
+                return Poll::Ready(
+                    reader
+                        .end_input()
+                        .map(BufferedReadStep::from_native)
+                        .map_err(E::from),
+                );
             }
             self.pending = 0..native_bytes;
         }
 
-        let n = match reader.feed(&self.bytes[self.pending.clone()]) {
-            Ok(n) => n,
+        let consumed = match reader.feed(&self.bytes[self.pending.clone()], storage_limit) {
+            Ok(count) => count,
             Err(error) => {
                 self.bytes[self.pending.clone()].zeroize();
                 self.pending = 0..0;
                 return Poll::Ready(Err(error));
             }
         };
-        let end = self.pending.start + n;
+        let end = self.pending.start + consumed;
         self.bytes[self.pending.start..end].zeroize();
         self.pending.start = end;
         Poll::Ready(Ok(BufferedReadStep::Progress {
             native_bytes,
             complete: matches!(reader.phase, Phase::Ready(_)),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::framing::ReadBounds;
+    use std::task::Waker;
+
+    #[test]
+    fn staged_successor_uses_its_own_allowance_and_refusal_wipes_the_rest() -> Result<(), Error> {
+        let first = [0, 5, 0, 99, 1];
+        let second = [0, 9, 0, 99, 2, 3, 4, 5, 6];
+        let input = [first.as_slice(), &second, &first].concat();
+        let mut reader = ReadBounds::new(HEADER_LEN..=32, 32)?.bind(input.as_slice());
+        let mut ahead = ReceiveAhead::<32>::new(32)?;
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            ahead.poll_bounded(&mut reader, &mut context, || Ok::<_, FrameReadError>(first.len())),
+            Poll::Ready(Ok(BufferedReadStep::Progress { native_bytes, complete: true })) if native_bytes == input.len()
+        ));
+        assert_eq!(reader.retained_bytes(), first.len());
+        assert_eq!(reader.frame(), Some(first.as_slice()));
+        assert!(ahead.bytes[..first.len()].iter().all(|&byte| byte == 0));
+        assert!(
+            ahead
+                .poll_bounded(&mut reader, &mut context, || Err(
+                    FrameReadError::Allocation
+                ))
+                .is_pending()
+        );
+        assert!(reader.release());
+        assert!(matches!(
+            ahead.poll_bounded(&mut reader, &mut context, || Ok(second.len() - 1)),
+            Poll::Ready(Err(FrameReadError::Allocation))
+        ));
+        assert!(!reader.is_reading());
+        assert_eq!(reader.retained_bytes(), 0);
+        assert!(reader.is_erased());
+        assert!(ahead.pending.is_empty());
+        assert!(ahead.bytes.iter().all(|&byte| byte == 0));
+        Ok(())
     }
 }

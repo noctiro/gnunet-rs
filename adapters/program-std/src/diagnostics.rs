@@ -12,12 +12,12 @@ use std::{
 /// GNUNET_b2s: SHA512 arbitrary bytes, then the first eight Crockford characters.
 #[must_use]
 pub fn bytes_short(bytes: &[u8]) -> Vec<u8> {
-    base32(&Sha512::digest(bytes))[..8].to_vec()
+    short_prefix(&Sha512::digest(bytes), 8)
 }
 /// GNUNET_h2s/h2s2: first eight characters of the already-computed hash.
 #[must_use]
 pub fn hash_short(hash: &[u8; 64]) -> Vec<u8> {
-    base32(hash)[..8].to_vec()
+    short_prefix(hash, 8)
 }
 /// GNUNET_h2s_full: complete103-character encoding of a512-bit hash.
 #[must_use]
@@ -27,23 +27,30 @@ pub fn hash_full(hash: &[u8; 64]) -> Vec<u8> {
 /// GNUNET_p2s/p2s2/e2s/e2s2: hash the complete32-byte public key, then six chars.
 #[must_use]
 pub fn public_key_short(key: &[u8; 32]) -> Vec<u8> {
-    base32(&Sha512::digest(key))[..6].to_vec()
+    short_prefix(&Sha512::digest(key), 6)
 }
 /// GNUNET_sh2s: first six encoded characters of a256-bit short hash.
 #[must_use]
 pub fn short_hash_short(hash: &[u8; 32]) -> Vec<u8> {
-    base32(hash)[..6].to_vec()
+    short_prefix(hash, 6)
 }
 /// GNUNET_uuid2s: first six encoded characters of a16-byte UUID.
 #[must_use]
 pub fn uuid_short(uuid: &[u8; 16]) -> Vec<u8> {
-    base32(uuid)[..6].to_vec()
+    short_prefix(uuid, 6)
 }
 /// GNUNET_i2s/i2s2: four characters of the raw peer public key, or literal NULL.
 #[must_use]
 pub fn peer_short(key: Option<&[u8; 32]>) -> Vec<u8> {
-    key.map_or_else(|| b"NULL".to_vec(), |v| base32(v)[..4].to_vec())
+    key.map_or_else(|| b"NULL".to_vec(), |key| short_prefix(key, 4))
 }
+
+fn short_prefix(bytes: &[u8], digits: usize) -> Vec<u8> {
+    let mut prefix = base32(&bytes[..5]);
+    prefix.truncate(digits);
+    prefix
+}
+
 /// GNUNET_i2s_full: complete52-character raw peer public key encoding. The C
 /// pointer must be nonnull; the reference here makes that requirement explicit.
 #[must_use]

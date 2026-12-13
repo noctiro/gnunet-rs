@@ -1,7 +1,10 @@
 //! Independent source-derived policy, formatting and owner lifetime boundaries.
 use gnunet_program_host::{
+    diagnostics,
     logging::{Environment, Logger, Stamp, base32},
     policy::{CallSite, CallSiteCache, Level, Policy},
+    reporting::{Reported, Reporter},
+    shared_clock::SharedClock,
 };
 use std::{cell::RefCell, io, rc::Rc};
 fn site<'a>(component: Option<&'a [u8]>, line: i32) -> CallSite<'a> {
@@ -12,6 +15,20 @@ fn site<'a>(component: Option<&'a [u8]>, line: i32) -> CallSite<'a> {
         line,
     }
 }
+#[test]
+fn diagnostic_ids_take_the_correct_raw_or_hashed_prefix() {
+    let peer = std::array::from_fn(|index| index as u8);
+    assert_eq!(diagnostics::peer_short(Some(&peer)), b"000G");
+    assert_eq!(diagnostics::peer_short(None), b"NULL");
+    assert_eq!(diagnostics::short_hash_short(&peer), b"000G40");
+    assert_eq!(diagnostics::public_key_short(&peer), b"7PAEX9");
+    assert_eq!(diagnostics::bytes_short(&peer), b"7PAEX94W");
+    assert_eq!(
+        diagnostics::peer_full(&peer),
+        b"000G40R40M30E209185GR38E1W8124GK2GAHC5RR34D1P70X3RFG"
+    );
+}
+
 #[test]
 fn source_levels_invalid_threshold_and_case_names_are_not_an_ordinal_enum() -> io::Result<()> {
     assert_eq!(Level::parse(None), Level::UNSPECIFIED);
@@ -177,6 +194,38 @@ fn scope_journal_message_custom_order_and_stale_tokens_are_real_owner_operations
     logger.logger_remove(one)?;
     Ok(())
 }
+#[test]
+fn service_failure_uses_the_selected_route_once_and_preserves_the_original_cause()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut logger = Logger::new(b"owned", 42, false)?;
+    logger.setup(
+        b"owned",
+        Some(b"ERROR"),
+        None,
+        &Environment::default(),
+        &Stamp::controlled_utc(1_700_000_000, 0)?,
+    )?;
+    let messages = Rc::new(RefCell::new(Vec::new()));
+    let captured = Rc::clone(&messages);
+    let _registration =
+        logger.logger_add(move |record| captured.borrow_mut().push(record.message.to_vec()))?;
+    let reports = Reporter::new(logger, SharedClock::native(1)?);
+    reports.finish_service("owned.failure", "owned", Ok(()))?;
+    let error = reports
+        .finish_service(
+            "owned.failure",
+            "owned",
+            Err(io::Error::other("failed").into()),
+        )
+        .err()
+        .ok_or("lost terminal error")?;
+    assert!(error.is::<Reported>());
+    assert!(error.source().is_some_and(|cause| cause.is::<io::Error>()));
+    assert_eq!(error.to_string(), "failed");
+    assert_eq!(*messages.borrow(), [b"owned: failed\n".to_vec()]);
+    Ok(())
+}
+
 #[test]
 fn bulk_threshold_is_strict_and_first_component_and_kind_survive_other_callers() -> io::Result<()> {
     let stamp = Stamp::controlled_utc(1_700_000_000, 0)?;

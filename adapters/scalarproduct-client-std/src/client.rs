@@ -91,16 +91,7 @@ impl Client {
         }
         drop(order);
         original.check(source.clock().as_ref())?;
-        let native = framing::Limits {
-            frame_bytes: limits.frame_bytes,
-            ordinary: framing::Budget {
-                frames: 1,
-                bytes: limits.frame_bytes,
-            },
-            reserved: framing::Budget::default(),
-            accounting: framing::Accounting::Retained,
-            io_slice_bytes: limits.io_slice_bytes,
-        };
+        let native = framing::Limits::single_frame(limits.frame_bytes, limits.io_slice_bytes);
         let channel = Channel::new(source.duplicate()?, native)?;
         Ok(Self {
             source,

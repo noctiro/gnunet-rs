@@ -63,6 +63,13 @@ zero (which opens no connection). An unconfirmed update is never replayed.
 GET and SET use a ten-second operation deadline and a separate cleanup bound.
 A stopped or failed command may already have emitted rows.
 
+## PEERSTORE input
+
+`gnunet-cli peerstore store UNIXPATH SUBSYSTEM PEER KEY VALUE_FILE` reads
+up to 65,535 bytes from a regular file before starting the IPC timeout.
+Larger inputs fail. On Unix a named pipe is rejected without waiting for
+a writer. Ordinary filesystem operations can still block.
+
 ## Installed file-sharing commands
 
 ```sh

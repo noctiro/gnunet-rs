@@ -26,6 +26,16 @@ fn serialization_counts_each_escaped_newline_against_the_output_limit() -> Resul
         Ok(config)
     };
     assert_eq!(make_config(expected.len())?.serialize()?, expected);
+    let config = make_config(expected.len())?;
+    assert_eq!(
+        config.serialize_bounded(expected.len())?.as_deref(),
+        Some(expected.as_slice())
+    );
+    assert_eq!(config.serialize_bounded(expected.len() - 1)?, None);
+    assert!(matches!(
+        make_config(expected.len() - 1)?.serialize_bounded(1),
+        Err(Error::Capacity)
+    ));
     assert!(matches!(
         make_config(expected.len() - 1)?.serialize(),
         Err(Error::Capacity)
@@ -44,6 +54,20 @@ fn serialization_counts_each_escaped_newline_against_the_output_limit() -> Resul
         make_config(diagnostic.len() - 1)?.serialize_diagnostics(),
         Err(Error::Capacity)
     ));
+    Ok(())
+}
+
+#[test]
+fn bounded_image_preserves_order_and_skips_installation_paths() -> Result<()> {
+    let mut config = Configuration::default();
+    assert_eq!(config.serialize_bounded(0)?, Some(Vec::new()));
+    config.set_value(b"paths", b"PREFIX", Some(b"ignored"))?;
+    config.set_value(b"paths", b"custom", Some(b"kept"))?;
+    config.set_value(b"other", b"raw", Some(b"\xff\n"))?;
+    let image = config.serialize()?;
+    assert!(!image.windows(7).any(|part| part == b"ignored"));
+    assert_eq!(config.serialize_bounded(image.len() - 1)?, None);
+    assert_eq!(config.serialize_bounded(image.len())?, Some(image));
     Ok(())
 }
 

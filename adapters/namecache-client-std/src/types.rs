@@ -1,5 +1,5 @@
 use crate::{AbsoluteTime, Epoch, Error, Operation, OwnedSignedFrame, ipc};
-use gnunet_service_runtime::framing::{Accounting, Budget, Limits as Framing};
+use gnunet_service_runtime::framing::Limits as Framing;
 use gnunet_types::Error as Fault;
 use gnunet_wire::official::{FrameInput, MAX_MESSAGE_SIZE};
 use std::{fmt, io, time::Duration};
@@ -55,16 +55,7 @@ impl Limits {
         self.framing().validate()
     }
     pub(crate) fn framing(self) -> Framing {
-        Framing {
-            frame_bytes: self.frame_bytes,
-            ordinary: Budget {
-                frames: 1,
-                bytes: self.frame_bytes,
-            },
-            reserved: Budget::default(),
-            accounting: Accounting::Retained,
-            io_slice_bytes: self.io_slice_bytes,
-        }
+        Framing::single_frame(self.frame_bytes, self.io_slice_bytes)
     }
 }
 /// Actual request kind; replies are matched by both original RID and kind.

@@ -70,6 +70,18 @@ impl Default for Limits {
     }
 }
 
+impl Limits {
+    pub(crate) fn check_value(&self, input: &[u8]) -> Result<(), Error> {
+        if input.contains(&0) {
+            return Err(Error::InvalidInput);
+        }
+        if input.len() > self.max_value_bytes {
+            return Err(Error::Capacity);
+        }
+        Ok(())
+    }
+}
+
 /// Official dirty indication. As in the pinned C implementation, setting a
 /// value alone does not change this flag; section removal and writes do.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -523,15 +535,6 @@ impl Configuration {
     pub fn have_value(&self, section: &[u8], key: &[u8]) -> bool {
         self.get(section, key).is_some()
     }
-    fn checked_string(&self, input: &[u8]) -> Result<(), Error> {
-        if input.contains(&0) {
-            return Err(Error::InvalidInput);
-        }
-        if input.len() > self.limits.max_value_bytes {
-            return Err(Error::Capacity);
-        }
-        Ok(())
-    }
     /// Set raw bytes or remove a value with `None`. Case-insensitive replacement
     /// preserves the first key/section spelling and list position. A new key is
     /// inserted at its section's front. Refusal changes no configuration state.
@@ -866,7 +869,7 @@ impl Configuration {
         let index = match self.section_index(name, &self.case_context.snapshot()) {
             Some(index) => index,
             None => {
-                self.checked_string(name)?;
+                self.limits.check_value(name)?;
                 self.insert_section(name, Vec::new())?
             }
         };
@@ -1233,19 +1236,48 @@ impl Configuration {
     pub fn serialize(&self) -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();
         let limit = self.limits.max_expanded_bytes;
+        self.visit_ini(&self.case_context.snapshot(), |parts| {
+            text(&mut out, limit, parts)
+        })?;
+        Ok(out)
+    }
+
+    /// Encode the same image as [`Self::serialize`] only if it fits `max_bytes`.
+    /// Returns `None` without allocating the image if only the caller's budget
+    /// is exceeded. The configuration's own capacity error takes precedence.
+    pub fn serialize_bounded(&self, max_bytes: usize) -> Result<Option<Vec<u8>>, Error> {
         let profile = self.case_context.snapshot();
+        let mut size = 0;
+        self.visit_ini(&profile, |parts| {
+            size = text_size(size, self.limits.max_expanded_bytes, parts)?;
+            Ok(())
+        })?;
+        if size > max_bytes {
+            return Ok(None);
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(size).map_err(|_| Error::Capacity)?;
+        self.visit_ini(&profile, |parts| text(&mut out, size, parts))?;
+        Ok(Some(out))
+    }
+
+    fn visit_ini(
+        &self,
+        profile: &CaseSnapshot,
+        mut emit: impl FnMut(&[&[u8]]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         for section in self.sections() {
-            text(&mut out, limit, &[b"[", &section.name, b"]\n"])?;
+            emit(&[b"[", &section.name, b"]\n"])?;
             for entry in &section.entries {
                 if let Some(value) = entry.value()
-                    && !skip(&section.name, entry.key(), &profile)
+                    && !skip(&section.name, entry.key(), profile)
                 {
-                    write_assignment(&mut out, limit, entry.key(), value)?;
+                    write_assignment(&mut emit, entry.key(), value)?;
                 }
             }
-            text(&mut out, limit, &[b"\n"])?;
+            emit(&[b"\n"])?;
         }
-        Ok(out)
+        Ok(())
     }
     /// Publish synced official text through a sibling file. Existing symlinks
     /// resolve to their target; Unix mode or Windows destination ACLs are retained.
@@ -2036,19 +2068,18 @@ fn skip(section: &[u8], key: &[u8], case: &CaseSnapshot) -> bool {
         .any(|name| case.equals(name, key))
 }
 fn write_assignment(
-    output: &mut Vec<u8>,
-    limit: usize,
+    mut emit: impl FnMut(&[&[u8]]) -> Result<(), Error>,
     key: &[u8],
     value: &[u8],
 ) -> Result<(), Error> {
-    text(output, limit, &[key, b" = "])?;
+    emit(&[key, b" = "])?;
     for (index, line) in value.split(|&byte| byte == b'\n').enumerate() {
         if index != 0 {
-            text(output, limit, &[b"\\n"])?;
+            emit(&[b"\\n"])?;
         }
-        text(output, limit, &[line])?;
+        emit(&[line])?;
     }
-    text(output, limit, &[b"\n"])
+    emit(&[b"\n"])
 }
 
 fn open_regular(path: &Path) -> Result<fs::File, Error> {
@@ -2110,7 +2141,7 @@ impl Configuration {
         cache: &mut BinaryPathCache,
         installation: impl FnOnce() -> Result<Cow<'installation, Installation>, Error>,
     ) -> Result<PathBuf, Error> {
-        self.checked_string(program)?;
+        self.limits.check_value(program)?;
         if let Some(path) = crate::explicit_program_path(program, &ProcessEnvironment)? {
             return Ok(path);
         }
@@ -2311,7 +2342,7 @@ impl Configuration {
                             )?;
                         }
                     }
-                    write_assignment(&mut out, limit, entry.key(), value)?;
+                    write_assignment(|parts| text(&mut out, limit, parts), entry.key(), value)?;
                 }
                 text(&mut out, limit, &[b"\n"])?;
             }
@@ -2328,13 +2359,17 @@ impl Configuration {
         Ok(out)
     }
 }
-pub(crate) fn text(output: &mut Vec<u8>, limit: usize, parts: &[&[u8]]) -> Result<(), Error> {
-    let size = parts.iter().try_fold(output.len(), |n, p| {
-        n.checked_add(p.len()).ok_or(Error::Capacity)
+fn text_size(start: usize, limit: usize, parts: &[&[u8]]) -> Result<usize, Error> {
+    let size = parts.iter().try_fold(start, |total, part| {
+        total.checked_add(part.len()).ok_or(Error::Capacity)
     })?;
     if size > limit {
         return Err(Error::Capacity);
     }
+    Ok(size)
+}
+pub(crate) fn text(output: &mut Vec<u8>, limit: usize, parts: &[&[u8]]) -> Result<(), Error> {
+    text_size(output.len(), limit, parts)?;
     for part in parts {
         output.extend_from_slice(part);
     }

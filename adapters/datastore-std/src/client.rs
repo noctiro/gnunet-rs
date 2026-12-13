@@ -10,9 +10,7 @@ use gnunet_client_host::channel::{Channel, ConnectionStep};
 pub use gnunet_client_host::{ConnectError as Error, EndpointSource};
 use gnunet_service_runtime::{
     clock::RuntimeClock,
-    framing::{
-        Accounting, Budget, Class, Limits as FrameLimits, OwnedFrame, ReadStep, ReceiveStorage,
-    },
+    framing::{Class, Limits as FrameLimits, OwnedFrame, ReadStep, ReceiveStorage},
 };
 use gnunet_types::{Duration as Timeout, Error as ProtocolError, MonoInstant};
 use gnunet_wire::official::MAX_MESSAGE_SIZE;
@@ -51,16 +49,7 @@ impl Default for Limits {
 }
 impl Limits {
     fn framing(self) -> FrameLimits {
-        FrameLimits {
-            frame_bytes: self.frame_bytes,
-            ordinary: Budget {
-                frames: 1,
-                bytes: self.frame_bytes,
-            },
-            reserved: Budget::default(),
-            accounting: Accounting::Retained,
-            io_slice_bytes: self.io_slice_bytes,
-        }
+        FrameLimits::single_frame(self.frame_bytes, self.io_slice_bytes)
     }
 }
 struct Answer<'a> {

@@ -157,17 +157,12 @@ fn query_index(query: QueryId<'_>) -> u32 {
 
 fn reclaim_index<K: Eq + std::hash::Hash, V>(index: &mut HashMap<K, V>) {
     const WARM_INDEX: usize = 4;
-    let len = index.len();
-    let target = (2 * len).max(WARM_INDEX);
-    if len == 0 && index.capacity() > WARM_INDEX {
-        *index = HashMap::new();
-    } else if len != 0 && target <= index.capacity() / 2 {
-        let mut compact = HashMap::new();
-        if compact.try_reserve(target).is_ok() {
-            compact.extend(index.drain());
-            *index = compact;
-        }
-    }
+    let floor = if index.is_empty() && index.capacity() > WARM_INDEX {
+        0
+    } else {
+        WARM_INDEX
+    };
+    gnunet_service_runtime::reclaim_sparse_index(index, floor);
 }
 
 impl<'d, 'q> Callbacks<'d, 'q> {

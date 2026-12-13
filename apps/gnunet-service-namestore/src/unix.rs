@@ -1,5 +1,5 @@
 //! Unix capture, detach and privileges around the shared NAMESTORE loop.
-use super::{Failure, early, finish, foreground, lifecycle, settings};
+use super::{Failure, early, finish, foreground, settings};
 pub(super) fn run() -> Result<(), Failure> {
     use gnunet_program_host::{
         logging::Logger,
@@ -68,7 +68,7 @@ pub(super) fn run() -> Result<(), Failure> {
         logger.refresh_process_after_fork();
     }
     let reports = Reporter::new(logger, clock.clone());
-    let cleanup = lifecycle::Cleanup::default();
+    let mut cleanup = gnunet_program_host::broker::ResolverCleanup::default();
     let result = (|| -> Result<(), Failure> {
         if let Some(notice) = notice {
             reports.warning(
@@ -131,7 +131,7 @@ pub(super) fn run() -> Result<(), Failure> {
                 parent,
                 clock: clock.clone(),
                 reports: reports.clone(),
-                cleanup: cleanup.clone(),
+                cleanup: &mut cleanup,
             },
             async {
                 child.ready()?;
@@ -139,7 +139,8 @@ pub(super) fn run() -> Result<(), Failure> {
             },
         ))
     })();
-    let result = service::retain_diagnostic(cleanup.finish(result), reports.take_error());
+    let result =
+        service::retain_diagnostic(cleanup.finish("NAMESTORE", result), reports.take_error());
     let result = child
         .finish(result)
         .map_err(|error| Box::new(error) as Failure);

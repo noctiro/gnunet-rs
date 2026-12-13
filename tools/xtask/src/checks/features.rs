@@ -191,7 +191,16 @@ fn validate_metadata_codec_boundary(meta: &Value) -> CheckResult<()> {
         (
             "gnunet-compression",
             "alloc",
-            &["dep:miniz_oxide", "miniz_oxide/with-alloc"][..],
+            &[
+                "dep:gnunet-types",
+                "dep:miniz_oxide",
+                "miniz_oxide/with-alloc",
+            ][..],
+        ),
+        (
+            "gnunet-compression",
+            "fixed-zlib",
+            &["dep:gnunet-types", "dep:miniz_oxide"][..],
         ),
         (
             "gnunet-setu",

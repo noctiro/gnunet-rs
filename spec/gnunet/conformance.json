@@ -715,7 +715,6 @@
         "apps/gnunet-core/Cargo.toml",
         "apps/gnunet-core/README.md",
         "apps/gnunet-core/src/bounds.rs",
-        "apps/gnunet-core/src/control.rs",
         "apps/gnunet-core/src/early.rs",
         "apps/gnunet-core/src/foreground.rs",
         "apps/gnunet-core/src/main.rs",
@@ -1282,7 +1281,7 @@
       "scope": "Official PUT/GET/RESULT routing, bloom/result filters, replication, paths and block validation.",
       "reference_source": "src/service/dht/meson.build",
       "implementation_files": [
-        "adapters/dht-client-std/src/physical.rs",
+        "adapters/dht-client-std/src/lib.rs",
         "adapters/dht-std/src/server/block_work.rs",
         "apps/gnunet-dht-get/src/main.rs",
         "apps/gnunet-dht-get/src/path.rs",

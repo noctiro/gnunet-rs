@@ -5,7 +5,7 @@ use crate::{
     Failure,
     server::{self, Mode},
 };
-use gnunet_config::Configuration;
+use gnunet_config::{Configuration, usize_or};
 use gnunet_service_runtime::{credentials::UnixAccess, service::ShutdownMode, service_options};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -38,10 +38,7 @@ pub(crate) struct ListenerSettings {
     pub grace: Duration,
 }
 fn number(c: &Configuration, section: &[u8], key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(c.get_optional_number(section, key)?
-        .map(usize::try_from)
-        .transpose()?
-        .unwrap_or(default))
+    Ok(usize_or(c.get_optional_number(section, key)?, default)?)
 }
 fn duration(
     c: &Configuration,

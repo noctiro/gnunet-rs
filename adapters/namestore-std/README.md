@@ -103,9 +103,14 @@ per connection, with frames up to 65,535 bytes. Each connection can open one
 iterator and one monitor. A monitor can retain 8 committed changes and scan 16
 rows per turn. The snapshot body is limited to 8 MiB, and input, output and
 storage lifetimes default to 30 seconds. Connection and iterator storage grows
-on admission, and the service polls only live connections. Core limits also
-bound labels, zones, record sets and retained memory. The foreground exposes
-explicit overrides.
+on admission. A bounded FIFO schedules sockets on readiness, monitor delivery,
+deadlines and shutdown. A complete input waiting for the writer stays in its
+original frame until the commit and notification obligations settle. Waiting
+writers take turns, one per available admission. Capacity waiters retry on the
+next turn without waking the service themselves. The service uses the
+[shared activity budget](../service-runtime/README.md#clocks-and-waits).
+Core limits also bound labels, zones, record sets and retained memory. The
+foreground exposes explicit overrides.
 
 `close`, `close_all`, Drop and shutdown independently retire native MQs without
 reading the clock before each pure stream's source_lost receipt. Original debt

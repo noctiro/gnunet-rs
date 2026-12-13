@@ -145,7 +145,7 @@ fn colliding_keys_preserve_exact_ranks_and_failed_insertions_leave_no_member() -
 
     let change = index.validate(Mutation::delete(&[1, 3, 5]), 5, limits.max_transaction_ops)?;
     index.transact(change, 6, limits.max_records, |_| {}, || Ok(()))?;
-    let change = index.validate(Mutation::delete(&[4]), 5, limits.max_transaction_ops)?;
+    let change = index.validate(Mutation::delete(&[1, 4]), 5, limits.max_transaction_ops)?;
     index.transact(change, 7, limits.max_records, |_| {}, || Ok(()))?;
     assert_eq!(
         index

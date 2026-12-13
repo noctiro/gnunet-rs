@@ -17,10 +17,19 @@ resolution/time cause and terminal attempts retain it on repeated polls.
 to the native TCP socket. An IP-only Resolver supplies an unscoped address;
 a source of scoped addresses must reject an IP-only observation it cannot represent.
 
-Protocol frames, partial framing cursors, acknowledgement credits, peer epochs,
-request cancellation and retry policy remain in domain owners. Socket readiness
-never reports transferred bytes or application success. `official-client` exposes
+`channel::Channel` retains the current attempt, retry timer, clock subscription
+and `Framed` socket across canceled waits. Detaching drops the current physical
+connection but permits another attempt. Closing also releases the subscription
+and prevents recovery. The domain owns acknowledgement credits, peer epochs,
+request cancellation and the decision to retry after a protocol loss. Socket
+readiness never reports transferred bytes or application success. `official-client` exposes
 this layer in the SDK; `official-statistics` additionally enables the STATISTICS host.
+
+By default a scheduled retry starts its timer on the next connection poll.
+`reserve_retry_timer` starts it immediately, without hiding the failure that
+selected the delay. `detach` drops the timer but keeps the delay;
+`detach_preserving_retry` keeps the original timer across suspension. `close`
+discards both and prevents another attempt.
 
 ## Live service configuration
 

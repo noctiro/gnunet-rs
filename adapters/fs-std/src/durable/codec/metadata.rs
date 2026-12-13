@@ -31,7 +31,7 @@ pub(super) fn put(w: &mut Writer, items: &[MetadataItem]) -> Result<(), ModelErr
             .ok_or(ModelError::Limit)
     })?;
     bound_retained(items.len(), plain_bytes)?;
-    let remaining = MAX_EVENT_BYTES - w.0.len();
+    let remaining = w.remaining();
     let max_output_bytes = remaining.saturating_sub(size_of::<u32>());
     if plain_bytes.saturating_add(md::HEADER_BYTES) > max_output_bytes {
         return Err(ModelError::Limit);
@@ -56,10 +56,7 @@ pub(super) fn put(w: &mut Writer, items: &[MetadataItem]) -> Result<(), ModelErr
         },
     )?;
     let bytes = plan.report().wire_bytes;
-    w.u32(u32::try_from(bytes).map_err(|_| ModelError::Limit)?)?;
-    let start = w.0.len();
-    crate::resize(&mut w.0, start + bytes, 0).map_err(|_| ModelError::Limit)?;
-    plan.write(&mut w.0[start..])?;
+    plan.write(w.blob_space(bytes)?)?;
     Ok(())
 }
 

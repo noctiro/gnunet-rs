@@ -281,7 +281,7 @@ pub(super) fn is_kind(kind: u16) -> bool {
     (INTENT..=RETRY_REFUSED).contains(&kind)
 }
 pub(super) fn encode_event(event: &Event<'_>) -> Result<(u16, Vec<u8>), ModelError> {
-    let mut w = codec::Writer(Vec::new());
+    let mut w = codec::Writer::new();
     w.u16(codec::VERSION)?;
     let kind = match event {
         Event::Intent {
@@ -336,13 +336,13 @@ pub(super) fn encode_event(event: &Event<'_>) -> Result<(u16, Vec<u8>), ModelErr
             RETRY_REFUSED
         }
     };
-    Ok((kind, w.0))
+    Ok((kind, w.finish()))
 }
 pub(super) fn decode_event(kind: u16, bytes: &[u8]) -> Result<Event<'_>, ModelError> {
     if bytes.len() > codec::MAX_EVENT_BYTES {
         return Err(ModelError::Limit);
     }
-    let mut r = codec::Reader(bytes);
+    let mut r = codec::Reader::new(bytes);
     if r.u16()? != codec::VERSION {
         return Err(ModelError::Version);
     }
@@ -384,9 +384,7 @@ pub(super) fn decode_event(kind: u16, bytes: &[u8]) -> Result<Event<'_>, ModelEr
         },
         _ => return Err(ModelError::Version),
     };
-    if !r.0.is_empty() {
-        return Err(ModelError::Format);
-    }
+    r.finish()?;
     Ok(event)
 }
 /// Borrow the original affirmative FS reply from its actual journal row.

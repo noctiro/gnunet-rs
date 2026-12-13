@@ -2,7 +2,11 @@
 //!
 //! Headers select an existing IDENTITY owner. Values use the normal active
 //! record text codec; this module never interprets keys or authorizes records.
-use crate::{Error, RecordType, helpers::Writer, type_name, typename_to_number};
+use crate::{
+    Error, RecordType,
+    helpers::{Fields, Writer, number},
+    type_name, typename_to_number,
+};
 use gnunet_gnsrecord::RecordFlags;
 
 /// One borrowed physical line, without its CR/LF terminator.
@@ -79,16 +83,6 @@ fn header(label: &str, owner: &str) -> Result<(), Error> {
     }
     Ok(())
 }
-fn token(text: &str) -> Result<(&str, &str), Error> {
-    let text = text.trim_start_matches(|c: char| c.is_ascii_whitespace());
-    if text.is_empty() {
-        return Err(Error::Malformed);
-    }
-    let end = text
-        .find(|c: char| c.is_ascii_whitespace())
-        .unwrap_or(text.len());
-    Ok((&text[..end], &text[end..]))
-}
 /// Decode a single bounded caller-owned line. No comment/escape/private syntax
 /// is added. A record without a preceding header is rejected by its stream owner.
 pub fn parse(text: &str) -> Result<Line<'_>, Error> {
@@ -105,12 +99,11 @@ pub fn parse(text: &str) -> Result<Line<'_>, Error> {
         header(label, owner)?;
         return Ok(Line::Header { label, owner });
     }
-    let (kind, rest) = token(text)?;
-    let record_type = typename_to_number(kind).ok_or(Error::Unsupported)?;
-    let (expiration, rest) = token(rest)?;
-    let expiration_time = crate::helpers::number(expiration, u64::MAX)?;
-    let (flag_text, rest) = token(rest)?;
-    let inside = flag_text
+    let mut fields = Fields::new(text);
+    let record_type = typename_to_number(fields.next()?).ok_or(Error::Unsupported)?;
+    let expiration_time = number(fields.next()?)?;
+    let inside = fields
+        .next()?
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .ok_or(Error::Malformed)?;
@@ -127,7 +120,7 @@ pub fn parse(text: &str) -> Result<Line<'_>, Error> {
     }
     // The first separator belongs to the grammar; further spaces belong to the
     // plugin value. An explicit final separator can represent an empty value.
-    let value = rest.get(1..).ok_or(Error::Malformed)?;
+    let value = fields.after_separator()?;
     Ok(Line::Record {
         record_type,
         expiration_time,
@@ -172,12 +165,8 @@ pub fn format_record(
     if value.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n')) {
         return Err(Error::Unsupported);
     }
-    let mut digits = 1usize;
-    let mut n = expiration_time;
-    while n >= 10 {
-        digits += 1;
-        n /= 10;
-    }
+    let mut buffer = itoa::Buffer::new();
+    let expiration = buffer.format(expiration_time);
     let flag_bytes = [
         (!flags.contains(RecordFlags::PRIVATE), b'p'),
         (flags.contains(RecordFlags::SUPPLEMENTAL), b'S'),
@@ -187,7 +176,7 @@ pub fn format_record(
     ];
     let needed = kind
         .len()
-        .checked_add(digits)
+        .checked_add(expiration.len())
         .and_then(|n| n.checked_add(flag_bytes.iter().filter(|(yes, _)| *yes).count()))
         .and_then(|n| n.checked_add(value.len()))
         .and_then(|n| n.checked_add(8))
@@ -199,7 +188,7 @@ pub fn format_record(
     out.bytes(b"  ")?;
     out.bytes(kind.as_bytes())?;
     out.byte(b' ')?;
-    out.number(expiration_time)?;
+    out.bytes(expiration.as_bytes())?;
     out.bytes(b" [")?;
     for (yes, byte) in flag_bytes {
         if yes {

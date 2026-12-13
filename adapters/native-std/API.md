@@ -156,6 +156,9 @@ rather than Windows search-list or per-query routing emulation.
 ## Anchored filesystem operations
 
 `filesystem::Directory` owns an original directory on Unix and Windows.
+Use `from_owned_file` to transfer a directory handle without duplicating or
+reopening it. This preserves its existing access and sharing mode. Use
+`from_source_file` when a borrowed handle needs a separate source lease.
 Children are opened, created and removed relative to that owner. Unix callers
 serialize name mutations around identity checks and name-based link/unlink
 operations. Windows captures the original file object for rename or deletion.
@@ -224,7 +227,9 @@ caller's readback budget still require exact metadata.
 native names, including isolated Windows UTF-16 surrogates. Query and record
 errors remain errors; callers bound collection and revalidate the source.
 `entry_info` observes a child without following name surrogates; `file_info`
-observes a held object. `FileIdentity` carries Unix device/inode or Windows
+observes a held object. `open_file_with_info` returns a regular file and its
+opening observation together. Recheck after reading or handing control to a
+callback. `FileIdentity` carries Unix device/inode or Windows
 volume/128-bit file ID. `FileTimes` compares original identity's native
 modification/change values, without access time or wall-clock conversion.
 

@@ -21,6 +21,8 @@ use tokio::{
 };
 use zeroize::Zeroizing;
 mod target;
+#[cfg(test)]
+mod tests;
 pub mod worker;
 use worker::{Committed, Exposure, Job, Worker};
 /// Finite CONFIG representation/persistence resources.
@@ -35,6 +37,7 @@ pub struct Limits {
     /// Maximum section/key pairs changed by one request.
     pub values: usize,
     /// Maximum concurrent admitted/waiting CONFIG request futures.
+    /// Must be in `1..=tokio::sync::Semaphore::MAX_PERMITS`.
     pub requests: usize,
 }
 impl Default for Limits {
@@ -104,6 +107,14 @@ pub struct Port {
     state: Arc<State>,
     sender: mpsc::Sender<Admission>,
 }
+
+#[derive(Clone, Copy)]
+pub(crate) struct Requests<'a> {
+    port: &'a Port,
+    output_bytes: usize,
+    json: gnunet_json::Limits,
+}
+
 impl Port {
     /// Exact original runtime clock selected for this explicit file worker.
     pub fn clock(&self) -> Arc<dyn gnunet_service_runtime::clock::RuntimeClock> {
@@ -124,8 +135,48 @@ impl Port {
     /// Actual official GET shape: nested sections for /config, flat section object
     /// for `/config/<section>`, preserving shared configuration iteration semantics.
     pub fn get(&self, section: &[u8]) -> Result<Response, Error> {
-        let configuration = self.snapshot()?;
-        let mut json = Json::new(self.state.limits.output_bytes)?;
+        self.requests().get(section)
+    }
+
+    /// Admit one immutable file job with the original deadlines. Dropping the
+    /// wait before admission writes nothing. After admission it suppresses
+    /// delivery, not publication or cleanup. The driver consumes the original
+    /// receipt, installs committed state or latches uncertainty, and releases
+    /// the serialization permit. It never replays the write.
+    pub async fn post(
+        &self,
+        section: &[u8],
+        body: &[u8],
+        until: u64,
+        hard: Instant,
+    ) -> Result<Receipt, Error> {
+        self.requests().post(section, body, until, hard).await
+    }
+
+    fn requests(&self) -> Requests<'_> {
+        Requests {
+            port: self,
+            output_bytes: self.state.limits.output_bytes,
+            json: self.state.limits.json,
+        }
+    }
+
+    pub(crate) fn bind(&self, handlers: &crate::Limits) -> Requests<'_> {
+        let mut requests = self.requests();
+        requests.output_bytes = requests.output_bytes.min(handlers.output_bytes);
+        let json = &mut requests.json;
+        json.bytes = json.bytes.min(handlers.json.bytes).min(handlers.bytes);
+        json.nodes = json.nodes.min(handlers.json.nodes);
+        json.depth = json.depth.min(handlers.json.depth);
+        json.work = json.work.min(handlers.json.work);
+        requests
+    }
+}
+
+impl Requests<'_> {
+    pub(crate) fn get(&self, section: &[u8]) -> Result<Response, Error> {
+        let configuration = self.port.snapshot()?;
+        let mut json = Json::new(self.output_bytes)?;
         json.raw(b"{")?;
         if section.is_empty() {
             let mut count = 0;
@@ -167,53 +218,42 @@ impl Port {
         json.raw(b"}")?;
         Ok(Response::json(json.bytes))
     }
-    /// Prepare a complete new configuration and actually admit one immutable file
-    /// job. The original until/hard remain attached; phases never renew them.
-    /// Dropping before channel admission writes nothing. Dropping after admission
-    /// only suppresses this HTTP callback: Driver still consumes the original
-    /// receipt, installs actual committed state or latches uncertainty, and releases
-    /// the exact serialization permit. No write is replayed into another worker.
-    pub async fn post(
+    pub(crate) async fn post(
         &self,
         section: &[u8],
         body: &[u8],
         until: u64,
         hard: Instant,
     ) -> Result<Receipt, Error> {
-        if self.state.closed.load(Ordering::Acquire) {
+        let state = &self.port.state;
+        if state.closed.load(Ordering::Acquire) {
             return Err(Fault::Closed.into());
         }
-        let request = self
-            .state
+        let request = state
             .admissions
             .clone()
             .try_acquire_owned()
             .map_err(|_| Fault::Capacity)?;
-        let gate = self
-            .state
+        let gate = state
             .gate
             .clone()
             .acquire_owned()
             .await
             .map_err(|_| Fault::Closed)?;
-        if self.state.blocked.load(Ordering::Acquire) {
+        if state.blocked.load(Ordering::Acquire) {
             return Err(Error::ConfigurationUnknown);
         }
         if Instant::now() >= hard
-            || self
-                .state
-                .clock
-                .sample()
-                .map_err(Error::Clock)?
-                .now
-                .as_micros()
-                >= until
+            || state.clock.sample().map_err(Error::Clock)?.now.as_micros() >= until
         {
             return Err(Error::Deadline);
         }
-        let mut configuration = self.state.live.snapshot()?;
-        let limits = self.state.limits;
-        parse(body, limits.json, |root| {
+        if body.len() > self.json.bytes {
+            return Err(Fault::Capacity.into());
+        }
+        let mut configuration = state.live.snapshot()?;
+        let limits = state.limits;
+        parse(body, self.json, |root| {
             let mut count = 0usize;
             if section.is_empty() {
                 for section in root.members()? {
@@ -241,11 +281,12 @@ impl Port {
             }
             Ok(())
         })?;
-        let image = Zeroizing::new(configuration.serialize().map_err(Error::Configuration)?);
-        if image.len() > limits.image_bytes {
-            return Err(Fault::Capacity.into());
-        }
-        let expected = self.state.generation.load(Ordering::Acquire);
+        let image = Zeroizing::new(
+            configuration
+                .serialize_bounded(limits.image_bytes)?
+                .ok_or(Fault::Capacity)?,
+        );
+        let expected = state.generation.load(Ordering::Acquire);
         let (reply, receiver) = oneshot::channel();
         let admission = Admission {
             expected,
@@ -257,7 +298,8 @@ impl Port {
             until,
             hard,
         };
-        self.sender
+        self.port
+            .sender
             .send(admission)
             .await
             .map_err(|_| Fault::Closed)?;
@@ -334,7 +376,7 @@ impl Driver {
         if limits.image_bytes == 0
             || limits.output_bytes == 0
             || limits.values == 0
-            || limits.requests == 0
+            || !(1..=Semaphore::MAX_PERMITS).contains(&limits.requests)
         {
             return Err(Fault::InvalidInput.into());
         }

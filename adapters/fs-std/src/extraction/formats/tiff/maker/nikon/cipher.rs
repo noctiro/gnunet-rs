@@ -1,6 +1,7 @@
 //! Nikon's MakerNote byte mask, initialized from the original note's own tags.
 
 use super::{Kind, Selection, Tiff};
+use crate::extraction::formats::split_nul;
 
 const SERIAL_NUMBER: u16 = 0x001d;
 const SHUTTER_COUNT: u16 = 0x00a7;
@@ -21,8 +22,7 @@ pub(super) enum SerialFormat {
 
 impl SerialFormat {
     fn index(self, bytes: &[u8]) -> Option<u8> {
-        let end = bytes.iter().position(|&byte| byte == 0)?;
-        let (serial, padding) = bytes.split_at(end);
+        let (serial, padding) = split_nul(bytes)?;
         if padding.iter().any(|&byte| byte != 0) {
             return None;
         }

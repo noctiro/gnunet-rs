@@ -1,5 +1,6 @@
 use crate::Error;
-use core::fmt;
+use base64ct::{Base64, Encoding};
+use core::{fmt, num::ParseIntError, str::FromStr};
 pub(crate) struct Writer<'a> {
     out: &'a mut [u8],
     at: usize,
@@ -41,18 +42,8 @@ impl<'a> Writer<'a> {
     pub fn byte(&mut self, byte: u8) -> Result<(), Error> {
         self.bytes(&[byte])
     }
-    pub fn number(&mut self, mut value: u64) -> Result<(), Error> {
-        let mut tmp = [0; 20];
-        let mut start = tmp.len();
-        loop {
-            start -= 1;
-            tmp[start] = b'0' + (value % 10) as u8;
-            value /= 10;
-            if value == 0 {
-                break;
-            }
-        }
-        self.bytes(&tmp[start..])
+    pub fn number(&mut self, value: u64) -> Result<(), Error> {
+        self.bytes(itoa::Buffer::new().format(value).as_bytes())
     }
     pub fn b32(&mut self, bytes: &[u8]) -> Result<(), Error> {
         let n = gnunet_gnsrecord::encode_base32(bytes, self.tail())?;
@@ -76,19 +67,19 @@ impl<'a> Fields<'a> {
         Self { rest: text }
     }
     pub fn next(&mut self) -> Result<&'a str, Error> {
-        let s = self
-            .rest
-            .trim_start_matches(|c: char| c.is_ascii_whitespace());
-        if s.is_empty() {
-            return Err(Error::Malformed);
-        }
-        let end = s.find(|c: char| c.is_ascii_whitespace()).unwrap_or(s.len());
-        self.rest = &s[end..];
-        Ok(&s[..end])
+        let text = self.rest();
+        let field = text
+            .split_ascii_whitespace()
+            .next()
+            .ok_or(Error::Malformed)?;
+        self.rest = &text[field.len()..];
+        Ok(field)
     }
     pub fn rest(&self) -> &'a str {
-        self.rest
-            .trim_start_matches(|c: char| c.is_ascii_whitespace())
+        self.rest.trim_ascii_start()
+    }
+    pub fn after_separator(&self) -> Result<&'a str, Error> {
+        self.rest.get(1..).ok_or(Error::Malformed)
     }
     pub fn end(&self) -> Result<(), Error> {
         if self.rest().is_empty() {
@@ -97,36 +88,18 @@ impl<'a> Fields<'a> {
             Err(Error::Malformed)
         }
     }
-    pub fn number(&mut self, maximum: u64) -> Result<u64, Error> {
-        number(self.next()?, maximum)
-    }
     pub fn u8(&mut self) -> Result<u8, Error> {
-        Ok(self.number(u8::MAX.into())? as u8)
+        number(self.next()?)
     }
     pub fn u16(&mut self) -> Result<u16, Error> {
-        Ok(self.number(u16::MAX.into())? as u16)
+        number(self.next()?)
     }
     pub fn u32(&mut self) -> Result<u32, Error> {
-        Ok(self.number(u32::MAX.into())? as u32)
+        number(self.next()?)
     }
 }
-pub(crate) fn number(text: &str, maximum: u64) -> Result<u64, Error> {
-    let text = text.strip_prefix('+').unwrap_or(text);
-    if text.is_empty() {
-        return Err(Error::Malformed);
-    }
-    let mut value = 0u64;
-    for b in text.bytes() {
-        if !b.is_ascii_digit() {
-            return Err(Error::Malformed);
-        }
-        value = value
-            .checked_mul(10)
-            .and_then(|n| n.checked_add(u64::from(b - b'0')))
-            .filter(|n| *n <= maximum)
-            .ok_or(Error::Malformed)?;
-    }
-    Ok(value)
+pub(crate) fn number<Value: FromStr<Err = ParseIntError>>(text: &str) -> Result<Value, Error> {
+    text.parse().map_err(|_| Error::Malformed)
 }
 pub(crate) fn u16_at(bytes: &[u8], at: usize) -> Result<u16, Error> {
     Ok(u16::from_be_bytes(
@@ -153,28 +126,11 @@ pub(crate) fn terminated(bytes: &[u8]) -> Result<(&[u8], &[u8]), Error> {
     let at = bytes.iter().position(|b| *b == 0).ok_or(Error::Malformed)?;
     Ok((&bytes[..at], &bytes[at + 1..]))
 }
-const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 pub(crate) fn encode_b64(data: &[u8], out: &mut Writer<'_>) -> Result<(), Error> {
-    for part in data.chunks(3) {
-        let a = part[0];
-        let b = part.get(1).copied().unwrap_or(0);
-        let c = part.get(2).copied().unwrap_or(0);
-        out.bytes(&[
-            B64[usize::from(a >> 2)],
-            B64[usize::from(((a & 3) << 4) | (b >> 4))],
-            if part.len() > 1 {
-                B64[usize::from(((b & 15) << 2) | (c >> 6))]
-            } else {
-                b'='
-            },
-            if part.len() > 2 {
-                B64[usize::from(c & 63)]
-            } else {
-                b'='
-            },
-        ])?;
-    }
-    Ok(())
+    let len = Base64::encode(data, out.tail())
+        .map_err(|_| Error::Capacity)?
+        .len();
+    out.advance(len)
 }
 fn b64_digit(byte: u8) -> Result<u8, Error> {
     match byte {

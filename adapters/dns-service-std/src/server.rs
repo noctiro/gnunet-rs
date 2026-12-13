@@ -4,7 +4,7 @@ use gnunet_service_runtime::{
     accepted::{AcceptState, AcceptedConnection, SocketEvent},
     clock::{ClockSubscription, RuntimeClock},
     credentials::UnixAccess,
-    framing::{Accounting, Budget, Framed, Limits as Framing},
+    framing::{Framed, Limits as Framing},
     service::{Listener, PeerAddress, ServiceOptions},
 };
 use gnunet_types::Error as Fault;
@@ -230,16 +230,7 @@ impl<'id> Server<'id> {
         self.report
     }
     fn framing(&self) -> Framing {
-        Framing {
-            frame_bytes: self.limits.frame_bytes,
-            ordinary: Budget {
-                frames: 1,
-                bytes: self.limits.frame_bytes,
-            },
-            reserved: Budget::default(),
-            accounting: Accounting::Retained,
-            io_slice_bytes: self.limits.io_slice_bytes,
-        }
+        Framing::single_frame(self.limits.frame_bytes, self.limits.io_slice_bytes)
     }
     /// Register both sides of canonical clock coherence; native hard limits are
     /// always checked by poll before this can wait/fail.

@@ -209,6 +209,25 @@ impl Reclamation {
         let initial_bytes = usage
             .charged()
             .map_err(|cause| refuse("reclamation-usage", cause))?;
+        let now = policy.now.as_micros();
+        if candidate.is_none()
+            && rows.len() <= policy.max_evictions
+            && self
+                .expiry
+                .iter()
+                .next_back()
+                .is_some_and(|key| key.expires <= now)
+        {
+            return Ok((
+                keys(rows, |row| row.meta.uid)?,
+                Maintenance {
+                    removed_entries: usage.entries,
+                    removed_bytes: initial_bytes,
+                    min_expiration: Some(policy.now),
+                    more: false,
+                },
+            ));
+        }
         let mut plan = Plan {
             bytes: initial_bytes,
             entries: usage.entries,
@@ -217,7 +236,6 @@ impl Reclamation {
         };
 
         let max_records = u64::try_from(max_records).unwrap_or(u64::MAX);
-        let now = policy.now.as_micros();
         let mut expiry =
             projected(self.expiry.iter(), candidate.map(Expiry::of), |key| key.uid).peekable();
         while plan.deleted.len() < policy.max_evictions {

@@ -6,17 +6,21 @@
 //! The application binds and removes the socket and owns persistent storage.
 
 use crate::IpcError;
+use gnunet_resources::reclaim_sparse;
 use gnunet_service_runtime::acl::AccessPolicy;
 use gnunet_service_runtime::connection::Connection;
-use gnunet_service_runtime::framing::{FrameReadError, FrameReader, ReadStep};
+use gnunet_service_runtime::framing::{
+    BufferedReadStep, FrameReadError, FramedRx, ReadBounds, ReceiveAhead,
+};
 use gnunet_service_runtime::local::Listener as LocalListener;
+use gnunet_service_runtime::readiness::ReadySlots;
 /// Shared host-owned listener and service policy types used by this IPC adapter.
 pub use gnunet_service_runtime::service::{Listener, PeerAddress, ServiceOptions, ShutdownMode};
 use gnunet_service_runtime::{clock::RuntimeClock, credentials::UnixAccess};
 use gnunet_statistics::{
-    ClientId, Notification, Request, SnapshotId, Statistics, encode_disconnect_confirmation,
+    ClientId, Notification, Reply, Request, SnapshotId, Statistics, encode_disconnect_confirmation,
 };
-use gnunet_types::Error;
+use gnunet_types::{Error, slot_heap};
 use gnunet_wire::official::{HEADER_LEN, MAX_MESSAGE_SIZE};
 use std::{
     collections::VecDeque,
@@ -36,6 +40,8 @@ use gnunet_service_runtime::accepted::{AcceptError, AcceptState, AcceptedConnect
 // Keep a small amount of send storage warm per idle connection. A burst may
 // use the full service budget while active but cannot reserve it while idle.
 const IDLE_SEND_REUSE_BYTES: usize = 4 * 1024;
+const EVENTS_PER_YIELD: usize = 8;
+const RECEIVE_AHEAD_BYTES: usize = 96;
 
 /// Explicit host resource and inactivity limits, in addition to core capacities.
 #[derive(Clone, Copy, Debug)]
@@ -156,7 +162,7 @@ fn replacement_limit<
 }
 
 struct Session {
-    input: FrameReader,
+    input: FramedRx<ReceiveAhead<RECEIVE_AHEAD_BYTES>>,
     client: ClientId,
     output: Output,
     deadline: Option<Instant>,
@@ -187,6 +193,7 @@ impl Session {
 
     fn retained_bytes(&self) -> Result<usize, IpcError> {
         self.input
+            .reader()
             .retained_bytes()
             .checked_add(self.output.capacity())
             .and_then(|n| {
@@ -249,18 +256,17 @@ impl Session {
         if self.get.is_some() || !self.deferred.is_empty() {
             return Poll::Pending;
         }
-        match self.input.poll_read_bounded(context, input_storage_limit) {
-            Poll::Ready(Ok(ReadStep::Progress { complete, .. })) => Poll::Ready(
-                self.progress(idle_timeout)
-                    .map(|()| complete)
-                    .map_err(CloseReason::Failure),
-            ),
-            Poll::Ready(Ok(ReadStep::Eof)) => Poll::Ready(Err(CloseReason::Eof)),
-            Poll::Ready(Err(reason)) => Poll::Ready(Err(reason)),
-            Poll::Pending => {
-                self.trim_idle_output();
-                Poll::Pending
+        match std::task::ready!(self.input.poll_read_bounded(context, input_storage_limit))? {
+            BufferedReadStep::Progress {
+                native_bytes,
+                complete,
+            } => {
+                if native_bytes != 0 {
+                    self.progress(idle_timeout).map_err(CloseReason::Failure)?;
+                }
+                Poll::Ready(Ok(complete))
             }
+            BufferedReadStep::Eof => Poll::Ready(Err(CloseReason::Eof)),
         }
     }
 }
@@ -280,8 +286,12 @@ enum Event {
 struct State<'a, const R: usize, const N: usize, const C: usize, const W: usize, const E: usize> {
     core: &'a mut Statistics<R, N, C, W, E>,
     sessions: Vec<Option<Session>>,
+    session_search_start: usize,
+    idle: slot_heap::Heap,
+    idle_ranks: Vec<slot_heap::Cell>,
     limits: Limits,
-    cursor: usize,
+    ready: ReadySlots,
+    listeners_left: std::ops::Range<usize>,
     report: Report,
     accepting: AcceptState,
     tolerant: bool,
@@ -308,6 +318,56 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
 impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: usize>
     State<'_, R, N, C, W, E>
 {
+    fn new(
+        core: &mut Statistics<R, N, C, W, E>,
+        limits: Limits,
+        tolerant: bool,
+        unix_access: UnixAccess,
+    ) -> Result<State<'_, R, N, C, W, E>, IpcError> {
+        let baseline = core.external_retained_bytes();
+        let external = baseline
+            .checked_add(ReadySlots::storage_commitment_bytes(0)?)
+            .ok_or(Error::Overflow)?;
+        let ready = ReadySlots::new(limits.max_connections)?;
+        core.set_external_retained_bytes(external)?;
+        Ok(State {
+            core,
+            sessions: Vec::new(),
+            session_search_start: 0,
+            idle: slot_heap::Heap::default(),
+            idle_ranks: Vec::new(),
+            limits,
+            ready,
+            listeners_left: 0..0,
+            report: Report::default(),
+            accepting: AcceptState::default(),
+            tolerant,
+            unix_access,
+            external,
+            baseline,
+        })
+    }
+
+    fn unregister(&mut self, index: usize) -> Result<(), IpcError> {
+        let old = self.ready.retained_bytes()?;
+        self.ready.remove(index);
+        self.account(old, self.ready.retained_bytes()?)
+    }
+
+    fn connect(&mut self, index: usize) -> Result<ClientId, IpcError> {
+        let old = self.ready.retained_bytes()?;
+        let limit = replacement_limit(self.core, old)?;
+        drop(self.ready.register_bounded(index, limit)?);
+        self.account(old, self.ready.retained_bytes()?)?;
+        match self.core.connect() {
+            Ok(client) => Ok(client),
+            Err(error) => {
+                self.unregister(index)?;
+                Err(error.into())
+            }
+        }
+    }
+
     fn close(
         &mut self,
         index: usize,
@@ -315,12 +375,14 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
         closed: &mut impl FnMut(ServiceEvent),
     ) -> Result<(), IpcError> {
         let session = self.sessions[index].take().ok_or(Error::Stale)?;
+        self.update_idle(index);
         let client = session.client;
         self.core.disconnect(client)?;
         let bytes = session.retained_bytes()?;
         drop(session);
-        self.external = self.external.checked_sub(bytes).ok_or(Error::Overflow)?;
-        self.core.set_external_retained_bytes(self.external)?;
+        self.unregister(index)?;
+        self.account(bytes, 0)?;
+        self.release_slot(index)?;
         increment(&mut self.report.closed)?;
         self.accepting.client_closed();
         closed(ServiceEvent::Closed(SessionClosed {
@@ -328,6 +390,36 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
             reason,
         }));
         Ok(())
+    }
+    fn close_all(&mut self, closed: &mut impl FnMut(ServiceEvent)) -> Result<(), IpcError> {
+        for index in 0..self.sessions.len() {
+            if self.sessions.get(index).is_some_and(Option::is_some) {
+                self.close(index, CloseReason::Shutdown, closed)?;
+            }
+        }
+        Ok(())
+    }
+    fn release_slot(&mut self, index: usize) -> Result<(), IpcError> {
+        self.session_search_start = self.session_search_start.min(index);
+        if index + 1 != self.sessions.len() {
+            return Ok(());
+        }
+        let old = self.slot_bytes();
+        while self.sessions.last().is_some_and(Option::is_none) {
+            self.sessions.pop();
+        }
+        self.idle_ranks.truncate(self.sessions.len());
+        reclaim_sparse(&mut self.sessions);
+        reclaim_sparse(&mut self.idle_ranks);
+        let new = self.slot_bytes();
+        if old != new {
+            self.account(old, new)?;
+        }
+        Ok(())
+    }
+    fn slot_bytes(&self) -> usize {
+        self.sessions.capacity() * size_of::<Option<Session>>()
+            + self.idle_ranks.capacity() * size_of::<slot_heap::Cell>()
     }
     fn account(&mut self, old: usize, new: usize) -> Result<(), IpcError> {
         let total = self
@@ -344,6 +436,7 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
         old: usize,
         needed: usize,
         maximum: usize,
+        spare: usize,
     ) -> Result<Vec<T>, IpcError> {
         if needed > maximum {
             return Err(Error::Capacity.into());
@@ -351,7 +444,10 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
         let element = core::mem::size_of::<T>();
         let old_bytes = old.checked_mul(element).ok_or(Error::Overflow)?;
         let storage_limit = replacement_limit(self.core, old_bytes)?;
-        let geometric = old.saturating_mul(2).max(needed).min(maximum);
+        let geometric = old
+            .saturating_mul(2)
+            .max(needed.saturating_add(spare))
+            .min(maximum);
         for (attempt, target) in [geometric, needed].into_iter().enumerate() {
             if attempt != 0 && geometric == needed {
                 break;
@@ -376,8 +472,9 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
         Err(Error::Capacity.into())
     }
     fn session_slot(&mut self) -> Result<usize, IpcError> {
-        if let Some(index) = self.sessions.iter().position(Option::is_none) {
-            return Ok(index);
+        let start = self.session_search_start;
+        if let Some(offset) = self.sessions[start..].iter().position(Option::is_none) {
+            return Ok(start + offset);
         }
         if self.sessions.len() >= self.limits.max_connections {
             return Err(Error::Capacity.into());
@@ -388,9 +485,23 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
                 self.sessions.capacity(),
                 needed,
                 self.limits.max_connections,
+                0,
             )?;
             replacement.append(&mut self.sessions);
             self.sessions = replacement;
+        }
+        if self.limits.idle_timeout != Duration::MAX {
+            if needed > self.idle_ranks.capacity() {
+                let mut replacement = self.reserve_host(
+                    self.idle_ranks.capacity(),
+                    needed,
+                    self.limits.max_connections,
+                    0,
+                )?;
+                replacement.append(&mut self.idle_ranks);
+                self.idle_ranks = replacement;
+            }
+            self.idle_ranks.push(slot_heap::Cell::EMPTY);
         }
         self.sessions.push(None);
         Ok(needed - 1)
@@ -400,16 +511,24 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
         index: usize,
         cx: &mut Context<'_>,
     ) -> Poll<Result<bool, CloseReason>> {
+        self.outbound(index).map_err(CloseReason::Failure)?;
         let core = &*self.core;
         let session = self.sessions[index]
             .as_mut()
             .ok_or_else(|| CloseReason::Failure(Error::Stale.into()))?;
         let old = session.retained_bytes().map_err(CloseReason::Failure)?;
-        let old_input = session.input.retained_bytes();
+        let old_input = session.input.reader().retained_bytes();
+        let deadline = session.deadline;
         let result = session.poll(cx, self.limits.idle_timeout, || {
             replacement_limit(core, old_input).map_err(|error| CloseReason::Failure(error.into()))
         });
+        if result.is_pending() {
+            session.trim_idle_output();
+        }
         let new = session.retained_bytes().map_err(CloseReason::Failure)?;
+        if session.deadline != deadline {
+            self.update_idle(index);
+        }
         if old != new {
             self.account(old, new).map_err(CloseReason::Failure)?;
         }
@@ -448,7 +567,13 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
                 .output
                 .append(size, |tail| encode(self.core, tail))?;
         } else {
-            let backing = self.reserve_host(old, needed, self.limits.max_pending_bytes)?;
+            let end_space = if session.get.is_some() && size > HEADER_LEN {
+                HEADER_LEN
+            } else {
+                0
+            };
+            let backing =
+                self.reserve_host(old, needed, self.limits.max_pending_bytes, end_space)?;
             let session = self.sessions[index].as_mut().ok_or(Error::Stale)?;
             let mut replacement = session.output.replacement(backing);
             if let Err(error) = replacement.append(size, |tail| encode(self.core, tail)) {
@@ -487,6 +612,7 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
                 old,
                 needed,
                 self.limits.max_pending_bytes / Notification::ENCODED_LEN,
+                0,
             )?;
             let session = self.sessions[index].as_mut().ok_or(Error::Stale)?;
             replacement.extend(session.deferred.iter().copied());
@@ -501,20 +627,18 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
         }
         Ok(())
     }
-    fn outbound(&mut self, index: usize) -> Result<bool, IpcError> {
+    fn outbound(&mut self, index: usize) -> Result<(), IpcError> {
         let session = self.sessions[index].as_ref().ok_or(Error::Stale)?;
         if !session.output.pending().is_empty() {
-            return Ok(false);
+            return Ok(());
         }
         if let Some(get) = session.get {
             let size = self.core.next_snapshot_reply(get)?.encoded_len()?;
             self.append_output(index, size, |core, tail| core.snapshot_reply(get, tail))?;
-            if self.core.consume_snapshot_reply(get)? {
+            if self.core.consume_snapshot_reply(get)? || self.append_end(index, get)? {
                 self.sessions[index].as_mut().ok_or(Error::Stale)?.get = None;
             }
-            return Ok(true);
-        }
-        if let Some(notification) = session.deferred.front().copied() {
+        } else if let Some(notification) = session.deferred.front().copied() {
             self.encode_output(
                 index,
                 Notification::ENCODED_LEN,
@@ -525,9 +649,23 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
             if session.deferred.pop_front() != Some(notification) {
                 return Err(Error::Stale.into());
             }
-            return Ok(true);
         }
-        Ok(false)
+        Ok(())
+    }
+    fn append_end(&mut self, index: usize, get: SnapshotId) -> Result<bool, IpcError> {
+        let session = self.sessions[index].as_ref().ok_or(Error::Stale)?;
+        if session.output.capacity() - session.output.pending().len() < HEADER_LEN
+            || !matches!(self.core.next_snapshot_reply(get)?, Reply::End)
+        {
+            return Ok(false);
+        }
+        match self.append_output(index, HEADER_LEN, |core, tail| {
+            core.snapshot_reply(get, tail)
+        }) {
+            Ok(()) => Ok(self.core.consume_snapshot_reply(get)?),
+            Err(IpcError::Protocol(Error::Capacity)) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
     fn accept(
         &mut self,
@@ -575,19 +713,22 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
             }
         };
         let deadline = idle_deadline(self.limits.idle_timeout)?;
-        let input = FrameReader::new(
+        let input = FramedRx::with_read_ahead(
             stream,
-            self.limits.max_frame_bytes,
-            self.limits.max_frame_bytes,
+            ReadBounds::new(
+                HEADER_LEN..=self.limits.max_frame_bytes,
+                self.limits.max_frame_bytes,
+            )?,
         )?;
-        let client = match self.core.connect() {
+        let client = match self.connect(index) {
             Ok(client) => client,
             Err(error) => {
                 increment(&mut self.report.rejected)?;
                 drop(input);
+                self.release_slot(index)?;
                 closed(ServiceEvent::Closed(SessionClosed {
                     client: None,
-                    reason: CloseReason::Failure(error.into()),
+                    reason: CloseReason::Failure(error),
                 }));
                 return Ok(());
             }
@@ -601,11 +742,13 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
             get: None,
             deferred: VecDeque::new(),
         });
+        self.session_search_start = index + 1;
+        self.update_idle(index);
         increment(&mut self.report.admitted)
     }
     fn dispatch(&mut self, index: usize) -> Result<(), IpcError> {
         let session = self.sessions[index].as_mut().ok_or(Error::Stale)?;
-        let request = match Request::decode(session.input.frame().ok_or(Error::Stale)?) {
+        let request = match Request::decode(session.input.reader().frame().ok_or(Error::Stale)?) {
             Ok(request) => request,
             Err(Error::Unsupported) if self.tolerant => {
                 session.input.release();
@@ -645,17 +788,24 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
         session.input.release();
         increment(&mut self.report.requests)
     }
+    fn session_for(&self, client: ClientId) -> Result<usize, Error> {
+        let matches = |slot: &Option<Session>| {
+            slot.as_ref()
+                .is_some_and(|session| session.client == client)
+        };
+        let index = client.resource_id().index as usize;
+        if self.sessions.get(index).is_some_and(matches) {
+            return Ok(index);
+        }
+        self.sessions
+            .iter()
+            .position(matches)
+            .ok_or(Error::StaleGeneration)
+    }
+
     fn notifications(&mut self, closed: &mut impl FnMut(ServiceEvent)) -> Result<(), IpcError> {
         while let Some(notification) = self.core.notification() {
-            let index = self
-                .sessions
-                .iter()
-                .position(|session| {
-                    session
-                        .as_ref()
-                        .is_some_and(|session| session.client == notification.client)
-                })
-                .ok_or(Error::StaleGeneration)?;
+            let index = self.session_for(notification.client)?;
             let pending = self.sessions[index].as_ref().ok_or(Error::Stale)?;
             let result = if pending.get.is_some() || !pending.deferred.is_empty() {
                 self.defer(index, notification)
@@ -669,22 +819,24 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
             if self.core.consume_notification() != Some(notification) {
                 return Err(Error::Stale.into());
             }
+            self.ready.schedule(index);
             increment(&mut self.report.notifications)?;
         }
         Ok(())
     }
-    fn next_deadline(&self, stop_at: Option<Instant>) -> Option<Instant> {
-        // Indefinite sessions have no idle deadline. Only the shutdown grace
-        // needs a timer under the reference's default policy.
-        if self.limits.idle_timeout == Duration::MAX {
-            return stop_at;
+    fn update_idle(&mut self, index: usize) {
+        if !self.idle_ranks.is_empty() {
+            self.idle.update(
+                &mut self.idle_ranks,
+                index,
+                |cell| cell,
+                |_, slot| self.sessions[slot].as_ref()?.deadline,
+            );
         }
-        self.sessions
-            .iter()
-            .flatten()
-            .filter_map(|session| session.deadline)
-            .chain(stop_at)
-            .min()
+    }
+    fn next_idle(&self) -> Option<(Instant, usize)> {
+        let index = self.idle.first(&self.idle_ranks, |cell| cell)?;
+        Some((self.sessions[index].as_ref()?.deadline?, index))
     }
     fn poll(
         &mut self,
@@ -692,45 +844,41 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
         context: &mut Context<'_>,
         accepting: bool,
     ) -> Poll<Event> {
-        // Include acceptance in the same round robin as the finite client slots.
-        // A continuously ready client or accept queue cannot starve other slots.
-        let count = self.sessions.len() + listeners.len();
-        for offset in 0..count {
-            let slot = (self.cursor + offset) % count;
-            let event = if slot >= self.sessions.len() {
-                if accepting && self.accepting.ready() {
-                    match listeners[slot - self.sessions.len()].poll_canonical_connection(context) {
-                        Poll::Ready(Ok(connection)) => Some(Event::Accept(connection)),
-                        Poll::Ready(Err(error)) => Some(Event::AcceptFailure(error)),
-                        Poll::Pending => None,
-                    }
-                } else {
-                    None
+        if let Poll::Ready(event) = self.poll_turn(listeners, context, accepting) {
+            return Poll::Ready(event);
+        }
+        self.ready.begin(context.waker());
+        self.listeners_left = 0..listeners.len();
+        self.poll_turn(listeners, context, accepting)
+    }
+
+    fn poll_turn(
+        &mut self,
+        listeners: &[Listener<'_>],
+        context: &mut Context<'_>,
+        accepting: bool,
+    ) -> Poll<Event> {
+        while let Some((slot, waker)) = self.ready.pop_with_waker() {
+            match self.poll_session(slot, &mut Context::from_waker(&waker)) {
+                Poll::Ready(Ok(complete)) => {
+                    self.ready.schedule(slot);
+                    return Poll::Ready(if complete {
+                        Event::Frame(slot)
+                    } else {
+                        Event::Activity
+                    });
                 }
-            } else if self.sessions[slot].is_some() {
-                match self.outbound(slot) {
-                    Err(error) => {
-                        self.cursor = (slot + 1) % count;
-                        return Poll::Ready(Event::Close(slot, CloseReason::Failure(error)));
-                    }
-                    Ok(true) => {
-                        self.cursor = (slot + 1) % count;
-                        return Poll::Ready(Event::Activity);
-                    }
-                    Ok(false) => {}
+                Poll::Ready(Err(reason)) => return Poll::Ready(Event::Close(slot, reason)),
+                Poll::Pending => {}
+            }
+        }
+        if accepting && self.accepting.ready() {
+            for index in self.listeners_left.by_ref() {
+                match listeners[index].poll_canonical_connection(context) {
+                    Poll::Ready(Ok(connection)) => return Poll::Ready(Event::Accept(connection)),
+                    Poll::Ready(Err(error)) => return Poll::Ready(Event::AcceptFailure(error)),
+                    Poll::Pending => {}
                 }
-                match self.poll_session(slot, context) {
-                    Poll::Ready(Ok(true)) => Some(Event::Frame(slot)),
-                    Poll::Ready(Ok(false)) => Some(Event::Activity),
-                    Poll::Ready(Err(reason)) => Some(Event::Close(slot, reason)),
-                    Poll::Pending => None,
-                }
-            } else {
-                None
-            };
-            if let Some(event) = event {
-                self.cursor = (slot + 1) % count;
-                return Poll::Ready(event);
             }
         }
         Poll::Pending
@@ -741,8 +889,9 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
 ///
 /// The core must initially have no connected clients or queued effects; stored
 /// rows may already have been restored. The core is exclusively borrowed until
-/// shutdown/cancellation. No tasks or channels are created. Each event yields to
-/// the runtime, and incomplete sockets sleep on readiness or their idle timer.
+/// shutdown/cancellation. No tasks or channels are created. The host yields
+/// after a bounded batch of events and sleeps on readiness
+/// or the next idle deadline when no connection can progress.
 /// A failed/capacity-limited peer is closed and synchronously reported through
 /// `closed`. Native acceptance diagnostics are reported synchronously too;
 /// EMFILE pauses all listeners until a live client physically closes. Other
@@ -948,19 +1097,7 @@ pub async fn serve_statistics_controlled_with_async_ready<
                 .ok_or(Error::Overflow)?,
         )
         .ok_or(Error::Overflow)?;
-    let baseline = core.external_retained_bytes();
-    let mut state = State {
-        core,
-        sessions: Vec::new(),
-        limits,
-        cursor: 0,
-        report: Report::default(),
-        accepting: AcceptState::default(),
-        tolerant: options.tolerant,
-        unix_access,
-        external: baseline,
-        baseline,
-    };
+    let mut state = State::new(core, limits, options.tolerant, unix_access)?;
     tokio::pin!(shutdown);
     let timer = tokio::time::sleep(Duration::from_secs(1));
     tokio::pin!(timer);
@@ -987,6 +1124,7 @@ pub async fn serve_statistics_controlled_with_async_ready<
     })
     .await?;
     ready().await?;
+    let mut events = 0;
     loop {
         if draining
             && !state
@@ -995,14 +1133,11 @@ pub async fn serve_statistics_controlled_with_async_ready<
                 .flatten()
                 .any(|session| !session.monitor)
         {
-            for index in 0..state.sessions.len() {
-                if state.sessions[index].is_some() {
-                    state.close(index, CloseReason::Shutdown, &mut closed)?;
-                }
-            }
+            state.close_all(&mut closed)?;
             return Ok(state.report);
         }
-        let next_deadline = state.next_deadline(stop_at);
+        let idle = state.next_idle();
+        let next_deadline = idle.map(|(at, _)| at).into_iter().chain(stop_at).min();
         if let Some(deadline) = next_deadline
             && timer.deadline() != deadline
         {
@@ -1032,6 +1167,9 @@ pub async fn serve_statistics_controlled_with_async_ready<
             }
             if !draining && shutdown.as_mut().poll(context).is_ready() {
                 return Poll::Ready(Event::Shutdown);
+            }
+            if expired && let Some((_, index)) = idle {
+                state.ready.schedule(index);
             }
             if let Poll::Ready(event) = state.poll(listeners, context, !draining) {
                 return Poll::Ready(event);
@@ -1072,26 +1210,22 @@ pub async fn serve_statistics_controlled_with_async_ready<
                         .transpose()?;
                     continue;
                 }
-                for index in 0..state.sessions.len() {
-                    if state.sessions[index].is_some() {
-                        state.close(index, CloseReason::Shutdown, &mut closed)?;
-                    }
-                }
+                state.close_all(&mut closed)?;
                 return Ok(state.report);
             }
             Event::ForceShutdown => {
-                for index in 0..state.sessions.len() {
-                    if state.sessions[index].is_some() {
-                        state.close(index, CloseReason::Shutdown, &mut closed)?;
-                    }
-                }
+                state.close_all(&mut closed)?;
                 closed(ServiceEvent::ForcedShutdown);
                 return Ok(state.report);
             }
             Event::SourceFailure(error) => return Err(error),
             Event::Activity | Event::Tick => {}
         }
-        tokio::task::yield_now().await;
+        events += 1;
+        if events == EVENTS_PER_YIELD {
+            events = 0;
+            tokio::task::yield_now().await;
+        }
     }
 }
 
