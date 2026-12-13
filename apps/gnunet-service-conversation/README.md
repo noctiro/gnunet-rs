@@ -31,8 +31,8 @@ and independent cleanup precede STOPPED. Undrained original debts prevent a
 successful stop claim.
 
 Sound devices, phone-record publication and GNS calling belong to the
-[client/media workflow](../gnunet-conversation/). The central
-[implementation status](../../IMPLEMENTATION_STATUS.md) tracks remaining profiles.
+[client/media workflow](../gnunet-conversation/README.md). Calls with C peers
+depend on [encrypted CADET channels](../../IMPLEMENTATION_STATUS.md#cadet).
 
 ## Call and source recovery
 

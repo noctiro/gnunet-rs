@@ -221,7 +221,7 @@ disabled, and no changed values when already enabled. The stock C CLI must
 also decode a successful reply. Its preview must leave the file intact;
 `--write` may change only `ENABLE_UPNP`. An untouched file is recorded as
 `not-published`. See the
-[default-route and C publication limits](../../IMPLEMENTATION_STATUS.md#known-limits).
+[default-route and C publication limits](../../IMPLEMENTATION_STATUS.md#nat).
 
 ## Compare direct NAT tests
 
@@ -442,7 +442,7 @@ loader resolution in the staged prefix. `--with-all` leaves this profile
 opt-in for builds without libquiche.
 Pass that receipt to [the direct peer runner](../performance/compare/peer.py)
 with `--transport quic` when investigating the
-[upstream interoperability limits](../../IMPLEMENTATION_STATUS.md#known-limits).
+[QUIC interoperability limits](../../IMPLEMENTATION_STATUS.md#quic-and-http3).
 
 For the signed package, use `--published-inputs` instead of `--source` and new
 output and prefix directories. Pass the build receipt and its corresponding
@@ -581,7 +581,7 @@ sh tools/ci/reference/with-private-network.sh dns_caller python3 -B tools/refere
 The wrapper creates a loopback-only namespace and drops privileges before
 starting the runner. A fixture relays the real helper framing over a private
 Unix socket; kernel capture and delivery are separate release checks. The
-[upstream helper launch defect](../../IMPLEMENTATION_STATUS.md#known-limits)
+[upstream helper launch defect](../../IMPLEMENTATION_STATUS.md#dns-interception)
 blocks the Rust-client to C-service direction.
 
 ## Compare direct FS publication metadata

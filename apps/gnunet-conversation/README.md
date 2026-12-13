@@ -159,5 +159,6 @@ write is never reported as canceled or closed merely because the deadline ended.
 Regular-file I/O and selected synchronous logging can block inside the OS.
 Displayed untrusted names are escaped; audio and private keys are not formatted.
 
-See [remaining work and qualification](../../IMPLEMENTATION_STATUS.md) for
-platform runtime and peer interoperability requirements.
+The [C comparison](../../tools/reference/CONVERSATION.md) runs without audio.
+Qualify [audio providers separately](../../spec/gnunet/external/RELEASE.md#services-and-peers)
+and check the [CADET limits](../../IMPLEMENTATION_STATUS.md#cadet) for calls with C peers.

@@ -44,6 +44,6 @@ nghttp3 and GnuTLS. They are distinct conditional targets.
 
 This pure package depends on `gnunet-types`, `gnunet-wire` and `zeroize`.
 The [native communicator host](../../adapters/quic-communicator-std/README.md)
-selects the QUIC/TLS stack and drives these owners. Native platform and
-interoperability work is tracked in
-[Implementation status](../../IMPLEMENTATION_STATUS.md).
+selects the QUIC/TLS stack and drives these owners. See the
+[QUIC and HTTP/3 limits](../../IMPLEMENTATION_STATUS.md#quic-and-http3) for
+link-local addressing and interoperability with C communicators.

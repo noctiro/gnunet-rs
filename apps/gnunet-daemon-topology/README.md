@@ -54,5 +54,5 @@ five seconds; unconfirmed mutations remain explicit in its report.
 
 Provider, Resolver, statistics, output and cleanup errors retain independent
 causes through the selected logger. Native errors expose their typed sources.
-See the central [open work](../../IMPLEMENTATION_STATUS.md) for remaining
-interoperability and platform qualification.
+See the [release criteria](../../spec/gnunet/external/RELEASE.md#native-and-sdk-qualification)
+for platform and mixed-peer qualification.

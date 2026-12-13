@@ -88,4 +88,5 @@ credit waits never renew them. Idle sessions have no invented overall expiry.
 Management queries use one `OPERATION_SECONDS` budget through the final END.
 Echo probes use one-second spacing; RTT is diagnostic. Native, stdin, stdout,
 Resolver, cleanup and Logger errors retain independent causes and known prefixes.
-See [open work](../../IMPLEMENTATION_STATUS.md) for remaining qualification.
+For mixed peers, check the [C discovery and channel limits](../../IMPLEMENTATION_STATUS.md#cadet)
+and the [release checks](../../spec/gnunet/external/RELEASE.md#services-and-peers).

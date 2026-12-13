@@ -103,5 +103,5 @@ loopback and unrelated packets do not consume it.
 `Emission::Dropped`, Sent and physical failure remain separate. Exposed attempts
 cannot become diagnostic drops. Reliable DATA/OPEN retain their original MID and
 payload for bounded retry; dropped ACK/OPEN_ACK/DESTROY consume only the selected
-control attempt. See [open work](../../IMPLEMENTATION_STATUS.md) for remaining
-fault-injection and interoperability qualification.
+control attempt. For [interoperability qualification](../../spec/gnunet/external/RELEASE.md#services-and-peers),
+distinguish injected loss from [C discovery and channel failures](../../IMPLEMENTATION_STATUS.md#cadet).

@@ -7,8 +7,10 @@ and its private directories.
 
 ## Run
 
-Build with `cargo build --locked --release -p gnunet-node`, or use the
-[staged desktop prefix](../../tools/xtask/node/README.md).
+Build with `cargo build --locked --release -p gnunet-node` from the repository
+root, or use the [staged desktop prefix](../../tools/xtask/node/README.md).
+The example assumes `gnunet-node` is on `PATH`. For a local build, use
+`./target/release/gnunet-node` instead.
 
 Prepare two distinct directories owned by the running account. IPC may be a
 child of the state directory. Use mode `0700`

@@ -60,4 +60,4 @@ Protocol engines and native adapters remain independent of PROGRAM startup.
 Native calls are synchronous and cannot be preempted by an async timer. Windows
 uses native identity and termination APIs. Configure reply address-family
 values by peer identity when VPN clients use different platform values.
-[Peer address families](CONFIGURATION.md#peer-address-families) · [Open work](../../IMPLEMENTATION_STATUS.md)
+[Peer address families](CONFIGURATION.md#peer-address-families) · [C forwarding limits](../../IMPLEMENTATION_STATUS.md#vpn-exit-and-pt)

@@ -1,5 +1,9 @@
 # CLI command reference
 
+Choose a [command group](README.md#command-features) for build options and
+companion binaries. See [output and completion](README.md#output-and-completion)
+before processing streamed results.
+
 ## Statistics
 
 `gnunet-statistics` uses the configured Unix or TCP service and prints text
@@ -62,6 +66,22 @@ after the service processes the update, or `statistics_set_noop` for relative
 zero (which opens no connection). An unconfirmed update is never replayed.
 GET and SET use a ten-second operation deadline and a separate cleanup bound.
 A stopped or failed command may already have emitted rows.
+
+## CADET inspection
+
+Use an explicit CADET Unix socket to list peers, tunnels or paths to a peer:
+
+```sh
+gnunet-cli cadet peers /path/to/cadet.sock
+gnunet-cli cadet tunnels /path/to/cadet.sock
+gnunet-cli cadet paths /path/to/cadet.sock PEER 5000
+```
+
+`PEER` accepts a GNUnet identity or hexadecimal bytes. Each query accepts a
+final nonzero timeout in milliseconds (default 10000). The last example allows
+five seconds. The command streams `cadet_peer`, `cadet_tunnel` or `cadet_path`
+JSON rows. Only `cadet_end` with exit zero completes the listing. A timeout
+before END or a `cadet_interrupted` event leaves the listing incomplete.
 
 ## PEERSTORE input
 
@@ -433,7 +453,7 @@ absolute microseconds unless `--relative 1`; `--shadow 0|1` and
 `--maintenance 0|1` set the standard record flags, defaulting to zero.
 
 The record contains the 32-byte public key, with its type in the record header.
-See the [upstream importer limit](../../IMPLEMENTATION_STATUS.md#known-limits)
+See the [upstream importer limit](../../IMPLEMENTATION_STATUS.md#namestore-and-gns)
 for the C representation difference. Success requires the NAMESTORE result;
 requests of unknown outcome are reported and never replayed.
 

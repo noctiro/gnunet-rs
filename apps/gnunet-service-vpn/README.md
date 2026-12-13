@@ -61,4 +61,4 @@ that satisfies any requested owner or group restriction. An existing device is
 verified without adopting its
 administrative lifetime. Native synchronous calls cannot be preempted by an
 async deadline. See the [device contracts](CONFIGURATION.md#device-selection)
-and central [open work](../../IMPLEMENTATION_STATUS.md).
+and [C gateway selection limits](../../IMPLEMENTATION_STATUS.md#vpn-exit-and-pt).

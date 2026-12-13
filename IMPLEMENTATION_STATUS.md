@@ -1,9 +1,22 @@
 # Implementation status
 
-Open behavior gaps and blockers against the
-[official reference](spec/gnunet/compatibility.md#reference-versions).
+Check the affected operation and direction before planning a mixed deployment
+or a C comparison. The [reference versions](spec/gnunet/compatibility.md#reference-versions)
+distinguish the signed archive from the Git tag. A finding for one version
+does not establish the behavior of the other.
 
 ## Known limits
+
+| Area | Limits |
+| --- | --- |
+| Connectivity | [NAT](#nat), [TRANSPORT, TCP and UDP](#transport-tcp-and-udp), [QUIC and HTTP/3](#quic-and-http3) |
+| Peer discovery and routing | [PILS, HELLO and PEERSTORE](#pils-hello-and-peerstore), [CADET](#cadet), [DHT and REGEX](#dht-and-regex) |
+| Files and naming | [File sharing](#file-sharing), [NAMECACHE](#namecache), [NAMESTORE and GNS](#namestore-and-gns) |
+| Network services | [DNS interception](#dns-interception), [VPN, EXIT and PT](#vpn-exit-and-pt) |
+| Multi-party operations | [SET, CONSENSUS and REVOCATION](#set-consensus-and-revocation), [Secret sharing](#secret-sharing) |
+| Applications and deployment | [Messenger and OpenID Connect](#messenger-and-openid-connect), [Statistics and testing](#statistics-and-testing), [Platform support](#platform-support) |
+
+### NAT
 
 - **NAT-AUTO client routing (upstream C).** The `0.29.0` and `v0.29.1` C
   clients send the configuration request to `nat`. Explicitly pointing a
@@ -14,11 +27,6 @@ Open behavior gaps and blockers against the
   deserialize proposal values into a fresh configuration without setting its
   dirty flag. The C client checks this flag and skips display and `--write`
   even when `[nat]` has changes. It must check the proposed values instead.
-- **NAT-TEST listener discovery (upstream C).** The `0.29.0` and `v0.29.1` C
-  servers read `[nat-server]`, but their installed defaults and clients use
-  `[gnunet-nat-server]`. Testing with the C server currently requires
-  configuring its listener at the same endpoint the client uses. Default
-  deployment requires the C server to read the installed service section.
 - **NAT wildcard loopback registration (upstream C).** The `0.29.0` and
   `v0.29.1` C NAT daemons drop IPv4 and IPv6 loopback candidates for wildcard
   registrations even with `RETURN_LOCAL_ADDRESSES=YES`. A wildcard registration
@@ -26,12 +34,39 @@ Open behavior gaps and blockers against the
   avoids this filter.
   [IPv4 filter](https://git.gnunet.org/gnunet/gnunet/file/src/service/nat/gnunet-service-nat.c.html#l721),
   [IPv6 filter](https://git.gnunet.org/gnunet/gnunet/file/src/service/nat/gnunet-service-nat.c.html#l768)
+- **NAT-TEST listener discovery (upstream C).** The `0.29.0` and `v0.29.1` C
+  servers read `[nat-server]`, but their installed defaults and clients use
+  `[gnunet-nat-server]`. Testing with the C server currently requires
+  configuring its listener at the same endpoint the client uses. Default
+  deployment requires the C server to read the installed service section.
+- **NAT-TEST reversal (upstream C).** The `0.29.0` and `v0.29.1` C callers'
+  `PORT=0` path registers no bound address and sends a zero reversal
+  challenge, which the reversal helper rejects as a port. The C caller must
+  register its actual binding and send a nonzero challenge before the
+  C-caller to Rust-server reversal path can be qualified. In the opposite
+  direction, the C server's `try_anat` queues registration and reversal on
+  a fresh NAT connection and immediately destroys its message queue. The
+  C server must retain the connection through dispatch before the Rust-caller
+  to C-server reversal path can be qualified.
+- **NAT-TEST client exit (upstream C).** In `0.29.0` and `v0.29.1`,
+  `test_report_cb` clears the active test handle before cleanup can stop
+  its listener and NAT registration. A direct TCP or UDP challenge callback
+  does not establish that the command exited. The C client must retire the
+  test after the callback before its process lifecycle can be qualified.
+
+### TRANSPORT, TCP and UDP
+
 - **TRANSPORT HELLO address withdrawal (upstream C).** In `0.29.0` and
   `v0.29.1`, C TRANSPORT adds canonical address URIs to its HELLO builder
   but deletes the communicator's raw address string. Communicator disconnect
   frees its registrations without updating the published set. Withdrawal
   through C TRANSPORT, including from Rust communicators, requires C to
   remove the canonical URI when its last owner leaves and republish the set.
+- **TCP IPv6 link-local dialing (upstream C).** The `0.29.0` and `v0.29.1`
+  C communicators clear the zone for numeric IPv6 destinations and reject
+  link-local CREATE without it. C-initiated dialing requires the communicator
+  to select and apply a trusted local interface before connecting.
+  [C link-local dial guard](https://git.gnunet.org/gnunet/gnunet/file/src/service/transport/gnunet-communicator-tcp.c.html#l3583)
 - **UDP IPv6 discovery across different interface indices (wire format).**
   The official beacon signs the sender's native sockaddr; verification uses
   the receiver's local index. A receiver cannot verify a beacon when the
@@ -52,11 +87,9 @@ Open behavior gaps and blockers against the
   sending. Queue labels can stay unchanged.
   [C address parser](https://git.gnunet.org/gnunet/gnunet/file/src/service/transport/gnunet-communicator-udp.c.html#l2382) ·
   [C return-path handler](https://git.gnunet.org/gnunet/gnunet/file/src/service/transport/gnunet-communicator-udp.c.html#l2552)
-- **TCP IPv6 link-local dialing (upstream C).** The `0.29.0` and `v0.29.1`
-  C communicators clear the zone for numeric IPv6 destinations and reject
-  link-local CREATE without it. C-initiated dialing requires the communicator
-  to select and apply a trusted local interface before connecting.
-  [C link-local dial guard](https://git.gnunet.org/gnunet/gnunet/file/src/service/transport/gnunet-communicator-tcp.c.html#l3583)
+
+### QUIC and HTTP/3
+
 - **QUIC and HTTP/3 IPv6 link-local on wildcard listeners.** An explicitly
   scoped bind supports same-link peers. A wildcard listener needs Quinn to
   carry the original packet's local interface from UDP receive through the
@@ -87,38 +120,30 @@ Open behavior gaps and blockers against the
   `h3` as a client but does not configure it as a server. The Rust client
   requires negotiated `h3`, including on loopback. C must configure `h3` on its
   server session before qualifying Rust-initiated HTTP/3.
-- **NAT-TEST reversal (upstream C).** The `0.29.0` and `v0.29.1` C callers'
-  `PORT=0` path registers no bound address and sends a zero reversal
-  challenge, which the reversal helper rejects as a port. The C caller must
-  register its actual binding and send a nonzero challenge before the
-  C-caller to Rust-server reversal path can be qualified. In the opposite
-  direction, the C server's `try_anat` queues registration and reversal on
-  a fresh NAT connection and immediately destroys its message queue. The
-  C server must retain the connection through dispatch before the Rust-caller
-  to C-server reversal path can be qualified.
-- **NAT-TEST client exit (upstream C).** In `0.29.0` and `v0.29.1`,
-  `test_report_cb` clears the active test handle before cleanup can stop
-  its listener and NAT registration. A direct TCP or UDP challenge callback
-  does not establish that the command exited. The C client must retire the
-  test after the callback before its process lifecycle can be qualified.
+
+### PILS, HELLO and PEERSTORE
+
 - **PILS after idle uptime (upstream C).** A C service in `0.29.0` or `v0.29.1`
   replays its last HELLO even after its two-day expiration. New clients cannot
   obtain their identity until C receives an address feed that republishes it.
   The C service must renew the retained HELLO to qualify long-idle connections.
-- **Apple DNS Proxy TCP with a missing bound interface (platform).**
-  On macOS 15+, iOS and iPadOS 18+, and visionOS 2+, a `fec0::/10` flow
-  reported as application-bound can be forwarded once NetworkExtension exposes
-  its original interface.
-  If `networkInterface` remains unavailable through the TCP opening deadline,
-  the provider refuses the flow. The public SDK exposes no alternative source
-  for the application binding.
-  [TCP routing](adapters/apple-dns-proxy/README.md#flow-availability-and-endpoints)
-- **watchOS native node (platform).** Physical Apple Watch devices disallow BSD
-  socket networking. A native GNUnet peer needs peer TCP and UDP access that
-  its ordinary app lifecycle can use. Revisit if Apple exposes that access.
-  The [Swift GNS client](platform/apple/README.md#remote-gns) uses the public
-  HTTPS path and does not require peer socket access.
-  [Apple watchOS networking restrictions](https://developer.apple.com/documentation/technotes/tn3135-low-level-networking-on-watchos)
+- **HELLO export with a new expiration (upstream C).** In `0.29.0` and
+  `v0.29.1`, `gnunet-hello --export-hello --expiration TIME` selects the
+  binary output callback when URL output is requested and the URL callback
+  when `--binary` is set. Matching the requested format in a C CLI comparison
+  requires the C tool to select the corresponding callback.
+- **PEERSTORE monitor disconnect (upstream C).** The `v0.29.1` service can
+  crash while releasing the last monitor. Rust-to-C reads after monitor
+  closure, clean restart and mixed TCP/UDP shutdown in both dialing directions
+  require a fixed official C release. This also affects performance runs
+  with the shared C dependency for either local CADET backend and with C
+  senders or receivers in homogeneous and mixed TCP/UDP deployments. Rerun
+  the affected comparisons after pinning an official release with corrected
+  monitor-list traversal; require normal shutdown on both sides.
+  [C disconnect handling](https://git.gnunet.org/gnunet/gnunet/file/src/service/peerstore/gnunet-service-peerstore.c.html#l1208)
+
+### CADET
+
 - **CADET routed HELLO discovery (upstream C).** In `0.29.0` and `v0.29.1`,
   the C CADET service zero-pads the peer identity for its DHT PUT and GET.
   The DHT block plugin derives SHA-512 of the identity. A routed PUT with the
@@ -131,6 +156,9 @@ Open behavior gaps and blockers against the
   and include the detached payload tag in the ciphertext length. Encrypted
   traffic to the C receiver requires all three fixes. This also blocks
   bidirectional Messenger, Conversation and VPN/EXIT exchanges with C peers.
+
+### DHT and REGEX
+
 - **DHT IP-only peer bootstrap and recorded routes (upstream C).** In
   `0.29.0` and `v0.29.1`, C collects its IP underlay addresses but returns
   the HELLO provided by PILS without them. A peer cannot bootstrap from that C node's URL
@@ -155,11 +183,9 @@ Open behavior gaps and blockers against the
   announcement iterator cancels the previous pending PILS signature when it
   reaches another accepting record. Only the last requested signature can
   produce a REGEX_ACCEPT block in that pass.
-- **HELLO export with a new expiration (upstream C).** In `0.29.0` and
-  `v0.29.1`, `gnunet-hello --export-hello --expiration TIME` selects the
-  binary output callback when URL output is requested and the URL callback
-  when `--binary` is set. Matching the requested format in a C CLI comparison
-  requires the C tool to select the corresponding callback.
+
+### File sharing
+
 - **FS retrieval (upstream C).** Downloads use inconsistent AEAD lengths and
   tag offsets. Search can misread plaintext metadata lengths, stop before later
   DATASTORE rows, attach a continuation to the wrong query or repeatedly send
@@ -172,6 +198,9 @@ Open behavior gaps and blockers against the
   only CHK or LOC and asserts on other types. A C downloader must resolve the
   namespace entry before starting the child transfer.
   [C recursive download](https://git.gnunet.org/gnunet/gnunet/file/src/service/fs/fs_download.c.html#l992)
+
+### NAMECACHE
+
 - **NAMECACHE flat-file lookup (upstream C).** The `0.29.0` and `v0.29.1`
   flat plugins store a `FlatFileEntry` in the query map but pass the entry's
   address as an encrypted block on a hit. A Rust client cannot qualify hits
@@ -182,34 +211,9 @@ Open behavior gaps and blockers against the
   installed `namecache-0001.sql` creates `datacache.ns096blocks`.
   Qualification against a C PostgreSQL service requires the plugin and
   schema installer to agree. The Rust PostgreSQL service is independent.
-- **DNS interception.** Raw helper/TUN framing carries no IPv6 zone. Linux local
-  `OUTPUT` needs original socket and zone ownership, and TPROXY reply
-  submission cannot pin the interface across replacement. FreeBSD lacks
-  capture and delivery that preserves the original receiving socket and zone.
-  Windows receive injection still uses interface indices. WinDivert and the
-  WFP receive gate cannot pin the original interface across replacement.
-  [Native backends](adapters/dns-service-std/NATIVE_BACKENDS.md) ·
-  [WinDivert](adapters/native-std/WINDIVERT.md#packet-metadata-and-injection) ·
-  [WFP package](platform/windows/wfp-driver/README.md#package-preparation)
-- **DNS service startup (upstream C).** In C tag `v0.29.1`, the DNS
-  daemon clears the validated helper path before passing it to the launcher.
-  `SKIP_ROUTING_SETUP=YES` still uses this path. Rust-client to C-service
-  qualification requires C to retain the path through helper launch.
-  [C startup](https://git.gnunet.org/gnunet/gnunet/file/src/service/dns/gnunet-service-dns.c.html#l1114)
-- **DNS monitor and redirector commands (upstream C).** The `0.29.0` and
-  `v0.29.1` Meson targets use each other's source and neither is installed.
-  The upstream DNS test calls the redirector by name with `-4`, which reaches
-  the monitor. CLI comparison requires the correct C target and installation;
-  C client IPC can be checked independently with `libgnunetdns`.
-- **PEERSTORE monitor disconnect (upstream C).** The `v0.29.1` service can
-  crash while releasing the last monitor. Rust-to-C reads after monitor
-  closure, clean restart and mixed TCP/UDP shutdown in both dialing directions
-  require a fixed official C release. This also affects performance runs
-  with the shared C dependency for either local CADET backend and with C
-  senders or receivers in homogeneous and mixed TCP/UDP deployments. Rerun
-  the affected comparisons after pinning an official release with corrected
-  monitor-list traversal; require normal shutdown on both sides.
-  [C disconnect handling](https://git.gnunet.org/gnunet/gnunet/file/src/service/peerstore/gnunet-service-peerstore.c.html#l1208)
+
+### NAMESTORE and GNS
+
 - **NAMESTORE apex nicknames (upstream C).** C drops ordinary apex NICK records
   before persistence and from apex reads. Supplemental copies at other labels
   rewrite the original flags and expiration.
@@ -235,18 +239,6 @@ Open behavior gaps and blockers against the
   monitor streams; a C publisher must consume it and replace the cached block.
   [C deletion floor](https://git.gnunet.org/gnunet/gnunet/file/src/service/namestore/gnunet-service-namestore.c.html#l1697) ·
   [C monitor callback](https://git.gnunet.org/gnunet/gnunet/file/src/service/zonemaster/gnunet-service-zonemaster.c.html#l1268)
-- **Windows UNIX communicator.** Windows lacks the AF_UNIX datagrams required
-  by this communicator.
-  [UNIX communicator](adapters/unix-communicator-std/README.md#wire-format-and-platform-constraints)
-- **Generic SET (upstream C).** UNION can expose later insertions through a
-  lazy copy and ignores `FORCE_DELTA`. INTERSECTION emits zero result sizes
-  and writes element types in host byte order. [SET contract](crates/gnunet-set/README.md)
-- **SETU large differential exchanges (upstream C).** In `0.29.0` and `v0.29.1`,
-  the C sender caps IBF bucket bytes without accounting for the frame header
-  and CADET limit. The C receiver also counts each slice as a separate round.
-  Large C-to-Rust exchanges need CADET-sized fragments. Rust-to-C exchanges
-  that exhaust the round limit on fragments need C to count each filter once.
-  [SETU framing](crates/gnunet-setu/README.md#fixed-peer-operations)
 - **GNS2DNS security records and delegation URI import (upstream C).** GNS2DNS
   rejects co-located security records permitted by RFC 9498. The NAMESTORE
   URI importer writes a typed key where the resolver expects the key payload
@@ -254,10 +246,39 @@ Open behavior gaps and blockers against the
   [GNS provider](adapters/gns-service-std/API.md#ordinary-auxiliary-dependencies) ·
   [RFC 9498](https://www.rfc-editor.org/rfc/rfc9498.html#section-5.2.2) ·
   [Delegation import](apps/gnunet-cli/commands.md#namestore-delegation-import)
-- **REVOCATION recovery and reconciliation (upstream C).** The selected C
-  daemon persists only the fixed header of an accepted revocation message.
-  Its SETU receiver also rejects elements carrying the full proof.
-  [C revocation service](https://git.gnunet.org/gnunet/gnunet/file/src/service/revocation/gnunet-service-revocation.c.html#l373)
+
+### DNS interception
+
+- **DNS interception.** Raw helper/TUN framing carries no IPv6 zone. Linux local
+  `OUTPUT` needs original socket and zone ownership, and TPROXY reply
+  submission cannot pin the interface across replacement. FreeBSD lacks
+  capture and delivery that preserves the original receiving socket and zone.
+  Windows receive injection still uses interface indices. WinDivert and the
+  WFP receive gate cannot pin the original interface across replacement.
+  [Native backends](adapters/dns-service-std/NATIVE_BACKENDS.md) ·
+  [WinDivert](adapters/native-std/WINDIVERT.md#packet-metadata-and-injection) ·
+  [WFP package](platform/windows/wfp-driver/README.md#package-preparation)
+- **Apple DNS Proxy TCP with a missing bound interface (platform).**
+  On macOS 15+, iOS and iPadOS 18+, and visionOS 2+, a `fec0::/10` flow
+  reported as application-bound can be forwarded once NetworkExtension exposes
+  its original interface.
+  If `networkInterface` remains unavailable through the TCP opening deadline,
+  the provider refuses the flow. The public SDK exposes no alternative source
+  for the application binding.
+  [TCP routing](adapters/apple-dns-proxy/README.md#flow-availability-and-endpoints)
+- **DNS service startup (upstream C).** In C tag `v0.29.1`, the DNS
+  daemon clears the validated helper path before passing it to the launcher.
+  `SKIP_ROUTING_SETUP=YES` still uses this path. Rust-client to C-service
+  qualification requires C to retain the path through helper launch.
+  [C startup](https://git.gnunet.org/gnunet/gnunet/file/src/service/dns/gnunet-service-dns.c.html#l1114)
+- **DNS monitor and redirector commands (upstream C).** The `0.29.0` and
+  `v0.29.1` Meson targets use each other's source and neither is installed.
+  The upstream DNS test calls the redirector by name with `-4`, which reaches
+  the monitor. CLI comparison requires the correct C target and installation;
+  C client IPC can be checked independently with `libgnunetdns`.
+
+### VPN, EXIT and PT
+
 - **VPN/EXIT gateway selection and named-service ICMP (upstream C).** The C VPN
   selects the gateway using the local lease family even when the target has a
   different family. The C EXIT compares a network-order ICMP service AF with
@@ -276,6 +297,28 @@ Open behavior gaps and blockers against the
   fails to return CADET receive credit, blocking later replies on that channel.
   [Request handler](https://git.gnunet.org/gnunet/gnunet/file/src/service/pt/gnunet-daemon-pt.c.html#l794) ·
   [Response handler](https://git.gnunet.org/gnunet/gnunet/file/src/service/pt/gnunet-daemon-pt.c.html#l866)
+
+### SET, CONSENSUS and REVOCATION
+
+- **Generic SET (upstream C).** UNION can expose later insertions through a
+  lazy copy and ignores `FORCE_DELTA`. INTERSECTION emits zero result sizes
+  and writes element types in host byte order. [SET contract](crates/gnunet-set/README.md)
+- **SETU large differential exchanges (upstream C).** In `0.29.0` and `v0.29.1`,
+  the C sender caps IBF bucket bytes without accounting for the frame header
+  and CADET limit. The C receiver also counts each slice as a separate round.
+  Large C-to-Rust exchanges need CADET-sized fragments. Rust-to-C exchanges
+  that exhaust the round limit on fragments need C to count each filter once.
+  [SETU framing](crates/gnunet-setu/README.md#fixed-peer-operations)
+- **CONSENSUS results (upstream C).** The service grades ECHO votes and selects
+  the last ECHO output. It can return locally inserted values or abort on client
+  disconnect during final iteration. [Grading contract](crates/gnunet-consensus/README.md#grade-and-result-decisions)
+- **REVOCATION recovery and reconciliation (upstream C).** The selected C
+  daemon persists only the fixed header of an accepted revocation message.
+  Its SETU receiver also rejects elements carrying the full proof.
+  [C revocation service](https://git.gnunet.org/gnunet/gnunet/file/src/service/revocation/gnunet-service-revocation.c.html#l373)
+
+### Secret sharing
+
 - **SECRETSHARING generation (upstream C).** General `780→783`
   remains unavailable with GNU 0.29.0 and the `v0.29.1` Git reference. The
   second-round CONSENSUS reveal has a fixed 128-byte FAIR response field that
@@ -303,20 +346,18 @@ Open behavior gaps and blockers against the
   [C decryption conclusion](https://git.gnunet.org/gnunet/gnunet/file/src/contrib/service/secretsharing/gnunet-service-secretsharing.c.html#l1807) ·
   [C CONSENSUS API](https://git.gnunet.org/gnunet/gnunet/file/src/include/gnunet_consensus_service.h.html#l62) ·
   [Rust decryption contract](adapters/secretsharing-decrypt-std/README.md#contributions-and-results)
-- **Windows crash durability.** Anchored directory owners request the native
-  barrier on local NTFS. Durable GNS publication and expiry history require
-  a directory flush lease under the service identity. The barrier is
-  unavailable on remote and other filesystems.
-  [Publication contract](adapters/native-std/API.md#anchored-filesystem-operations)
-- **CONSENSUS results (upstream C).** The service grades ECHO votes and selects
-  the last ECHO output. It can return locally inserted values or abort on client
-  disconnect during final iteration. [Grading contract](crates/gnunet-consensus/README.md#grade-and-result-decisions)
+
+### Messenger and OpenID Connect
+
 - **Messenger authorization (upstream C).** The receiver attempts AEAD
   decryption without reconstructing the tag omitted from the 192-byte record.
   [Authorization contract](crates/gnunet-messenger/README.md#authorization-constraint)
 - **OpenID Connect key discovery (upstream C).** The optional `/jwks.json`
   endpoint returns one bare JWK. Standard clients expect a JSON Web Key Set
   with a `keys` array. [OpenID Connect contract](adapters/rest-std/API.md#conditional-oidc)
+
+### Statistics and testing
+
 - **STATISTICS WATCH persistence marker (upstream C).** The `v0.29.1` C client
   checks the VALUE UID high bit. C-client parity for the persistence marker
   requires reading the WATCH_VALUE persistence flag. Numeric WATCH cases do
@@ -325,6 +366,23 @@ Open behavior gaps and blockers against the
 - **TESTING netjail configuration (upstream C).** The helper's zero-based
   topology lookups can miss one-based carrier and subnet overrides.
   [TESTING command helpers](adapters/testbed-std/README.md#testing-command-helpers)
+
+### Platform support
+
+- **Windows UNIX communicator.** Windows lacks the AF_UNIX datagrams required
+  by this communicator.
+  [UNIX communicator](adapters/unix-communicator-std/README.md#wire-format-and-platform-constraints)
+- **Windows crash durability.** Anchored directory owners request the native
+  barrier on local NTFS. Durable GNS publication and expiry history require
+  a directory flush lease under the service identity. The barrier is
+  unavailable on remote and other filesystems.
+  [Publication contract](adapters/native-std/API.md#anchored-filesystem-operations)
+- **watchOS native node (platform).** Physical Apple Watch devices disallow BSD
+  socket networking. A native GNUnet peer needs peer TCP and UDP access that
+  its ordinary app lifecycle can use. Revisit if Apple exposes that access.
+  The [Swift GNS client](platform/apple/README.md#remote-gns) uses the public
+  HTTPS path and does not require peer socket access.
+  [Apple watchOS networking restrictions](https://developer.apple.com/documentation/technotes/tn3135-low-level-networking-on-watchos)
 - **Android 32-bit x86 SDK (deferred).** The [AAR profile](platform/android/sdk-profile.properties)
   excludes `i686-linux-android`. The current ML-DSA backend rejects 32-bit x86
   even in portable mode. Restore the ABI when a maintained backend can recover

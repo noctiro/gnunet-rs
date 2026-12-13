@@ -3,8 +3,9 @@
 `gnunet-gns-proxy-setup-ca` creates credentials for the GNS proxy and can import
 the public CA into existing NSS databases. Shared PROGRAM preparation supplies
 configuration, logging and filename expansion on Linux, macOS, FreeBSD and
-Windows. `-v` prints the version; `-V` enables verbose preparation; `-t` probes
-the provider and optional NSS helper; `-o` repeats a bounded status summary.
+Windows. `-v` prints the version; `-V` enables verbose preparation; `-o` repeats
+a bounded status summary. Use `-t` to probe the provider and optional NSS helper
+without creating a credential or importing trust.
 
 ## Credential publication
 
@@ -46,8 +47,10 @@ Imports pass only a private staging file containing the public certificate, with
 the `GNS Proxy CA` nickname and `CT,,` trust flags. Existing nicknames are
 preserved. Missing optional helpers/profiles are reported as skips; nonzero
 import statuses and changed profile observations are errors. A successful helper
-exit does not prove that a running browser has reloaded trust. The command does
-not modify operating-system trust stores. See the [NSS tool reference](https://nss-crypto.org/reference/security/nss/legacy/tools/certutil/index.html).
+exit does not prove that a running browser has reloaded trust. Verify trust in
+the browser on each [target platform](../../spec/gnunet/external/RELEASE.md#native-and-sdk-qualification).
+The command does not modify operating-system trust stores. See the
+[NSS tool reference](https://nss-crypto.org/reference/security/nss/legacy/tools/certutil/index.html).
 
 ## Cancellation and errors
 
@@ -59,7 +62,3 @@ child, requests native termination and observes exit for at most five seconds.
 Timeout reports an unobserved exit rather than claiming successful retirement.
 The full Windows exit word is retained. Public-file removal, writer close,
 publication, helper exit and selected diagnostic errors remain independent.
-
-`-t` creates no credential and imports no trust. Actual browser trust and
-cross-platform runtime qualification follow the central
-[implementation status](../../IMPLEMENTATION_STATUS.md).

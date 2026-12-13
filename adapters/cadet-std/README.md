@@ -223,7 +223,7 @@ CADET publishes the current signed PILS HELLO through the configured DHT.
 changes to the HELLO schedule a new publication. PUT and GET request recorded
 routes with `[cadet] DHT_REPLICATION_LEVEL` (default three) and use SHA-512 of
 the peer identity, the key required by the DHT HELLO block plugin. See the
-[C CADET discovery limitation](../../IMPLEMENTATION_STATUS.md#known-limits).
+[C CADET discovery limitation](../../IMPLEMENTATION_STATUS.md#cadet).
 Only one publication can be outstanding. Replacement, expiry and shutdown
 cancel unissued work or retire the stream carrying an unfinished stale PUT.
 

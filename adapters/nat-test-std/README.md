@@ -49,9 +49,8 @@ wildcard address. Only the original NAT reversal callback can complete this test
 ordinary challenge traffic cannot become an ICMP traversal result.
 
 The reversal request puts a nonzero challenge in the official field the
-helper uses as a port. The
-[implementation status](../../IMPLEMENTATION_STATUS.md#known-limits) tracks
-the upstream C caller constraint.
+helper uses as a port. See the [C caller and server limits](../../IMPLEMENTATION_STATUS.md#nat)
+for reversal in each direction.
 
 ## Commands and configuration
 

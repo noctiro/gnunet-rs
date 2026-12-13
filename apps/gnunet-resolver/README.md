@@ -69,4 +69,5 @@ The original Query is dropped before Driver disconnect, then output retires.
 Independent cancel, Driver, I/O, output-close and Logger errors remain available
 with bounded callback/output metadata. Already written prefixes survive failure.
 Neither stream closure nor missing terminal data becomes a successful DNS END.
-See [open work](../../IMPLEMENTATION_STATUS.md) for remaining qualification.
+See [RESOLVER comparisons](../../tools/reference/README.md#compare-resolver-lookups)
+and [system DNS qualification](../../spec/gnunet/external/RELEASE.md#services-and-peers).

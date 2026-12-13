@@ -106,7 +106,7 @@ and configured camera input, handler dispatch and camera retirement on cancel.
 
 For FS retrieval, qualify interruption and restart with retained data
 separately from the package probes. See the
-[reference FS limits](../../../IMPLEMENTATION_STATUS.md#known-limits) for mixed
+[reference FS limits](../../../IMPLEMENTATION_STATUS.md#file-sharing) for mixed
 retrieval.
 
 Run the [FS publish-helper profile](../../../tools/reference/README.md#compare-the-fs-directory-scanner),
@@ -133,7 +133,7 @@ writer exclusivity, clean retirement and immediate restart, then confirm
 DATASTORE records and UIDs, NAMECACHE deletion, and NAMESTORE records and
 monitor results through service IPC. Exercise both C/Rust client-to-service
 directions with each implementation using its own schema. The
-[NAMECACHE upstream startup defect](../../../IMPLEMENTATION_STATUS.md#known-limits)
+[NAMECACHE upstream startup defect](../../../IMPLEMENTATION_STATUS.md#namecache)
 leaves the C PostgreSQL service direction open.
 
 For SQLite DATASTORE and PEERSTORE, use the installed default and a custom
@@ -149,7 +149,7 @@ For NAMECACHE, exercise lookup, replacement and deletion with the configured
 SQLite and flat-file paths on each deployment platform. Verify SQLite commits
 before its reply and flat-file state across graceful shutdown. Retain the
 [NAMECACHE SQLite evidence](../../../tools/reference/README.md#compare-namecache-clients-and-services)
-and qualify flat separately subject to the [C flat lookup defect](../../../IMPLEMENTATION_STATUS.md#known-limits).
+and qualify flat separately subject to the [C flat lookup defect](../../../IMPLEMENTATION_STATUS.md#namecache).
 
 For [NAMESTORE SQLite](../../../apps/gnunet-service-namestore/README.md#sqlite),
 test the installed default and a custom database filename. With auto-init
@@ -230,7 +230,7 @@ Qualify mixed C/Rust relay directions separately on the pinned reference inputs.
 
 For CONSENSUS, qualify mixed C/Rust grading, full-transfer SET, peer identity
 and sequential reuse of a global session ID. See the
-[C grading limit](../../../IMPLEMENTATION_STATUS.md#known-limits).
+[C grading limit](../../../IMPLEMENTATION_STATUS.md#set-consensus-and-revocation).
 
 For [generic SET](../../../crates/gnunet-set/README.md), exercise empty sets
 and refusal of conflicting peer strategies independently of CONSENSUS.
@@ -253,14 +253,14 @@ the C daemon's configured peer and verify exact plaintext with its unchanged
 CONSENSUS and SET services. For cooperative decryption, verify SET/CADET reaches
 the peers named by the raw public keys and compare each participant's plaintext
 or quorum failure. Reverse generation depends on the
-[upstream fixes](../../../IMPLEMENTATION_STATUS.md#known-limits).
+[upstream fixes](../../../IMPLEMENTATION_STATUS.md#secret-sharing).
 
 For [CADET discovery](../../../adapters/cadet-std/README.md#discovery), use a
 peer beyond the publisher's direct neighbors. Observe the signed HELLO and
 recorded DHT route before checking whether CADET admits a valid first hop.
 Check refresh and retirement of pending writes separately from opening an
 encrypted channel. Mixed CADET discovery requires the
-[C DHT-key fix](../../../IMPLEMENTATION_STATUS.md#known-limits).
+[C DHT-key fix](../../../IMPLEMENTATION_STATUS.md#cadet).
 
 For shipped [system DNS providers](../../../adapters/resolver-std/README.md#platforms-and-entry-points),
 verify A, AAAA and PTR results through RESOLVER IPC, system search and
@@ -269,7 +269,7 @@ Retain the [RESOLVER bundles](../../../tools/external-contracts/README.md#resolv
 
 For DNS interception IPC, retain the [C pre-resolution client comparison](../../../tools/reference/README.md#compare-the-dns-pre-resolution-client)
 for both reference origins. Qualify the reverse direction after the
-[C daemon helper launch fix](../../../IMPLEMENTATION_STATUS.md#known-limits).
+[C daemon helper launch fix](../../../IMPLEMENTATION_STATUS.md#dns-interception).
 
 For the [Linux DNS helper](../../../adapters/dns-service-std/README.md#linux-interception-policy),
 exercise ordinary IPv4 DNS with strict reverse-path checking in a private
@@ -295,7 +295,7 @@ routing, native discovery and router configuration separately.
 
 Retain both directions of the
 [NAT-TEST UDP and TCP comparisons](../../../tools/reference/README.md#compare-direct-nat-tests).
-A successful callback followed by the [C exit timeout](../../../IMPLEMENTATION_STATUS.md#known-limits)
+A successful callback followed by the [C exit timeout](../../../IMPLEMENTATION_STATUS.md#nat)
 verifies delivery only; lifecycle qualification requires natural exit. Qualify
 router reachability and connection reversal separately.
 

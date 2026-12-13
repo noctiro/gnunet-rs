@@ -120,7 +120,7 @@ python3 -B tools/performance/compare/summary.py --require-primary-metrics \
 - DHAT measures allocations and live heap under instrumentation. Use native
   trials for timing and compare heap peaks per process.
 
-The [v0.29.1 PEERSTORE blocker](../../IMPLEMENTATION_STATUS.md) can affect
+The [v0.29.1 PEERSTORE blocker](../../IMPLEMENTATION_STATUS.md#pils-hello-and-peerstore) can affect
 local CADET support services and C peers in TCP/UDP trials. `blocked` requires
 verified inputs, a live reference service at retirement and a shutdown SIGSEGV
 without another native diagnostic. DHAT must identify `client_disconnect_cb`

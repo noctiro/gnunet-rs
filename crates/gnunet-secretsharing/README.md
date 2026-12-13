@@ -59,8 +59,7 @@ unit conditions and both public equations; its result certifies those checks.
 response `z = beta + e*x`. The GNUnet field holds only 128 bytes. If the nonce
 alone or the resulting response does not fit, the job erases its state and
 returns `Source(TooLarge)`. Reducing `z` modulo `q` would change the Paillier
-equation. The [implementation status](../../IMPLEMENTATION_STATUS.md) tracks
-the upstream changes required for general distributed key generation.
+equation. See the [upstream changes required for distributed key generation](../../IMPLEMENTATION_STATUS.md#secret-sharing).
 
 ## Partial decryption
 

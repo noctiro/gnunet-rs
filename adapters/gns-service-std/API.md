@@ -185,7 +185,7 @@ verifier supports RSA/SHA-1, RSA/SHA-256, RSA/SHA-512, ECDSA/P-256,
 ECDSA/P-384 and Ed25519. RSA accepts 1024- to 8192-bit moduli and checks the
 complete PKCS#1 v1.5 encoding. Ed25519 rejects noncanonical encodings and
 small-order points. DS supports SHA-1, SHA-256 and SHA-384. NSEC3 uses bounded
-SHA-1. See the [upstream GNS2DNS limit](../../IMPLEMENTATION_STATUS.md#known-limits)
+SHA-1. See the [upstream GNS2DNS limit](../../IMPLEMENTATION_STATUS.md#namestore-and-gns)
 for co-located security records.
 
 Standalone DNS QTYPE=RRSIG remains explicitly `Unsupported` in this

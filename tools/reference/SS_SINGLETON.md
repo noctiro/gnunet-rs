@@ -48,4 +48,4 @@ Success requires exactly one `OPEN`, `GENERATED`, `ENCRYPTED`, `DECRYPTED` and
 `END passed=yes generated=yes encrypted=yes decrypted=yes reason=complete`, plus
 exit status zero. The comparison covers the C client to Rust service direction
 and the singleton generation and decryption operations. Multiparty DKG and FAIR
-have a separate [implementation gap](../../IMPLEMENTATION_STATUS.md).
+have a separate [implementation gap](../../IMPLEMENTATION_STATUS.md#secret-sharing).

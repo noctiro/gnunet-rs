@@ -124,8 +124,7 @@ The controller has no socket, task, clock, discovery or implicit success path.
 The native Node joins CORE/connection/PILS drivers with these owners
 and the reliable channel/application service. Explicit persisted monotime ranges
 and private physical-write receipts retain original reset/send ownership.
-See [implementation status](../../IMPLEMENTATION_STATUS.md) for open
-interoperability work.
+See the [C receiver limits](../../IMPLEMENTATION_STATUS.md#cadet) for encrypted channels.
 
 `request_ratchet` only requests a send ratchet once an authenticated remote step allows it; Alice's first step is automatically pending. External canonical clock/message-count policy must implement the official configured ratchet time/count. The default core gap ceiling is the source's256 derivations per chain; concrete slots remain the tighter memory bound. Automatic C-style oldest-key eviction/time expiration is not supplied. Counters refuse overflow rather than wrap/reuse; the controller must rekey before exhausting a32-bit chain.
 

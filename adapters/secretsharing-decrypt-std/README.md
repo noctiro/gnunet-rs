@@ -23,7 +23,7 @@ including a one-of-many share:
 one valid contribution can decrypt it, but the other participants still
 expect this node's contribution. Cross-node operation requires CONSENSUS and
 SET to route the configured roster identities through CADET. See the
-[routing limit](../../IMPLEMENTATION_STATUS.md#known-limits) for the current
+[routing limit](../../IMPLEMENTATION_STATUS.md#secret-sharing) for the current
 reference stack.
 
 ## Contributions and results
