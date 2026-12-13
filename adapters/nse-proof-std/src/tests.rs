@@ -218,6 +218,57 @@ fn postrename_readback_recovery_refusal_never_reports_not_committed()
 }
 
 #[test]
+fn regular_proofs_load_without_private_file_permissions() -> Result<(), Box<dyn std::error::Error>>
+{
+    let scratch = Scratch::new()?;
+    let path = scratch.path().join("proof");
+    fs::write(&path, [4; 8])?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+    }
+    assert_eq!(Store::open(path)?.loaded()?, Some([4; 8]));
+    Ok(())
+}
+
+#[test]
+fn changed_original_stays_unsettled_until_exact_recovery() -> Result<(), Box<dyn std::error::Error>>
+{
+    let scratch = Scratch::new()?;
+    let path = scratch.path().join("proof");
+    let mut store = Store::open(path.clone())?;
+    let mut edited = Ok(());
+    let result = store.commit_observed([2; 8], || edited = fs::write(&path, [3; 8]));
+    edited?;
+    assert!(matches!(
+        result,
+        Err(Error {
+            stage: Stage::Recovery,
+            outcome: Outcome::Unknown,
+            ..
+        })
+    ));
+    assert!(store.recover().is_err());
+    for size in [7, 9] {
+        fs::write(&path, vec![2; size])?;
+        assert!(matches!(
+            store.recover(),
+            Err(Error {
+                stage: Stage::Read,
+                outcome: Outcome::Unknown,
+                ..
+            })
+        ));
+        assert!(!store.quiescent()?);
+    }
+    fs::write(&path, [2; 8])?;
+    assert_eq!(store.recover()?, Some([2; 8]));
+    assert!(store.quiescent()?);
+    Ok(())
+}
+
+#[test]
 fn equal_bytes_in_a_replacement_cannot_settle_the_original_publication()
 -> Result<(), Box<dyn std::error::Error>> {
     let scratch = Scratch::new()?;

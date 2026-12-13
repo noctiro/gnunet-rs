@@ -11,8 +11,8 @@ import unittest
 from unittest.mock import patch
 
 from run_simulator import (
-    NoCompatibleSimulator, Probe, RECEIPT_TIMEOUT, ensure_runtime, launch, probe, probe_simulators, select_simulators,
-    simulator_device, simulator_workspace,
+    AppPreparationTimeout, NoCompatibleSimulator, Probe, RECEIPT_TIMEOUT, ensure_runtime, launch, probe,
+    probe_simulators, select_simulators, simulator_device, simulator_workspace,
 )
 
 RUNTIME = "com.apple.CoreSimulator.SimRuntime."
@@ -167,63 +167,78 @@ class LaunchReceipt(unittest.TestCase):
 
 
 class DeviceReceipt(unittest.TestCase):
-    def test_visionos_retries_only_a_retired_install_timeout_with_a_fresh_transcript(self):
+    def test_visionos_retries_only_a_retired_preparation_timeout_with_a_fresh_transcript(self):
         selected = ("visionOS", RUNTIME + "xrOS-27-0", DEVICE + "Apple-Vision-Pro")
-        simctl = ("xcrun", "simctl", "--set", "Devices")
-        for operation, retired, retry in [("install", True, True), ("install", False, False),
-                                          ("bootstatus", True, False)]:
-            with self.subTest(operation=operation, retired=retired), TemporaryDirectory() as directory:
+        for operation, retired, attempts, success in [
+            ("install", True, 2, True), ("get_app_container", True, 2, True),
+            ("get_app_container", False, 1, False), ("install", True, 2, False),
+            ("bootstatus", True, 1, False), ("launch", True, 1, False),
+        ]:
+            with self.subTest(operation=operation, retired=retired, success=success), TemporaryDirectory() as directory:
                 root = Path(directory)
                 pending = set()
-                workspaces = []
+                devices = []
 
-                def run_probe(log, output, staged, bundle, command, family, runtime_id, model, scratch, mode, owned):
-                    workspaces.append(scratch)
-                    if len(workspaces) == 1:
-                        log.write("first attempt")
-                        if not retired:
-                            owned.add("GNUnet visionOS")
-                        raise subprocess.TimeoutExpired((*command, operation, "device"), 300)
-                    log.write("second attempt")
-                    return "a" * 64
+                def simctl(log, command, *args, timeout):
+                    if command == "create":
+                        devices.append(f"11111111-1111-1111-1111-{len(devices) + 1:012d}")
+                        print(devices[-1], file=log)
+                        return devices[-1]
+                    if command == "delete" and not retired:
+                        raise subprocess.CalledProcessError(1, command)
+                    if command == operation and (not success or len(devices) == 1):
+                        raise subprocess.TimeoutExpired(command, timeout)
+                    if command == "get_app_container":
+                        return str(root)
 
-                with (patch("run_simulator.prepare", return_value=(root, "app", simctl, [selected])),
-                      patch("run_simulator.probe", side_effect=run_probe),
+                with (patch("run_simulator.prepare", return_value=(root, "app", (), [selected])),
+                      patch("run_simulator.Path.home", return_value=root), patch("run_simulator.run", side_effect=simctl),
+                      patch("run_simulator.launch", return_value="a" * 64) as launch_app,
                       redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
-                    if retry:
+                    if operation == "launch":
+                        launch_app.side_effect = subprocess.TimeoutExpired("launch", 120)
+                    if success:
                         probe_simulators(root, root / "logs", root, "visionOS", pending)
                     else:
                         with self.assertRaisesRegex(RuntimeError, operation):
                             probe_simulators(root, root / "logs", root, "visionOS", pending)
                 logs = root / "logs/visionos"
-                self.assertEqual((logs / "device.json").exists(), retry)
-                self.assertEqual(len(workspaces), 2 if retry else 1)
-                if retry:
-                    self.assertNotEqual(*workspaces)
-                    self.assertEqual((logs / "install-timeout.log").read_text(), "first attempt")
-                    self.assertEqual((logs / "simulator.log").read_text(), "second attempt")
+                self.assertEqual((logs / "device.json").exists(), success)
+                self.assertEqual(len(devices), attempts)
+                self.assertEqual(bool(pending), not retired)
+                if attempts == 2:
+                    prefix = "install" if operation == "install" else "container"
+                    self.assertIn(devices[0], (logs / f"{prefix}-timeout.log").read_text())
+                    transcript = (logs / "simulator.log").read_text()
+                    self.assertNotIn(devices[0], transcript)
+                    self.assertIn(devices[1], transcript)
 
-    def test_install_timeout_captures_diagnostics_before_retirement_without_masking_failure(self):
+    def test_preparation_timeout_captures_diagnostics_before_retirement_without_masking_failure(self):
         device = "11111111-1111-1111-1111-111111111111"
-        for family, install, shutdown in [("visionOS", 300, 240), ("iPhone", 120, 120)]:
-            with self.subTest(family=family), TemporaryDirectory() as directory:
+        for family, stage, budget, shutdown in [("visionOS", "install", 300, 240),
+                                                 ("visionOS", "container", 300, 240), ("iPhone", "install", 120, 120)]:
+            with self.subTest(family=family, stage=stage), TemporaryDirectory() as directory:
                 root = Path(directory)
                 system = root / "Library/Logs/CoreSimulator" / device / "system.log"
                 system.parent.mkdir(parents=True)
                 system.write_bytes(b"a" * 65536 + b"end")
                 pending = set()
-                failure = subprocess.TimeoutExpired("install", install)
+                preparation = [("install", budget)]
+                if stage == "container":
+                    preparation.append(("get_app_container", budget))
+                failure = subprocess.TimeoutExpired(preparation[-1][0], budget)
                 with (patch("run_simulator.Path.home", return_value=root),
-                      patch("run_simulator.run", side_effect=[device, "", failure, OSError(),
+                      patch("run_simulator.run", side_effect=[device, *([""] * len(preparation)), failure, OSError(),
                                                              subprocess.TimeoutExpired("spawn", 10), "", ""]) as run,
-                      self.assertRaises(subprocess.TimeoutExpired) as raised):
+                      self.assertRaises(AppPreparationTimeout) as raised):
                     probe(io.StringIO(), root, root / "Consumer.app", "app", (), family, "runtime", "model",
                           root / "scratch", Probe.LIFECYCLE, pending)
-                self.assertIs(raised.exception, failure)
+                self.assertEqual(raised.exception.stage, stage)
+                self.assertIs(raised.exception.__cause__, failure)
                 self.assertFalse(pending)
                 self.assertEqual((root / "system-tail.log").read_bytes(), b"a" * 65533 + b"end")
                 self.assertEqual([(call.args[1], call.kwargs["timeout"]) for call in run.call_args_list], [
-                    ("create", 120), ("bootstatus", 240), ("install", install), ("list", 10), ("spawn", 10),
+                    ("create", 120), ("bootstatus", 240), *preparation, ("list", 10), ("spawn", 10),
                     ("shutdown", shutdown), ("delete", 120),
                 ])
 
@@ -281,6 +296,26 @@ class SimulatorRetirement(unittest.TestCase):
 
 
 class RuntimePreparation(unittest.TestCase):
+    def test_discovery_retries_only_one_timeout_and_never_downloads_on_failure(self):
+        inventory = json.dumps({"runtimes": [runtime("watchOS", "26.3", ["Apple-Watch-Series-11"])]})
+        timeout = subprocess.TimeoutExpired("list", 120)
+        for responses, error in [
+            ([timeout, inventory], None), ([timeout, timeout], subprocess.TimeoutExpired),
+            (["invalid"], json.JSONDecodeError), ([subprocess.CalledProcessError(1, "list")], subprocess.CalledProcessError),
+        ]:
+            with (self.subTest(error=error), patch.dict(os.environ, {}, clear=True),
+                  patch("run_simulator.run", side_effect=responses) as run):
+                log = io.StringIO()
+                if error is None:
+                    ensure_runtime(log, "watchOS", "9.0")
+                else:
+                    with self.assertRaises(error):
+                        ensure_runtime(log, "watchOS", "9.0")
+                self.assertEqual(run.call_count, len(responses))
+                for call in run.call_args_list:
+                    self.assertEqual(call.args[1:], ("xcrun", "simctl", "list", "runtimes", "--json"))
+                    self.assertEqual(call.kwargs["timeout"], 120)
+
     def test_missing_platform_runtime_is_installed_then_checked_again(self):
         for platform, runtime_name, models in [
             ("iOS", "iOS", ["iPhone-17", "iPad-Pro"]),

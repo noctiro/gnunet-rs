@@ -54,7 +54,7 @@ impl FileSnapshot {
     }
 }
 
-fn regular_file_info(file: &File) -> io::Result<FileInfo> {
+pub(super) fn regular_file_info(file: &File) -> io::Result<FileInfo> {
     match file_info(file)? {
         EntryInfo::File(info) => Ok(info),
         _ => Err(io::Error::new(

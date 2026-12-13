@@ -1,9 +1,13 @@
-//! Capture a private snapshot during a sequential read or write.
+//! Capture a file snapshot during a sequential read or write.
 
-use super::{FileInfo, PrivateFileSnapshot};
-use std::io::{self, Read, Write};
+use super::{Directory, FileInfo, PrivateFileSnapshot, Snapshot, regular::regular_file_info};
+use std::{
+    ffi::OsStr,
+    fs::File,
+    io::{self, Read, Write},
+};
 
-/// Records bytes already read or written for a private file snapshot.
+/// Records bytes already read or written for a file snapshot.
 /// Tracks the extent on all hosts. FreeBSD hashes the same buffers in place.
 pub struct SnapshotStream<Io> {
     io: Io,
@@ -47,21 +51,43 @@ impl SnapshotContents {
         self.bytes
     }
 
-    /// Bind the digest of a complete file to its original private-file observation.
-    pub fn private_snapshot(self, info: FileInfo) -> io::Result<PrivateFileSnapshot> {
+    fn into_snapshot(self, info: FileInfo) -> io::Result<Snapshot> {
         if self.bytes != info.bytes {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "private file snapshot extent differs from the transferred bytes",
+                "file snapshot extent differs from the transferred bytes",
             ));
         }
         #[cfg(target_os = "freebsd")]
         let digest = Some(self.sha256);
         #[cfg(not(target_os = "freebsd"))]
         let digest = None;
+        Ok(Snapshot::new(info, digest))
+    }
+
+    /// Bind the digest of a complete file to its original private-file observation.
+    pub fn private_snapshot(self, info: FileInfo) -> io::Result<PrivateFileSnapshot> {
         Ok(PrivateFileSnapshot {
-            snapshot: super::Snapshot::new(info, digest),
+            snapshot: self.into_snapshot(info)?,
         })
+    }
+
+    /// Confirm a complete regular-file read against the held file and selected name.
+    /// `before` must describe `file` immediately before the sequential read.
+    /// Unlike a private snapshot, this does not require private permissions.
+    ///
+    /// # Errors
+    /// Returns an error if the extent, file or name changed or cannot be verified.
+    pub fn confirm_regular_read(
+        self,
+        directory: &Directory,
+        name: &OsStr,
+        file: &File,
+        before: FileInfo,
+    ) -> io::Result<()> {
+        self.into_snapshot(before)?
+            .observe(directory, name, file, regular_file_info)?;
+        Ok(())
     }
 }
 

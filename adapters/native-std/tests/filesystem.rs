@@ -2,7 +2,7 @@
 #![cfg(any(unix, windows))]
 use gnunet_native::filesystem::{
     BoundDirectory, Directory, EntryInfo, ExclusiveFile, FileIdentity, FileReader, FileSnapshot,
-    PrivateFileSnapshot, file_info, file_links, private_data_file_info,
+    PrivateFileSnapshot, SnapshotStream, file_info, file_links, private_data_file_info,
     private_single_file_identity, publication, validate_readonly,
 };
 use std::{
@@ -111,11 +111,55 @@ fn published_file_snapshots_survive_reads_and_detect_real_changes() -> Result {
     Ok(())
 }
 
+#[test]
+fn regular_read_confirms_the_complete_original_and_its_name() -> Result {
+    let scratch = Scratch::create()?;
+    let directory = Directory::open(&scratch.0)?;
+    let name = OsStr::new("proof");
+    let other = OsStr::new("other");
+    for entry in [name, other] {
+        fs::write(scratch.0.join(entry), b"contents")?;
+    }
+    let (file, before) = directory.open_file_with_info(name)?;
+    let read = || -> io::Result<_> {
+        let mut reader = &file;
+        reader.rewind()?;
+        let mut input = SnapshotStream::new(reader);
+        io::copy(&mut input, &mut io::sink())?;
+        Ok(input.finish())
+    };
+    read()?.confirm_regular_read(&directory, name, &file, before)?;
+    assert!(
+        read()?
+            .confirm_regular_read(&directory, other, &file, before)
+            .is_err()
+    );
+    assert!(
+        SnapshotStream::new(&file)
+            .finish()
+            .confirm_regular_read(&directory, name, &file, before)
+            .is_err()
+    );
+    let mut modified = before;
+    modified.times.modified -= 1;
+    assert!(
+        read()?
+            .confirm_regular_read(&directory, name, &file, modified)
+            .is_err()
+    );
+    let mut changed = before;
+    changed.times.changed -= 1;
+    let confirmation = read()?.confirm_regular_read(&directory, name, &file, changed);
+    #[cfg(target_os = "freebsd")]
+    confirmation?;
+    #[cfg(not(target_os = "freebsd"))]
+    assert!(confirmation.is_err());
+    Ok(())
+}
+
 #[cfg(target_os = "freebsd")]
 #[test]
 fn file_snapshot_rechecks_bytes_if_only_ctime_changed() -> Result {
-    use gnunet_native::filesystem::SnapshotStream;
-
     let scratch = Scratch::create()?;
     let directory = Directory::open(&scratch.0)?;
     let name = OsStr::new("snapshot");
@@ -141,6 +185,10 @@ fn file_snapshot_rechecks_bytes_if_only_ctime_changed() -> Result {
     assert_ne!(confirmed.initial().times.changed, before.times.changed);
     confirmed.verify(&directory, name, &file)?;
 
+    let mut reader = &file;
+    reader.rewind()?;
+    let mut original = SnapshotStream::new(reader);
+    io::copy(&mut original, &mut io::sink())?;
     let modified = file.metadata()?.modified()?;
     let mut writer = directory.open_file_for_update(name)?;
     writer.write_all(b"two")?;
@@ -152,6 +200,12 @@ fn file_snapshot_rechecks_bytes_if_only_ctime_changed() -> Result {
     assert_eq!(observed.bytes, before.bytes);
     assert_eq!(observed.times.modified, before.times.modified);
     observed.times.changed -= 1;
+    assert!(
+        original
+            .finish()
+            .confirm_regular_read(&directory, name, &file, observed)
+            .is_err()
+    );
     assert!(
         PrivateFileSnapshot::new(observed, b"one")
             .confirm_read_detailed(&directory, name, &file)

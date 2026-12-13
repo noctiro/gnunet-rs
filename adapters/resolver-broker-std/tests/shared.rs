@@ -198,13 +198,14 @@ fn transmitted_cancel_drains_original_end_without_private_connection_or_callback
     runtime()?.block_on(async {
         let dir = Dir::new()?;
         let listener = LocalListener::bind(dir.0.join("a")).await?;
+        let (canceled, wait_for_cancel) = tokio::sync::oneshot::channel();
         let peer = tokio::spawn(async move {
             let (mut s, _) = listener.accept().await?;
             let a = frame(&mut s).await?;
             let a = Request::decode(Frame::decode(&a)?, profile()?)?;
             s.write_all(&response(a.id(), WireReply::Address("192.0.2.2".parse()?))?)
                 .await?;
-            tokio::time::sleep(Duration::from_millis(15)).await;
+            wait_for_cancel.await?;
             s.write_all(
                 &[
                     response(a.id(), WireReply::Address("192.0.2.3".parse()?))?,
@@ -228,6 +229,9 @@ fn transmitted_cancel_drains_original_end_without_private_connection_or_callback
         );
         first.cancel()?;
         assert!(first.next().await?.is_none());
+        canceled
+            .send(())
+            .map_err(|()| "resolver peer exited before cancellation")?;
         assert_eq!(
             next(&mut driver, &mut second).await?,
             Value::Complete(Completion::End)

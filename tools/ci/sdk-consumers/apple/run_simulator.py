@@ -30,7 +30,7 @@ PROBE_STATE = ("Library", "Caches", "gnunet-probe-state")
 PROBE_ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
 SIMCTL_SERVICE_TIMEOUT = 120
 SIMCTL_BOOT_TIMEOUT = 240
-VISIONOS_INSTALL_TIMEOUT = 300
+VISIONOS_APP_PREPARATION_TIMEOUT = 300
 VISIONOS_SHUTDOWN_TIMEOUT = 240
 DIAGNOSTIC_TIMEOUT = 10
 RECEIPT_TIMEOUT = 45
@@ -38,6 +38,12 @@ RECEIPT_TIMEOUT = 45
 
 class NoCompatibleSimulator(ValueError):
     """The inventory has no available runtime for a requested device family."""
+
+
+class AppPreparationTimeout(RuntimeError):
+    def __init__(self, stage, error):
+        super().__init__(str(error))
+        self.stage = stage
 
 
 class Probe(Enum):
@@ -152,9 +158,13 @@ def run(log, *args, timeout=30):
 
 def installed_simulators(log, simctl, platform_name, minimum, *, sdk_version=None):
     profile = SIMULATOR_PLATFORMS[platform_name]
-    inventory = json.loads(run(
-        log, *simctl, "list", "runtimes", "--json", timeout=SIMCTL_SERVICE_TIMEOUT,
-    ))
+    command = (*simctl, "list", "runtimes", "--json")
+    try:
+        listing = run(log, *command, timeout=SIMCTL_SERVICE_TIMEOUT)
+    except subprocess.TimeoutExpired as error:
+        print(f"{error}; retrying runtime discovery once", file=log, flush=True)
+        listing = run(log, *command, timeout=SIMCTL_SERVICE_TIMEOUT)
+    inventory = json.loads(listing)
     return select_simulators(inventory["runtimes"], minimum, *profile.selectors(), platform_name=platform_name,
                              sdk_version=sdk_version)
 
@@ -272,7 +282,7 @@ def simulator_workspace():
                 print(f"Simulator workspace cleanup: {error}", file=sys.stderr)
 
 
-def install_diagnostics(log, output, simctl, device):
+def preparation_diagnostics(log, output, simctl, device):
     system_log = Path.home() / "Library/Logs/CoreSimulator" / device / "system.log"
     try:
         with system_log.open("rb") as stream:
@@ -287,23 +297,31 @@ def install_diagnostics(log, output, simctl, device):
             print(f"Simulator diagnostics: {error}", file=log, flush=True)
 
 
+def prepare_app(log, output, simctl, device, staged, bundle, *, timeout):
+    stage = "install"
+    try:
+        run(log, *simctl, "install", device, staged, timeout=timeout)
+        stage = "container"
+        container = Path(run(log, *simctl, "get_app_container", device, bundle, "data", timeout=timeout))
+        if not container.is_absolute() or not container.is_dir():
+            raise RuntimeError("Simulator did not provide an app data container")
+        return container
+    except PROBE_ERRORS as error:
+        print(f"Simulator {stage}: {error}", file=log, flush=True)
+        preparation_diagnostics(log, output, simctl, device)
+        if isinstance(error, subprocess.TimeoutExpired):
+            raise AppPreparationTimeout(stage, error) from error
+        raise
+
+
 def probe(log, output, staged, bundle, simctl, family, runtime, model, scratch, mode, pending):
     scratch.mkdir(mode=0o700)
     vision = family == "visionOS"
     with simulator_device(log, simctl, f"GNUnet {family}", model, runtime, pending,
                           shutdown_timeout=VISIONOS_SHUTDOWN_TIMEOUT if vision else SIMCTL_SERVICE_TIMEOUT) as device:
         run(log, *simctl, "bootstatus", device, "-b", timeout=SIMCTL_BOOT_TIMEOUT)
-        try:
-            run(log, *simctl, "install", device, staged,
-                timeout=VISIONOS_INSTALL_TIMEOUT if vision else SIMCTL_SERVICE_TIMEOUT)
-        except PROBE_ERRORS as error:
-            print(f"Simulator install: {error}", file=log, flush=True)
-            install_diagnostics(log, output, simctl, device)
-            raise
-        container = Path(run(log, *simctl, "get_app_container", device, bundle, "data",
-                             timeout=SIMCTL_SERVICE_TIMEOUT))
-        if not container.is_absolute() or not container.is_dir():
-            raise RuntimeError("Simulator did not provide an app data container")
+        container = prepare_app(log, output, simctl, device, staged, bundle,
+                                timeout=VISIONOS_APP_PREPARATION_TIMEOUT if vision else SIMCTL_SERVICE_TIMEOUT)
         state = container.joinpath(*PROBE_STATE)
         state.mkdir(mode=0o700, parents=True)
         if mode is Probe.HTTPS:
@@ -351,15 +369,15 @@ def probe_simulators(app, output, scratch, platform_name, pending):
         try:
             try:
                 peer = attempt(scratch / family.lower())
-            except subprocess.TimeoutExpired as error:
-                if (family != "visionOS" or pending
-                        or tuple(error.cmd[:len(simctl) + 1]) != (*simctl, "install")):
+            except AppPreparationTimeout as error:
+                if family != "visionOS" or pending:
                     raise
-                log_path.rename(device_output / "install-timeout.log")
+                prefix = f"{error.stage}-timeout"
+                log_path.rename(device_output / f"{prefix}.log")
                 system_log = device_output / "system-tail.log"
                 if system_log.exists():
-                    system_log.rename(device_output / "install-timeout-system.log")
-                print("visionOS installation timed out; retrying once on a fresh device", file=sys.stderr)
+                    system_log.rename(device_output / f"{prefix}-system.log")
+                print(f"visionOS {error.stage} timed out; retrying once on a fresh device", file=sys.stderr)
                 peer = attempt(scratch / "visionos-retry")
             # The original app launches may have left receipts even if native
             # simulator retirement failed. Publish the model result only once

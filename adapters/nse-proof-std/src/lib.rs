@@ -2,15 +2,12 @@
 #![cfg(any(unix, windows))]
 #![forbid(unsafe_code)]
 mod namespace;
-use gnunet_native::{
-    DirectorySync,
-    filesystem::{EntryInfo, file_info},
-};
+use gnunet_native::DirectorySync;
 use namespace::Namespace;
 use std::{
     ffi::OsString,
     fs::File,
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, Write},
     path::PathBuf,
 };
 /// Exact native stage; write success alone is not a durability receipt.
@@ -125,7 +122,8 @@ impl Store {
             Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(cause) => return Err(error(Stage::Read, Outcome::NotCommitted, cause)),
         };
-        read_original(&self.namespace, &file)
+        self.namespace
+            .read_proof(&file)
             .map(Some)
             .map_err(|cause| error(Stage::Read, Outcome::NotCommitted, cause))
     }
@@ -137,7 +135,8 @@ impl Store {
                 io::Error::other("missing original proof publication"),
             )
         })?;
-        read_original(&self.namespace, &pending.file)
+        self.namespace
+            .read_proof(&pending.file)
             .map_err(|cause| error(Stage::Read, Outcome::Unknown, cause))
     }
     /// Read a saved raw8 object. Missing is not a durability receipt. No unknown
@@ -241,52 +240,6 @@ impl Store {
         self.unknown = None;
         Ok(Some(expected))
     }
-}
-fn read_original(namespace: &Namespace, file: &File) -> io::Result<[u8; 8]> {
-    namespace.verify_proof(file)?;
-    let before = match file_info(file)? {
-        EntryInfo::File(info) if info.bytes == 8 => info,
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "NSE proof must be an exact ordinary raw8 file",
-            ));
-        }
-    };
-    let changed = || io::Error::new(io::ErrorKind::InvalidData, "NSE proof changed during read");
-    let read = |mut file: &File| {
-        file.seek(SeekFrom::Start(0))?;
-        let mut bytes = [0; 8];
-        file.read_exact(&mut bytes)?;
-        let mut trailing = [0];
-        if file.read(&mut trailing)? != 0 {
-            return Err(changed());
-        }
-        Ok::<_, io::Error>(bytes)
-    };
-    let bytes = read(file)?;
-    let after = file_info(file)?;
-    if after != EntryInfo::File(before) {
-        #[cfg(target_os = "freebsd")]
-        {
-            // A deferred name update may advance ctime alone. Reread the same
-            // object and keep the result only if the new fence stays stable.
-            let mut adjusted = before;
-            if let EntryInfo::File(info) = after {
-                adjusted.times.changed = info.times.changed;
-            }
-            if after != EntryInfo::File(adjusted)
-                || read(file)? != bytes
-                || file_info(file)? != after
-            {
-                return Err(changed());
-            }
-        }
-        #[cfg(not(target_os = "freebsd"))]
-        return Err(changed());
-    }
-    namespace.verify_proof(file)?;
-    Ok(bytes)
 }
 
 #[cfg(test)]

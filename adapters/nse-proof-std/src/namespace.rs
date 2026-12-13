@@ -1,13 +1,15 @@
 //! Original directory, persistent writer lock and anchored proof publication.
 use gnunet_native::{
     DirectorySync, entropy,
-    filesystem::{BoundDirectory, WriterNamespace, private_parents},
+    filesystem::{
+        BoundDirectory, EntryInfo, SnapshotStream, WriterNamespace, file_info, private_parents,
+    },
 };
 use std::{
     ffi::{OsStr, OsString},
     fmt::Write,
     fs::File,
-    io,
+    io::{self, Read, Seek},
     path::Path,
 };
 pub(super) struct Namespace {
@@ -38,12 +40,36 @@ impl Namespace {
     pub(super) fn verify(&self) -> io::Result<()> {
         self.writer.verify()
     }
-    pub(super) fn verify_proof(&self, original: &File) -> io::Result<()> {
+    pub(super) fn read_proof(&self, mut file: &File) -> io::Result<[u8; 8]> {
         self.verify()?;
-        if !self.writer.directory().same_file(&self.name, original)? {
+        let directory = self.writer.directory();
+        if !directory.same_file(&self.name, file)? {
             return Err(io::Error::other("original NSE proof name changed"));
         }
-        Ok(())
+        let before = match file_info(file)? {
+            EntryInfo::File(info) if info.bytes == 8 => info,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "NSE proof must be an exact ordinary raw8 file",
+                ));
+            }
+        };
+        file.rewind()?;
+        let mut input = SnapshotStream::new(file);
+        let mut bytes = [0; 8];
+        input.read_exact(&mut bytes)?;
+        if input.read(&mut [0])? != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "NSE proof grew during read",
+            ));
+        }
+        self.verify()?;
+        input
+            .finish()
+            .confirm_regular_read(directory, &self.name, file, before)?;
+        Ok(bytes)
     }
     pub(super) fn sync(&self) -> io::Result<DirectorySync> {
         self.verify()?;

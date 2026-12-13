@@ -3,7 +3,9 @@ use gnunet_test_fixtures::clock;
 #[path = "support/assertions.rs"]
 mod support;
 use clock::AdjustableClock as Adjustable;
-use gnunet_client::resolver::{RESPONSE_LEN, Reply as WireReply, Request};
+use gnunet_client::resolver::{
+    Query as WireQuery, RESPONSE_LEN, Reply as WireReply, Request, WireId,
+};
 use gnunet_client_host::ConnectError;
 use gnunet_config::Configuration;
 use gnunet_resolver_broker::{
@@ -27,11 +29,40 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
     sync::oneshot,
-    time::{Instant, sleep, timeout},
+    time::{Instant, timeout},
 };
 
 const CLOCK_START: u64 = 1_000_000;
 const QUERY_TIMEOUT: QueryDuration = QueryDuration(15_000);
+
+async fn receive_request<const R: usize, const N: usize>(
+    driver: &mut Driver<R, N>,
+    listener: &LocalListener,
+    expected: &[u8],
+) -> Result<(local::Stream, WireId)> {
+    let mut receive = std::pin::pin!(async {
+        let (mut stream, _) = listener.accept().await?;
+        let bytes = frame(&mut stream).await?;
+        let request = Request::decode(Frame::decode(&bytes)?, profile()?)?;
+        assert!(
+            matches!(request.query(), WireQuery::Forward { hostname, .. } if hostname == expected)
+        );
+        Result::Ok((stream, request.id()))
+    });
+    timeout(
+        Duration::from_secs(3),
+        poll_fn(|cx| {
+            if let Poll::Ready(result) = receive.as_mut().poll(cx) {
+                return Poll::Ready(result);
+            }
+            if driver.poll_waiting(cx, None, &mut |_| {})?.is_ready() {
+                cx.waker().wake_by_ref();
+            }
+            Poll::Pending
+        }),
+    )
+    .await?
+}
 
 async fn drive_until_event<const R: usize, const N: usize, T>(
     driver: &mut Driver<R, N>,
@@ -93,13 +124,14 @@ fn unix_fifo_sent_cancel_drains_without_an_extra_cancel_frame() -> Result {
     runtime()?.block_on(async {
         let dir = Dir::new()?;
         let listener = LocalListener::bind(dir.0.join("r")).await?;
+        let (canceled, wait_for_cancel) = oneshot::channel();
         let peer = tokio::spawn(async move {
             let (mut s, _) = listener.accept().await?;
             let a = frame(&mut s).await?;
             let a = Request::decode(Frame::decode(&a)?, profile()?)?;
             s.write_all(&response(a.id(), WireReply::Address("127.0.0.1".parse()?))?)
                 .await?;
-            sleep(Duration::from_millis(15)).await;
+            wait_for_cancel.await?;
             s.write_all(
                 &[
                     response(a.id(), WireReply::Address("127.0.0.2".parse()?))?,
@@ -136,6 +168,9 @@ fn unix_fifo_sent_cancel_drains_without_an_extra_cancel_frame() -> Result {
         );
         a.cancel()?;
         assert!(a.next().await?.is_none());
+        canceled
+            .send(())
+            .map_err(|()| "resolver peer exited before cancellation")?;
         assert_eq!(
             next(&mut driver, &mut b).await?,
             Value::Address("127.0.0.3".parse()?)
@@ -153,36 +188,29 @@ fn dropping_pending_drive_preserves_partial_response_header_and_body() -> Result
     runtime()?.block_on(async {
         let dir = Dir::new()?;
         let listener = LocalListener::bind(dir.0.join("r")).await?;
-        let peer = tokio::spawn(async move {
-            let (mut s, _) = listener.accept().await?;
-            let q = frame(&mut s).await?;
-            let q = Request::decode(Frame::decode(&q)?, profile()?)?;
-            let data = response(q.id(), WireReply::Address(Ipv4Addr::LOCALHOST.into()))?;
-            s.write_all(&data[..1]).await?;
-            sleep(Duration::from_millis(40)).await;
-            s.write_all(&data[1..6]).await?;
-            sleep(Duration::from_millis(20)).await;
-            s.write_all(&data[6..]).await?;
-            s.write_all(&response(q.id(), WireReply::End)?).await?;
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
-        });
         let (ctx, mut driver) = setup::<8, 128>(LiveConfiguration::new(cfg(&dir.0.join("r"))?))?;
-        let mut query = ctx.ip_get(b"fixture.invalid", Family::Any, QueryDuration(1_000_000))?;
-        assert!(
-            timeout(Duration::from_millis(15), async {
-                for _ in 0..20_000 {
-                    driver.drive_waiting(None, |_| {}).await?;
-                }
-                Ok::<(), BrokerError>(())
+        let mut query = ctx.ip_get(b"fixture.invalid", Family::Any, QueryDuration(u64::MAX))?;
+        let (mut peer, id) = receive_request(&mut driver, &listener, b"fixture.invalid").await?;
+        let data = response(id, WireReply::Address(Ipv4Addr::LOCALHOST.into()))?;
+        let until = Instant::now() + Duration::from_secs(3);
+        for fragment in [&data[..1], &data[1..6]] {
+            peer.write_all(fragment).await?;
+            for _ in fragment {
+                assert_eq!(driver.drive(Some(until), |_| {}).await?, Progress::Activity);
+            }
+            poll_fn(|cx| {
+                assert!(
+                    std::pin::pin!(driver.drive_waiting(None, |_| {}))
+                        .poll(cx)
+                        .is_pending()
+                );
+                assert!(std::pin::pin!(query.next()).poll(cx).is_pending());
+                Poll::Ready(())
             })
-            .await
-            .is_err()
-        );
-        assert!(
-            timeout(Duration::from_millis(1), query.next())
-                .await
-                .is_err()
-        );
+            .await;
+        }
+        peer.write_all(&data[6..]).await?;
+        peer.write_all(&response(id, WireReply::End)?).await?;
         assert_eq!(
             next(&mut driver, &mut query).await?,
             Value::Address(Ipv4Addr::LOCALHOST.into())
@@ -191,7 +219,6 @@ fn dropping_pending_drive_preserves_partial_response_header_and_body() -> Result
             next(&mut driver, &mut query).await?,
             Value::Complete(Completion::End)
         );
-        peer.await??;
         Ok(())
     })
 }
@@ -523,19 +550,15 @@ fn dropping_owner_closes_its_socket_and_does_not_dispatch_a_completion() -> Resu
     runtime()?.block_on(async {
         let dir = Dir::new()?;
         let listener = LocalListener::bind(dir.0.join("r")).await?;
-        let peer = tokio::spawn(async move {
-            let (mut s, _) = listener.accept().await?;
-            frame(&mut s).await?;
-            assert_eq!(timeout(Duration::from_secs(1), s.read(&mut [0])).await??, 0);
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
-        });
         let (ctx, mut driver) = setup::<8, 128>(LiveConfiguration::new(cfg(&dir.0.join("r"))?))?;
-        let mut q = ctx.ip_get(b"fixture", Family::Any, QueryDuration(u64::MAX))?;
-        let until = Instant::now() + Duration::from_millis(15);
-        while driver.drive(Some(until), |_| {}).await? != Progress::WaitDeadline {}
+        let mut query = ctx.ip_get(b"fixture", Family::Any, QueryDuration(u64::MAX))?;
+        let (mut peer, _) = receive_request(&mut driver, &listener, b"fixture").await?;
         drop(driver);
-        assert!(matches!(q.next().await, Err(BrokerError::OwnerLost)));
-        peer.await??;
+        assert!(matches!(query.next().await, Err(BrokerError::OwnerLost)));
+        assert_eq!(
+            timeout(Duration::from_secs(3), peer.read(&mut [0])).await??,
+            0
+        );
         Ok(())
     })
 }

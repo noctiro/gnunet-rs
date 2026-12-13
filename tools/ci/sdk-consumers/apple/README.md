@@ -56,12 +56,15 @@ identifiers from `xcrun simctl list runtimes --json`. With `--visionos` the
 verifier also runs the app on an Apple Vision Pro simulator. It prefers a
 runtime matching the selected `xrsimulator` SDK's major and minor version,
 then the newest compatible runtime. `GNUNET_VISIONOS_SIM_RUNTIME` and
-`GNUNET_VISIONOS_SIM_DEVICE_TYPE` override automatic selection. Installation
-and shutdown have 300 s and 240 s deadlines on visionOS. An installation
-timeout triggers one retry on a fresh simulator only after deletion succeeds.
+`GNUNET_VISIONOS_SIM_DEVICE_TYPE` override automatic selection. On visionOS,
+installation and data container lookup each have a 300 s deadline; shutdown
+has a 240 s deadline. If either preparation command times out, the verifier
+retries once on a fresh simulator only after deleting the original device.
+It does not retry app launches or failed checks.
 On failure, inspect `simulator/visionos/simulator.log` for device and service
 state and `system-tail.log` for the last 64 KiB of device logs when available.
-The first attempt's logs use the `install-timeout` prefix if retried.
+The first attempt's logs use the `install-timeout` or `container-timeout`
+prefix if retried.
 With `--tvos` the verifier runs on an Apple TV simulator, using
 `GNUNET_TVOS_SIM_RUNTIME` and `GNUNET_TVOS_SIM_DEVICE_TYPE` as overrides.
 An unavailable or incompatible choice fails the probe. Use the native Mac
@@ -72,8 +75,10 @@ live verification and replay. The watchOS job packages and tests the standalone
 GNS archive. The node jobs share one package archive. Ordinary Quality runs
 keep it for seven days; rerun all jobs to rebuild it if it expires before a retry.
 
-With `--install-missing-simulator-runtimes`, the verifier uses Xcode to install
-a missing arm64 runtime and rechecks its inventory before linking. Explicit
+Runtime discovery retries once on a 120 s timeout. A failed inventory query
+does not trigger a download. With `--install-missing-simulator-runtimes`, the
+verifier uses Xcode to install a missing arm64 runtime and rechecks its
+inventory before linking. Explicit
 runtime or device overrides must already be available. Without the flag, use
 installed runtimes.
 
