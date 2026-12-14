@@ -86,5 +86,9 @@ ordinary user and checks on-demand STATISTICS activation and persistence.
 The x86-64 and ARM64 VM runs are required by the main CI gate. For release,
 keep the successful run link for the candidate commit. Each job logs the pinned
 inputs and the VM test results; the workflow can also be dispatched on its own.
+On ARM64, software emulation can delay the test console. Its required devices
+have 600 seconds to appear within the 900-second VM test limit. If the guest
+shell never connects, check the device dependencies of `backdoor.service` in
+the boot log before investigating node startup.
 Qualify privileged helpers and official peer interoperability separately on the
 intended deployment configuration.

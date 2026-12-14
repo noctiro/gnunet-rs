@@ -16,17 +16,22 @@ pkgs.testers.runNixOSTest {
   requiredFeatures.kvm = false;
   globalTimeout = if arm64 then 900 else 600;
 
-  nodes.machine = {
+  nodes.machine = { config, lib, ... }: {
     imports = [ ./module.nix ];
     virtualisation.restrictNetwork = true;
-    virtualisation.qemu.virtioKeyboard = pkgs.lib.mkIf arm64 false;
-    systemd.units."dev-hvc0.device" = pkgs.lib.mkIf arm64 {
-      overrideStrategy = "asDropin";
-      text = ''
-        [Unit]
-        JobRunningTimeoutSec=600s
-      '';
-    };
+    virtualisation.qemu.virtioKeyboard = lib.mkIf arm64 false;
+    systemd.units = lib.mkIf arm64 (
+      let
+        consoleDevices = builtins.filter (lib.hasSuffix ".device") config.systemd.services.backdoor.requires;
+      in
+      lib.genAttrs consoleDevices (_: {
+        overrideStrategy = "asDropin";
+        text = ''
+          [Unit]
+          JobRunningTimeoutSec=600s
+        '';
+      })
+    );
     services.gnunet-rs = {
       enable = true;
       inherit package;

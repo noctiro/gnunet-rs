@@ -25,6 +25,14 @@ verified ZIP is kept by digest in the output directory for subsequent builds.
 [Gradle checksums](https://gradle.org/release-checksums/) ·
 [AGP compatibility](https://developer.android.com/build/releases/agp-9-5-0-release-notes#compatibility)
 
+Use `--preflight-gradle` to configure the staged SDK with Gradle `help` before
+compiling the native targets. This catches plugin resolution failures early;
+it does not resolve all consumer dependencies. CI enables it unless the shared
+SDK and consumer dependency cache is an exact match. Only successful default
+branch builds populate this cache. The consumer still uses the Maven ZIP from
+the current build. If Maven Central returns HTTP 429, check `gradle-preflight.log`
+or `aar.log` and retry the failed job after the limit clears.
+
 Set `GNUNET_ANDROID_OUTPUT` to choose another output directory and
 `GNUNET_ANDROID_BUILD_JOBS` to choose positive Cargo/Gradle concurrency; its
 default is one. Logs and intermediate files remain in the output directory.

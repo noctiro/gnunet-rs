@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from run_simulator import (
     AppPreparationTimeout, NoCompatibleSimulator, Probe, RECEIPT_TIMEOUT, ensure_runtime, launch, probe,
-    probe_simulators, select_simulators, simulator_device, simulator_workspace,
+    probe_simulators, select_simulators, simulator_device, simulator_workspace, wait_for_receipt,
 )
 
 RUNTIME = "com.apple.CoreSimulator.SimRuntime."
@@ -158,23 +158,113 @@ class LaunchReceipt(unittest.TestCase):
                     patch("run_simulator.time.monotonic", side_effect=[0, 1 if publishes else RECEIPT_TIMEOUT]),
                 ):
                     if publishes:
-                        launch(log, root, (), "device", "app", root, Probe.HTTPS, "origin", 1)
+                        launch(log, root, (), "device", "app", root, Probe.HTTPS, "origin", 1, family="watchOS")
                     else:
                         with self.assertRaisesRegex(TimeoutError, "did not publish a receipt"):
-                            launch(log, root, (), "device", "app", root, Probe.HTTPS, "origin", 1)
-                self.assertEqual(commands, ["launch", "terminate"])
+                            launch(log, root, (), "device", "app", root, Probe.HTTPS, "origin", 1, family="watchOS")
+                expected = ["launch", "terminate"] if publishes else ["launch", "list", "spawn", "terminate"]
+                self.assertEqual(commands, expected)
                 self.assertEqual((root / "simulator-receipt-1.json").exists(), publishes)
+
+    def test_receipt_at_or_after_deadline_cannot_rescue_launch(self):
+        for wake in (RECEIPT_TIMEOUT, RECEIPT_TIMEOUT + 1):
+            with self.subTest(wake=wake), TemporaryDirectory() as directory:
+                root = Path(directory)
+
+                def publish(_seconds):
+                    token = run.call_args.args[-3]
+                    (root / f"gnunet-https-{token}.json").write_text(json.dumps({"token": token, "ok": True}))
+
+                with (patch("run_simulator.run", return_value="") as run,
+                      patch("run_simulator.Path.home", return_value=root),
+                      patch("run_simulator.time.monotonic", side_effect=[0, RECEIPT_TIMEOUT - 0.125, wake]),
+                      patch("run_simulator.time.sleep", side_effect=publish) as sleep,
+                      self.assertRaisesRegex(TimeoutError, "did not publish a receipt")):
+                    launch(io.StringIO(), root, (), "device", "app", root, Probe.HTTPS, "origin", 1, family="watchOS")
+                sleep.assert_called_once_with(0.125)
+                self.assertEqual([call.args[1] for call in run.call_args_list], ["launch", "list", "spawn", "terminate"])
+                self.assertFalse((root / "simulator-receipt-1.json").exists())
+
+    def test_receipt_read_error_is_not_a_missing_receipt(self):
+        with (patch.object(Path, "read_text", side_effect=PermissionError),
+              patch("run_simulator.time.sleep") as sleep, self.assertRaises(PermissionError)):
+            wait_for_receipt(Path("receipt.json"))
+        sleep.assert_not_called()
+
+    def test_launch_timeout_waits_for_the_original_app_without_relaunching(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            log = io.StringIO()
+            failure = subprocess.TimeoutExpired("launch", 240)
+
+            def publish(_seconds):
+                token = run.call_args.args[-3]
+                (root / f"gnunet-https-{token}.json").write_text(json.dumps({"token": token, "ok": True}))
+
+            with (patch("run_simulator.run", side_effect=[failure, ""]) as run,
+                  patch("run_simulator.time.monotonic", side_effect=[0, RECEIPT_TIMEOUT - 0.5, RECEIPT_TIMEOUT - 0.25]),
+                  patch("run_simulator.time.sleep", side_effect=publish) as sleep, redirect_stderr(io.StringIO()) as stderr):
+                launch(log, root, (), "device", "app", root, Probe.HTTPS, "origin", 1, family="watchOS")
+            sleep.assert_called_once_with(0.25)
+            self.assertIn("watchOS: simctl launch 1 timed out after 240s", stderr.getvalue())
+            self.assertEqual(log.getvalue(), stderr.getvalue())
+            self.assertEqual([(call.args[1], call.kwargs["timeout"]) for call in run.call_args_list], [
+                ("launch", 240), ("terminate", 120),
+            ])
+
+    def test_missing_receipt_preserves_launch_timeout_over_diagnostics_and_cleanup_errors(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            log = io.StringIO()
+            timeout = subprocess.TimeoutExpired("launch", 240)
+            with (patch("run_simulator.run", side_effect=[timeout, OSError("list"), "", OSError("terminate")]) as run,
+                  patch("run_simulator.Path.home", return_value=root),
+                  patch("run_simulator.time.monotonic", side_effect=[0, RECEIPT_TIMEOUT]),
+                  redirect_stderr(io.StringIO()), self.assertRaises(subprocess.TimeoutExpired) as raised):
+                launch(log, root, (), "device", "app", root, Probe.LIFECYCLE, root, 1, family="iPhone")
+            self.assertIs(raised.exception, timeout)
+            self.assertEqual([call.args[1] for call in run.call_args_list], ["launch", "list", "spawn", "terminate"])
+            self.assertIn("Simulator app termination", log.getvalue())
+
+    def test_launch_recovery_requires_valid_receipt_and_termination_and_only_applies_to_timeouts(self):
+        timeout = subprocess.TimeoutExpired("launch", 240)
+        rejected = subprocess.CalledProcessError(1, "launch")
+        for failure, fields, expected, message in [
+            (timeout, {"token": "invalid"}, ValueError, "unexpected token"),
+            (timeout, {"ok": False, "error": "lookup failed"}, RuntimeError, "lookup failed"),
+            (timeout, {}, OSError, "terminate"),
+            (rejected, {}, subprocess.CalledProcessError, "launch"),
+        ]:
+            with self.subTest(message=message), TemporaryDirectory() as directory:
+                root = Path(directory)
+
+                def simctl(log, command, *args, timeout):
+                    if command == "launch":
+                        token = args[-3]
+                        receipt = {"token": token, "ok": True, **fields}
+                        (root / f"gnunet-https-{token}.json").write_text(json.dumps(receipt))
+                        raise failure
+                    if command == "terminate":
+                        raise OSError("terminate")
+
+                with (patch("run_simulator.run", side_effect=simctl) as run,
+                      patch("run_simulator.Path.home", return_value=root), redirect_stderr(io.StringIO()),
+                      self.assertRaisesRegex(expected, message)):
+                    launch(io.StringIO(), root, (), "device", "app", root, Probe.HTTPS, "origin", 1, family="watchOS")
+                commands = [call.args[1] for call in run.call_args_list]
+                self.assertEqual(commands, ["launch", "list", "spawn", "terminate"] if failure is rejected
+                                 else ["launch", "terminate"])
 
 
 class DeviceReceipt(unittest.TestCase):
     def test_visionos_retries_only_a_retired_preparation_timeout_with_a_fresh_transcript(self):
         selected = ("visionOS", RUNTIME + "xrOS-27-0", DEVICE + "Apple-Vision-Pro")
-        for operation, retired, attempts, success in [
-            ("install", True, 2, True), ("get_app_container", True, 2, True),
-            ("get_app_container", False, 1, False), ("install", True, 2, False),
-            ("bootstatus", True, 1, False), ("launch", True, 1, False),
+        for operation, delete_failure, attempts, success in [
+            ("install", None, 2, True), ("get_app_container", None, 2, True),
+            ("get_app_container", 1, 1, False), ("install", None, 2, False), ("install", 2, 2, False),
+            ("bootstatus", None, 1, False), ("launch", None, 1, False),
         ]:
-            with self.subTest(operation=operation, retired=retired, success=success), TemporaryDirectory() as directory:
+            with self.subTest(operation=operation, delete=delete_failure, success=success), TemporaryDirectory() as directory:
                 root = Path(directory)
                 pending = set()
                 devices = []
@@ -184,9 +274,9 @@ class DeviceReceipt(unittest.TestCase):
                         devices.append(f"11111111-1111-1111-1111-{len(devices) + 1:012d}")
                         print(devices[-1], file=log)
                         return devices[-1]
-                    if command == "delete" and not retired:
+                    if command == "delete" and len(devices) == delete_failure:
                         raise subprocess.CalledProcessError(1, command)
-                    if command == operation and (not success or len(devices) == 1):
+                    if command == operation and (len(devices) == 1 or not success and delete_failure is None):
                         raise subprocess.TimeoutExpired(command, timeout)
                     if command == "get_app_container":
                         return str(root)
@@ -200,12 +290,12 @@ class DeviceReceipt(unittest.TestCase):
                     if success:
                         probe_simulators(root, root / "logs", root, "visionOS", pending)
                     else:
-                        with self.assertRaisesRegex(RuntimeError, operation):
+                        with self.assertRaisesRegex(RuntimeError, "delete" if delete_failure == 2 else operation):
                             probe_simulators(root, root / "logs", root, "visionOS", pending)
                 logs = root / "logs/visionos"
                 self.assertEqual((logs / "device.json").exists(), success)
                 self.assertEqual(len(devices), attempts)
-                self.assertEqual(bool(pending), not retired)
+                self.assertEqual(bool(pending), delete_failure is not None)
                 if attempts == 2:
                     prefix = "install" if operation == "install" else "container"
                     self.assertIn(devices[0], (logs / f"{prefix}-timeout.log").read_text())

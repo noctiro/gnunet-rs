@@ -12,7 +12,7 @@ case "${1:-}" in
     --rust-targets)
         exec python3 -B "$profile" rust-targets ;;
     --help|-h)
-        printf '%s\n' 'Usage: bash platform/android/tools/build-sdk.sh [--verify-consumer | --verify-consumer-runtime | --verify-ci-consumer-runtime] [--retain-replay] [--check-image-products]' \
+        printf '%s\n' 'Usage: bash platform/android/tools/build-sdk.sh [--verify-consumer | --verify-consumer-runtime | --verify-ci-consumer-runtime] [--retain-replay] [--check-image-products] [--preflight-gradle]' \
             'Requires Linux x86_64 or macOS, Python3.11+, JDK17, ANDROID_HOME and packages from --sdk-packages.' \
             'Install the targets from --rust-targets first. Downloads a verified Gradle distribution.' \
             'Publishes a flat AAR and a ZIP with its Maven dependency metadata.' \
@@ -21,6 +21,7 @@ case "${1:-}" in
             '--verify-ci-consumer-runtime requires the managed-device ABI in the SDK profile.' \
             '--retain-replay exports the consumer APKs and results for runtime replay.' \
             '--check-image-products checks the system image binaries for each ABI.' \
+            '--preflight-gradle configures the SDK plugins before compiling native code.' \
             'GNUNET_ANDROID_OUTPUT selects output (default target/android-sdk).' \
             'GNUNET_BOOTSTRAP_HELLO_DIR optionally supplies local bootstrap HELLO files.' \
             'GNUNET_ANDROID_BUILD_JOBS selects positive Cargo/Gradle concurrency (default 1).'
@@ -28,6 +29,7 @@ case "${1:-}" in
 esac
 consumer_mode=
 check_images=false
+preflight_gradle=false
 retain_replay=false
 for option in "$@"; do
     case "$option" in
@@ -39,6 +41,7 @@ for option in "$@"; do
                 --verify-ci-consumer-runtime) consumer_mode=ci-runtime ;;
             esac ;;
         --check-image-products) check_images=true ;;
+        --preflight-gradle) preflight_gradle=true ;;
         --retain-replay) retain_replay=true ;;
         *) printf 'Unknown build-sdk option: %s\n' "$option" >&2; exit 2 ;;
     esac
@@ -135,6 +138,11 @@ run_log() {
 zip=$(python3 -B "$tools_dir/gradle_distribution.py" --prepare "$output")
 run_log gradle-unpack unzip -q "$zip" -d "$work"
 gradle="$work/gradle-$gradle_version/bin/gradle"
+sdk_gradle=("$gradle" --no-daemon --console plain --max-workers "$jobs" -p "$project"
+    "-PgnunetNodeArchives=$archives" "-PgnunetNodeVersion=$version")
+if "$preflight_gradle"; then
+    run_log gradle-preflight "${sdk_gradle[@]}" help
+fi
 
 # SDK and image commands pass their own --target; xtask runs on the build host.
 export CARGO_TARGET_DIR="$output/rust" CARGO_BUILD_JOBS="$jobs" CARGO_BUILD_TARGET=host-tuple
@@ -173,10 +181,7 @@ done <<< "$targets"
 run_log licenses sh "$repo/platform/sdk/package-assets.sh" notices \
     "$project/src/main/assets/gnunet-notices" "${sdk_notice_targets[@]}"
 
-run_log aar "$gradle" --no-daemon --console plain --max-workers "$jobs" -p "$project" \
-    publishReleasePublicationToSdkRepository \
-    "-PgnunetNodeArchives=$archives" \
-    "-PgnunetNodeVersion=$version"
+run_log aar "${sdk_gradle[@]}" publishReleasePublicationToSdkRepository
 
 publish=(python3 -B "$tools_dir/verify_aar.py" "$project" "$bin/llvm-readelf" "$logs" "$output" "$version")
 if [[ -n $consumer_mode ]]; then

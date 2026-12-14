@@ -1,12 +1,13 @@
 """Replay a downloaded CI matrix without native SDKs or simulator processes."""
 
+from contextlib import redirect_stderr
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import shlex
-from subprocess import CompletedProcess, run
+from subprocess import CompletedProcess, TimeoutExpired, run
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -70,6 +71,8 @@ def simulator_records(output, platform, family, https):
         if args[4] == "launch":
             token = args[-3]
             launch_record(state / f"gnunet-{mode.value}-{token}.json", token, https=https)
+            if family == "iPhone" and stage == 1:
+                raise TimeoutExpired(args, kwargs["timeout"])
             if https:
                 for name, status in (("record", 200), ("empty", 200), ("missing", 404)):
                     print(f'GNS HTTPS: "GET /gns/{name}.gnu?record_type=A HTTP/1.1" {status} -', file=transcript)
@@ -80,7 +83,8 @@ def simulator_records(output, platform, family, https):
     log_command("bootstatus", INSTANCE, "-b")
     log_command("install", INSTANCE, "/private/tmp/GNUnet Consumer.app")
     log_command("get_app_container", INSTANCE, BUNDLE, "data")
-    with TemporaryDirectory() as container, patch("run_simulator.subprocess.run", side_effect=subprocess_run):
+    with (TemporaryDirectory() as container, patch("run_simulator.subprocess.run", side_effect=subprocess_run),
+          redirect_stderr(io.StringIO())):
         print(container, file=transcript)
         state = Path(container).joinpath(*PROBE_STATE)
         state.mkdir(parents=True)
@@ -89,7 +93,7 @@ def simulator_records(output, platform, family, https):
         mode = Probe.HTTPS if https else Probe.LIFECYCLE
         argument = "https://127.0.0.1:14759" if https else "/private/tmp/gnunet"
         for stage in range(1, 2 if https else 3):
-            launch(transcript, output, simctl, INSTANCE, BUNDLE, state, mode, argument, stage)
+            launch(transcript, output, simctl, INSTANCE, BUNDLE, state, mode, argument, stage, family=family)
     log_command("shutdown", INSTANCE)
     log_command("delete", INSTANCE)
     (output / "simulator.log").write_text(transcript.getvalue())

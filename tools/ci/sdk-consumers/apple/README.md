@@ -60,9 +60,6 @@ then the newest compatible runtime. `GNUNET_VISIONOS_SIM_RUNTIME` and
 installation and data container lookup each have a 300 s deadline; shutdown
 has a 240 s deadline. If either preparation command times out, the verifier
 retries once on a fresh simulator only after deleting the original device.
-It does not retry app launches or failed checks.
-On failure, inspect `simulator/visionos/simulator.log` for device and service
-state and `system-tail.log` for the last 64 KiB of device logs when available.
 The first attempt's logs use the `install-timeout` or `container-timeout`
 prefix if retried.
 With `--tvos` the verifier runs on an Apple TV simulator, using
@@ -82,8 +79,15 @@ inventory before linking. Explicit
 runtime or device overrides must already be available. Without the flag, use
 installed runtimes.
 
-The simulator runs the app without extensions. Lifecycle receipts and command
-logs are under `simulator/`. Pass `--retain-replay` to also record the archive
+The simulator runs the app without extensions. Each launch is requested once.
+If `simctl launch` succeeds or times out after 240 seconds, the verifier waits
+up to 45 seconds for that launch's receipt. A matching, successful receipt and
+successful app termination are required even when the command times out. A
+nonzero exit fails the launch. For setup or launch failures, inspect
+`simulator/<family>/simulator.log` and, when available, `system-tail.log`
+for the last 64 KiB of device logs.
+
+Pass `--retain-replay` to also record the archive
 and results in `consumer.json` after all checks pass. Test extension lifecycles
 on a signed deployment.
 If device deletion fails, use the reported workspace path with

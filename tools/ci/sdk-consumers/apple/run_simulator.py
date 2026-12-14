@@ -30,6 +30,7 @@ PROBE_STATE = ("Library", "Caches", "gnunet-probe-state")
 PROBE_ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
 SIMCTL_SERVICE_TIMEOUT = 120
 SIMCTL_BOOT_TIMEOUT = 240
+SIMCTL_LAUNCH_TIMEOUT = 240
 VISIONOS_APP_PREPARATION_TIMEOUT = 300
 VISIONOS_SHUTDOWN_TIMEOUT = 240
 DIAGNOSTIC_TIMEOUT = 10
@@ -182,31 +183,53 @@ def ensure_runtime(log, platform_name, minimum):
         installed_simulators(log, simctl, platform_name, minimum)
 
 
-def launch(log, output, simctl, device, bundle, state, mode, argument_value, stage):
+def wait_for_receipt(receipt):
+    deadline = time.monotonic() + RECEIPT_TIMEOUT
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            return receipt.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            time.sleep(min(0.25, remaining))
+    return None
+
+
+def launch(log, output, simctl, device, bundle, state, mode, argument_value, stage, *, family):
     token = uuid4().hex
     receipt = state / f"gnunet-{mode.value}-{token}.json"
     if receipt.exists():
         raise RuntimeError(f"Refusing an existing receipt for launch {stage}")
     stdout = output / f"simulator-app-{stage}.stdout.log"
     stderr = output / f"simulator-app-{stage}.stderr.log"
-    # Get a launch result without waiting for a CoreSimulator console attachment.
-    run(log, *simctl, "launch", f"--stdout={stdout}", f"--stderr={stderr}", device, bundle,
-        mode.option, token, state, argument_value, timeout=SIMCTL_SERVICE_TIMEOUT)
+    verified = False
     try:
-        deadline = time.monotonic() + RECEIPT_TIMEOUT
-        while time.monotonic() < deadline:
-            if receipt.is_file():
-                text = receipt.read_text(encoding="utf-8")
-                (output / f"simulator-receipt-{stage}.json").write_text(text, encoding="utf-8")
-                return mode.validate(text, token)
-            time.sleep(0.25)
-        raise TimeoutError(f"App launch {stage} did not publish a receipt; see {stdout} and {stderr}")
+        launch_timeout = None
+        try:
+            run(log, *simctl, "launch", f"--stdout={stdout}", f"--stderr={stderr}", device, bundle,
+                mode.option, token, state, argument_value, timeout=SIMCTL_LAUNCH_TIMEOUT)
+        except subprocess.TimeoutExpired as error:
+            launch_timeout = error
+            message = f"{family}: simctl launch {stage} timed out after {error.timeout}s; waiting for the app receipt"
+            print(message, file=log, flush=True)
+            print(message, file=sys.stderr, flush=True)
+
+        text = wait_for_receipt(receipt)
+        if text is None:
+            if launch_timeout is not None:
+                raise launch_timeout
+            raise TimeoutError(f"App launch {stage} did not publish a receipt; see {stdout} and {stderr}")
+        (output / f"simulator-receipt-{stage}.json").write_text(text, encoding="utf-8")
+        result = mode.validate(text, token)
+        verified = True
+        return result
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"Simulator launch {stage}: {error}", file=log, flush=True)
+        simulator_diagnostics(log, output, simctl, device)
+        raise
     finally:
-        probe_failed = sys.exc_info()[0] is not None
         try:
             run(log, *simctl, "terminate", device, bundle, timeout=SIMCTL_SERVICE_TIMEOUT)
         except (OSError, subprocess.SubprocessError) as error:
-            if not probe_failed:
+            if verified:
                 raise
             print(f"Simulator app termination: {error}", file=log, flush=True)
 
@@ -243,10 +266,11 @@ def simulator_device(log, simctl, name, model, runtime, pending, *, shutdown_tim
     device = str(UUID(run(
         log, *simctl, "create", name, model, runtime, timeout=SIMCTL_SERVICE_TIMEOUT,
     ))).upper()
+    completed = False
     try:
         yield device
+        completed = True
     finally:
-        failed = sys.exc_info()[0] is not None
         try:
             run(log, *simctl, "shutdown", device, timeout=shutdown_timeout)
         except (OSError, subprocess.SubprocessError) as error:
@@ -256,7 +280,7 @@ def simulator_device(log, simctl, name, model, runtime, pending, *, shutdown_tim
             run(log, *simctl, "delete", device, timeout=SIMCTL_SERVICE_TIMEOUT)
         except (OSError, subprocess.SubprocessError) as error:
             print(f"Simulator delete: {error}", file=log, flush=True)
-            if not failed:
+            if completed:
                 raise
         else:
             pending.remove(name)
@@ -282,7 +306,7 @@ def simulator_workspace():
                 print(f"Simulator workspace cleanup: {error}", file=sys.stderr)
 
 
-def preparation_diagnostics(log, output, simctl, device):
+def simulator_diagnostics(log, output, simctl, device):
     system_log = Path.home() / "Library/Logs/CoreSimulator" / device / "system.log"
     try:
         with system_log.open("rb") as stream:
@@ -308,7 +332,7 @@ def prepare_app(log, output, simctl, device, staged, bundle, *, timeout):
         return container
     except PROBE_ERRORS as error:
         print(f"Simulator {stage}: {error}", file=log, flush=True)
-        preparation_diagnostics(log, output, simctl, device)
+        simulator_diagnostics(log, output, simctl, device)
         if isinstance(error, subprocess.TimeoutExpired):
             raise AppPreparationTimeout(stage, error) from error
         raise
@@ -327,14 +351,14 @@ def probe(log, output, staged, bundle, simctl, family, runtime, model, scratch, 
         if mode is Probe.HTTPS:
             with https_fixture(run, log, scratch) as (origin, root_certificate):
                 run(log, *simctl, "keychain", device, "add-root-cert", root_certificate)
-                launch(log, output, simctl, device, bundle, state, mode, origin, 1)
+                launch(log, output, simctl, device, bundle, state, mode, origin, 1, family=family)
             return None
 
         # Darwin sockaddr_un.sun_path has 104 bytes including the terminator.
         if len(os.fsencode(scratch / "transport")) >= 104:
             raise RuntimeError("The private simulator IPC path is too long")
-        first = launch(log, output, simctl, device, bundle, state, mode, scratch, 1)
-        second = launch(log, output, simctl, device, bundle, state, mode, scratch, 2)
+        first = launch(log, output, simctl, device, bundle, state, mode, scratch, 1, family=family)
+        second = launch(log, output, simctl, device, bundle, state, mode, scratch, 2, family=family)
         if first != second:
             raise RuntimeError("The simulator restart changed GNUnet's peer identity")
     return first

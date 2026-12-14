@@ -35,8 +35,11 @@ jobs:
         run: |
           targets=$(just sdk android --rust-targets)
           gradle_archive=$(python3 -B platform/android/tools/gradle_distribution.py --archive-name)
-          printf 'targets=%s\n' "$(paste -sd, - <<< "$targets")" >> "$GITHUB_OUTPUT"
-          printf 'gradle-archive=%s\n' "$gradle_archive" >> "$GITHUB_OUTPUT"
+          {
+            printf 'targets=%s\n' "$(paste -sd, - <<< "$targets")"
+            printf 'gradle-archive=%s\n' "$gradle_archive"
+            printf 'dependency-prefix=android-dependencies-v1-%s-%s-jdk17-%s-\n' "$RUNNER_OS" "$RUNNER_ARCH" "$gradle_archive"
+          } >> "$GITHUB_OUTPUT"
       - name: Restore the pinned Gradle distribution
         id: gradle-cache
         continue-on-error: true
@@ -44,6 +47,20 @@ jobs:
         with: &gradle-cache
           path: ${{ env.GNUNET_ANDROID_OUTPUT }}/${{ steps.android-profile.outputs.gradle-archive }}
           key: android-${{ steps.android-profile.outputs.gradle-archive }}
+      - name: Restore Gradle dependencies for the SDK and consumer
+        id: dependencies
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: &dependency-paths |
+            ~/.gradle/caches/modules-2/files-*
+            ~/.gradle/caches/modules-2/metadata-*
+            ~/.gradle/caches/modules-2/resources-*
+          key: >-
+            ${{ steps.android-profile.outputs.dependency-prefix }}${{ hashFiles(
+              'platform/android/*.gradle.kts', 'platform/android/gradle.properties', 'platform/android/sdk-profile.properties',
+              'tools/ci/sdk-consumers/android/*.gradle.kts', 'tools/ci/sdk-consumers/android/gradle.properties') }}
+          restore-keys: ${{ steps.android-profile.outputs.dependency-prefix }}
       - uses: ./.github/actions/setup-rust
         with:
           verification: 'true'
@@ -75,10 +92,12 @@ jobs:
         shell: bash
         env:
           GNUNET_ANDROID_BUILD_JOBS: ${{ env.CARGO_BUILD_JOBS }}
+          DEPENDENCIES_READY: ${{ steps.dependencies.outputs.cache-hit == 'true' }}
           EMULATOR_READY: ${{ steps.emulator.outcome == 'success' }}
           RETAIN_REPLAY: ${{ inputs.retain-replay }}
         run: |
           options=(--check-image-products)
+          if [[ $DEPENDENCIES_READY != true ]]; then options+=(--preflight-gradle); fi
           if [[ $EMULATOR_READY == true ]]; then
             options+=(--verify-ci-consumer-runtime)
             if [[ $RETAIN_REPLAY == true ]]; then options+=(--retain-replay); fi
@@ -95,12 +114,22 @@ jobs:
           fi
       - name: Cache the Gradle distribution verified by the SDK build
         if: >-
-          ${{ !cancelled() && steps.sdk.outcome == 'success'
+          ${{ success() && steps.sdk.outcome == 'success'
           && steps.gradle-cache.outputs.cache-hit != 'true'
           && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with: *gradle-cache
+      - name: Cache Gradle dependencies verified by the SDK and consumer
+        if: >-
+          ${{ success() && steps.sdk.outcome == 'success'
+          && steps.dependencies.outputs.cache-hit != 'true' && steps.dependencies.outputs.cache-primary-key != ''
+          && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *dependency-paths
+          key: ${{ steps.dependencies.outputs.cache-primary-key }}
       - name: Upload the Android SDK distribution
         if: inputs.retain-replay
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
