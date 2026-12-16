@@ -131,7 +131,7 @@ impl Spool {
             .file
             .as_mut()
             .ok_or_else(|| io::Error::other("spool file closed"))?;
-        if self.named || FileIdentity::of(file)? != identity || filesystem::file_links(file)? != 0 {
+        if self.named || FileIdentity::with_link_count(file)? != (identity, 0) {
             return Err(io::Error::other("original spool file changed"));
         }
         Ok(file)

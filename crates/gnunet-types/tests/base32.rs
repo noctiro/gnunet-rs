@@ -37,6 +37,19 @@ fn complete_groups_and_every_tail_preserve_unused_capacity() -> Result<(), Error
 }
 
 #[test]
+fn decoded_lengths_admit_only_whole_byte_groups() -> Result<(), Error> {
+    for size in 0..=4096 {
+        let width = base32::encoded_len(size)?;
+        assert_eq!(base32::decoded_len(width)?, size);
+    }
+    for digits in [1, 3, 6, 9, 11, 14] {
+        assert_eq!(base32::decoded_len(digits), Err(Error::Malformed));
+    }
+    assert_eq!(base32::decoded_len(usize::MAX), Err(Error::Overflow));
+    Ok(())
+}
+
+#[test]
 fn chunks_append_without_emitting_padding_or_an_empty_tail() {
     let mut output = b"prefix:".to_vec();
     let mut sizes = Vec::new();

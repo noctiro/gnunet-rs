@@ -78,15 +78,25 @@ const DIGITS: [u8; 256] = {
     }
     digits
 };
+/// Exact byte count for a complete, unpadded Base32GNS spelling.
+///
+/// This checks only the length, not the digits. An impossible final group
+/// returns [`Error::Malformed`]; an unrepresentable bit count returns
+/// [`Error::Overflow`].
+pub fn decoded_len(digits: usize) -> Result<usize, Error> {
+    let bytes = digits.checked_mul(5).ok_or(Error::Overflow)? / 8;
+    if encoded_len(bytes)? != digits {
+        return Err(Error::Malformed);
+    }
+    Ok(bytes)
+}
+
 /// Decode complete unpadded Base32GNS into a caller buffer. The exact encoded
 /// length must correspond to whole bytes. Case and O/I/L/U aliases match C;
 /// unused low bits of the final symbol are ignored. All digits and capacity are
 /// preflighted, so errors preserve the complete output slice.
 pub fn decode(input: &[u8], output: &mut [u8]) -> Result<usize, Error> {
-    let n = input.len().checked_mul(5).ok_or(Error::Overflow)? / 8;
-    if encoded_len(n)? != input.len() {
-        return Err(Error::Malformed);
-    }
+    let n = decoded_len(input.len())?;
     if output.len() < n {
         return Err(Error::Capacity);
     }

@@ -110,6 +110,20 @@ impl FileIdentity {
             Ok(Self(bytes))
         }
     }
+    /// Observe the identity and hard-link count of the same open file.
+    /// Unix obtains both from one metadata snapshot. Windows uses separate
+    /// queries on the original handle. Neither result grants naming authority.
+    pub fn with_link_count(file: &File) -> io::Result<(Self, u64)> {
+        #[cfg(unix)]
+        {
+            let metadata = file.metadata()?;
+            Ok((Self::from_metadata(&metadata), metadata.nlink()))
+        }
+        #[cfg(windows)]
+        {
+            Ok((Self::of(file)?, super::file_links(file)?))
+        }
+    }
     /// Derive Unix identity fields from an already obtained native metadata observation.
     #[cfg(unix)]
     pub fn from_metadata(metadata: &Metadata) -> Self {

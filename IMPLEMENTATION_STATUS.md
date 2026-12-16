@@ -14,6 +14,7 @@ does not establish the behavior of the other.
 | Files and naming | [File sharing](#file-sharing), [NAMECACHE](#namecache), [NAMESTORE and GNS](#namestore-and-gns) |
 | Network services | [DNS interception](#dns-interception), [VPN, EXIT and PT](#vpn-exit-and-pt) |
 | Multi-party operations | [SET, CONSENSUS and REVOCATION](#set-consensus-and-revocation), [Secret sharing](#secret-sharing) |
+| Utilities | [Base32](#base32) |
 | Applications and deployment | [Messenger and OpenID Connect](#messenger-and-openid-connect), [Statistics and testing](#statistics-and-testing), [Platform support](#platform-support) |
 
 ### NAT
@@ -356,6 +357,15 @@ does not establish the behavior of the other.
   [C decryption conclusion](https://git.gnunet.org/gnunet/gnunet/file/src/contrib/service/secretsharing/gnunet-service-secretsharing.c.html#l1807) ·
   [C CONSENSUS API](https://git.gnunet.org/gnunet/gnunet/file/src/include/gnunet_consensus_service.h.html#l62) ·
   [Rust decryption contract](adapters/secretsharing-decrypt-std/README.md#contributions-and-results)
+
+### Base32
+
+- **One-byte decoder input (upstream C).** The `0.29.0` and `v0.29.1`
+  `gnunet-base32 -d` commands return success with empty output for any single
+  input byte. The C command ignores the failed conversion when its estimated
+  output length is zero. Comparing malformed-input exits requires C to reject
+  this case. The [Rust command](apps/gnunet-base32/README.md#byte-format)
+  returns status 3 without writing a prefix.
 
 ### Messenger and OpenID Connect
 

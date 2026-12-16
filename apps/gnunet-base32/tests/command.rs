@@ -20,6 +20,14 @@ impl Directory {
         Ok(Self(root.join(name)))
     }
     fn run(&self, input: &[u8], args: &[&str]) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), Failure> {
+        self.run_with_temp(input, args, &self.0)
+    }
+    fn run_with_temp(
+        &self,
+        input: &[u8],
+        args: &[&str],
+        temp: &std::path::Path,
+    ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), Failure> {
         let source = self.0.join("input");
         let stdout = self.0.join("stdout");
         let stderr = self.0.join("stderr");
@@ -32,7 +40,7 @@ impl Directory {
             }
         }
         for key in ["TMPDIR", "TMP", "TEMP"] {
-            command.env(key, &self.0);
+            command.env(key, temp);
         }
         let mut child = command
             .current_dir(&self.0)
@@ -116,6 +124,42 @@ fn native_streams_validate_before_output_and_remove_the_spool() -> Result<(), Fa
         {
             return Err("original Base32 spool namespace was not removed".into());
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn decode_spills_only_after_the_fixed_buffer_is_full() -> Result<(), Failure> {
+    let directory = Directory::new()?;
+    let missing = directory.0.join("missing");
+    for byte in *b"!0" {
+        let (status, output, errors) = directory.run_with_temp(&[byte], &["-d"], &missing)?;
+        assert_eq!(status.code(), Some(3), "{errors:?}");
+        assert!(output.is_empty());
+    }
+    for size in [64, 6_573, 6_574, 6_575, 10_241] {
+        let input: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();
+        let mut encoded = vec![0; gnunet_types::base32::encoded_len(size)?];
+        gnunet_types::base32::encode(&input, &mut encoded)?;
+        let (status, output, errors) =
+            directory.run_with_temp(&encoded, &["--decode"], &missing)?;
+        if size <= 6_574 {
+            assert!(status.success(), "{status}: {errors:?}");
+            assert_eq!(output, input);
+        } else {
+            assert_eq!(status.code(), Some(5), "{errors:?}");
+            assert!(output.is_empty());
+            let (status, output, errors) = directory.run(&encoded, &["--decode"])?;
+            assert!(status.success(), "{status}: {errors:?}");
+            assert_eq!(output, input);
+        }
+        // Keep a valid length but invalidate the final digit. This exercises
+        // both a buffered prefix and a prefix already in the anonymous file.
+        let last = encoded.last_mut().ok_or("empty fixture")?;
+        *last = b'!';
+        let (status, output, errors) = directory.run(&encoded, &["-d"])?;
+        assert_eq!(status.code(), Some(3), "{errors:?}");
+        assert!(output.is_empty());
     }
     Ok(())
 }

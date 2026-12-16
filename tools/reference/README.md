@@ -675,3 +675,24 @@ for WATCH persistence and other client behavior.
 Keep logs, receipts and transcripts under `target/`. Check the run report for
 the comparison and cleanup results. Evidence tools that fingerprint source
 inputs require a tracked checkout.
+
+## Compare bandwidth accounting
+
+Supply one successful pinned Git build receipt and one signed GNU package
+receipt from the commands above. This check does not start a service or change
+traffic policy. It compares the public C API against the Rust rate and
+caller-clocked accounting implementations.
+
+```sh
+cargo build --locked -p gnunet-resources --example bandwidth_reference
+python3 -B tools/reference/bandwidth_compare.py \
+  --rust target/debug/examples/bandwidth_reference \
+  --pinned "$gnunet_ref/build/build-result.json" \
+  --published "$gnunet_ref/published-build/build-result.json" \
+  --output "$gnunet_ref/bandwidth-comparison"
+```
+
+The output directory must be new. The runner retains each probe's stdout and
+stderr and returns failure on a provenance error, unsuccessful probe, or
+byte-for-byte mismatch. The C driver is test-only. Arithmetic at unsupported
+boundaries is covered separately by the Rust package tests.

@@ -12,12 +12,11 @@ use gnunet_client_host::{
 };
 pub use gnunet_service_runtime::clock::Bounds;
 use gnunet_service_runtime::framing::{
-    Accounting, Budget, Class, Limits as FrameLimits, OwnedFrame, ReadStep,
+    Class, Limits as FrameLimits, MAX_MESSAGE_SIZE, ReadStep, SendQueue,
 };
 use gnunet_types::Error as Fault;
-use gnunet_wire::official::transport_application::{
-    PREFERENCE_BYTES, Preference, Request, ValidateAddress,
-};
+use gnunet_wire::official::transport_application::{PREFERENCE_BYTES, ValidationParts};
+pub use gnunet_wire::official::transport_application::{Preference, Request};
 use std::{
     io,
     task::{Context, Poll},
@@ -69,6 +68,22 @@ struct Pending {
     sequence: u64,
     written: usize,
 }
+// Both TRANSPORT sources encode into final storage and recheck the live
+// native limit immediately before publication. Their origin types, pending
+// state and response semantics deliberately remain independent.
+fn admit<Id: Copy>(
+    mut queue: SendQueue<'_, Id>,
+    origin: Id,
+    admission: Bounds,
+    len: usize,
+    encode: impl FnOnce(&mut [u8]) -> Result<usize, Fault>,
+) -> Result<Id, Fault> {
+    queue.enqueue_encoded_with_origin(len, Class::Ordinary, encode, || {
+        admission.check_native().map_err(|_| Fault::Deadline)?;
+        Ok(origin)
+    })
+}
+
 /// Caller-driven original TRANSPORT application source, with at most one
 /// pending frame and explicit physical retirement before replacement.
 pub struct Application {
@@ -85,16 +100,7 @@ pub struct Application {
     closed: bool,
 }
 fn framing(io: usize) -> FrameLimits {
-    FrameLimits {
-        frame_bytes: 65535,
-        ordinary: Budget {
-            frames: 2,
-            bytes: 131070,
-        },
-        reserved: Budget::default(),
-        accounting: Accounting::Retained,
-        io_slice_bytes: io,
-    }
+    FrameLimits::single_frame(MAX_MESSAGE_SIZE, io)
 }
 impl Application {
     /// Create an original source using the caller's shared clock/resolution.
@@ -160,7 +166,7 @@ impl Application {
             closed: false,
         })
     }
-    fn check_io(&self, admission: Option<Bounds>) -> Result<(), Error> {
+    fn check_io(&self, admission: Option<Bounds>) -> Result<Bounds, Error> {
         let pending = admission.or_else(|| self.pending.as_ref().map(|p| p.bound.bounds()));
         let bounds = pending.map_or(self.initial.bounds(), |pending| {
             self.initial.bounds().capped_by(pending)
@@ -170,7 +176,7 @@ impl Application {
             guard()?;
         }
         bounds.check(self.source.clock().as_ref())?;
-        Ok(())
+        Ok(bounds)
     }
     /// Whether one new operation can be admitted to this attached original MQ.
     #[must_use]
@@ -189,20 +195,7 @@ impl Application {
         let bound = Alarm::new(bounds);
         bound.check(self.source.clock().as_ref())?;
         let address = gnunet_hello::Address::from_uri(uri)?;
-        let n = address
-            .scheme()
-            .len()
-            .checked_add(1)
-            .and_then(|n| n.checked_add(address.body().len()))
-            .ok_or(Fault::Overflow)?;
-        let mut bytes = buffer(ValidateAddress::encoded_len(n)?)?;
-        ValidateAddress::encode_parts(
-            0,
-            peer,
-            &[address.scheme(), b"-", address.body()],
-            &mut bytes,
-        )?;
-        self.enqueue(OwnedFrame::new(bytes), bound)
+        self.validation(peer, &[address.scheme(), b"-", address.body()], 0, bound)
     }
     /// Enqueue one exact NUL-free official communicator address with the
     /// caller's actual network classification. This remains only a validation
@@ -216,13 +209,22 @@ impl Application {
     ) -> Result<(), Error> {
         let bound = Alarm::new(bounds);
         bound.check(self.source.clock().as_ref())?;
-        let total = ValidateAddress::encoded_len(address.len())?;
         if address.is_empty() {
             return Err(Fault::InvalidInput.into());
         }
-        let mut bytes = buffer(total)?;
-        ValidateAddress::encode_parts(network, peer, &[address], &mut bytes)?;
-        self.enqueue(OwnedFrame::new(bytes), bound)
+        self.validation(peer, &[address], network, bound)
+    }
+    fn validation(
+        &mut self,
+        peer: [u8; 32],
+        parts: &[&[u8]],
+        network: u32,
+        bound: Alarm,
+    ) -> Result<(), Error> {
+        let address = ValidationParts::new(parts)?;
+        self.enqueue(address.encoded_len(), bound, |bytes| {
+            address.encode(network, peer, bytes)
+        })
     }
     /// Enqueue the original public preference1/cancel1300/1301 operation.
     pub fn preference(
@@ -231,44 +233,42 @@ impl Application {
         cancel: bool,
         bounds: Bounds,
     ) -> Result<(), Error> {
-        let bound = Alarm::new(bounds);
-        let mut bytes = buffer(PREFERENCE_BYTES)?;
         let preference = Preference::background(peer);
-        if cancel {
+        let request = if cancel {
             Request::Cancel(preference)
         } else {
             Request::Suggest(preference)
-        }
-        .encode(&mut bytes)?;
-        self.enqueue(OwnedFrame::new(bytes), bound)
+        };
+        self.preference_request(request, bounds)
     }
-    fn enqueue(&mut self, frame: OwnedFrame, bound: Alarm) -> Result<(), Error> {
+    /// Submit an exact suggestion or cancellation, preserving all priority bits
+    /// and the requested byte rate. Cancel with the original preference.
+    /// A local write does not imply remote acceptance or bandwidth enforcement.
+    pub fn preference_request(&mut self, request: Request, bounds: Bounds) -> Result<(), Error> {
+        self.enqueue(PREFERENCE_BYTES, Alarm::new(bounds), |bytes| {
+            request.encode(bytes)
+        })
+    }
+    fn enqueue(
+        &mut self,
+        len: usize,
+        bound: Alarm,
+        encode: impl FnOnce(&mut [u8]) -> Result<usize, Fault>,
+    ) -> Result<(), Error> {
         if !self.idle() {
             return Err(Fault::WouldBlock.into());
         }
-        self.check_io(Some(bound.bounds()))?;
-        let sequence = self.next.checked_add(1).ok_or(Fault::Overflow)?;
+        let admission = self.check_io(Some(bound.bounds()))?;
+        let origin = Origin {
+            epoch: self.epoch,
+            sequence: self.next.checked_add(1).ok_or(Fault::Overflow)?,
+        };
         let framed = self.channel.framing_mut().ok_or(Fault::NotReady)?;
-        framed.reserve(frame.len(), Class::Ordinary)?;
-        // Preserve the same hard after clock/reservation, immediately before
-        // actual queue admission. This is still not a complete write receipt.
-        if tokio::time::Instant::now() >= bound.bounds().hard() {
-            return Err(Fault::Deadline.into());
-        }
-        framed
-            .enqueue_owned(
-                frame,
-                Origin {
-                    epoch: self.epoch,
-                    sequence,
-                },
-                Class::Ordinary,
-            )
-            .map_err(|e| e.reason)?;
-        self.next = sequence;
+        let accepted = admit(framed.send_queue(), origin, admission, len, encode)?;
+        self.next = accepted.sequence;
         self.pending = Some(Pending {
             bound,
-            sequence,
+            sequence: accepted.sequence,
             written: 0,
         });
         Ok(())
@@ -415,9 +415,6 @@ impl Application {
         Ok(())
     }
 }
-fn buffer(n: usize) -> Result<Vec<u8>, Error> {
-    let mut b = Vec::new();
-    b.try_reserve_exact(n).map_err(|_| Fault::Capacity)?;
-    b.resize(n, 0);
-    Ok(b)
-}
+
+#[cfg(test)]
+mod tests;

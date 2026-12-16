@@ -5,8 +5,7 @@ pub use gnunet_client_host::EndpointSource;
 use gnunet_client_host::channel::{Channel, ConnectionStep};
 use gnunet_service_runtime::clock::Alarm;
 use gnunet_service_runtime::framing::{
-    Accounting, Budget, Class, Limits as FrameLimits, OwnedFrame, ReadStep, ReceiveLayout,
-    ReceiveStorage,
+    Accounting, Budget, Limits as FrameLimits, OwnedFrame, ReadStep, ReceiveLayout, ReceiveStorage,
 };
 use gnunet_types::Error as Fault;
 pub use gnunet_wire::official::transport_monitor::{Request as Query, Response};
@@ -348,14 +347,17 @@ impl Client {
     /// Earliest unchanged native phase/source target; useful while the caller
     /// lends an owned observation to a bounded output sink.
     pub fn native_deadline(&self) -> Instant {
-        let mut hard = self.overall.bounds().hard();
+        self.active_bounds().hard()
+    }
+    fn active_bounds(&self) -> Bounds {
+        let mut bounds = self.overall.bounds();
         if let Some(b) = &self.initial {
-            hard = hard.min(b.bounds().hard())
+            bounds = bounds.capped_by(b.bounds());
         }
         if let Some(b) = &self.input {
-            hard = hard.min(b.bounds().hard())
+            bounds = bounds.capped_by(b.bounds());
         }
-        hard
+        bounds
     }
     /// Clock-free original-source deadline guard. It performs no new source IO
     /// and may be polled while the caller's output sink is blocked.
@@ -463,25 +465,15 @@ impl Client {
                     self.guard(cx)?;
                     self.check()?;
                     let next = self.next.checked_add(1).ok_or(Fault::Overflow)?;
-                    let mut bytes = crate::buffer(REQUEST_BYTES)?;
-                    self.query.encode(&mut bytes)?;
+                    let bounds = self.active_bounds();
                     let framing = self.channel.framing_mut().ok_or(Fault::NotReady)?;
-                    framing.reserve(REQUEST_BYTES, Class::Ordinary)?;
-                    if Instant::now() >= self.overall.bounds().hard()
-                        || self
-                            .initial
-                            .as_ref()
-                            .is_some_and(|b| Instant::now() >= b.bounds().hard())
-                    {
-                        return Poll::Ready(Err(Fault::Deadline.into()));
-                    }
-                    framing
-                        .enqueue_owned(
-                            OwnedFrame::new(bytes),
-                            Origin { epoch: next },
-                            Class::Ordinary,
-                        )
-                        .map_err(|e| e.reason)?;
+                    crate::admit(
+                        framing.send_queue(),
+                        Origin { epoch: next },
+                        bounds,
+                        REQUEST_BYTES,
+                        |out| self.query.encode(out),
+                    )?;
                     let epoch = Epoch {
                         domain: self.domain.clone(),
                         serial: next,

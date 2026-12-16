@@ -10,6 +10,7 @@ extern crate alloc;
 
 #[cfg(feature = "alloc")]
 mod allocation;
+mod bandwidth;
 mod budget;
 mod lease;
 #[cfg(feature = "alloc")]
@@ -24,6 +25,7 @@ pub use allocation::{
     reclaim_sparse, reclaim_sparse_above, reclaim_sparse_deque, try_reserve_bounded,
     try_reserve_bounded_deque, try_reserve_bounded_heap, validate_array_capacity,
 };
+pub use bandwidth::BandwidthTracker;
 pub use budget::{
     BudgetOwner, Partition, PartitionBudget, PartitionCost, PartitionUsage, Reservation,
 };

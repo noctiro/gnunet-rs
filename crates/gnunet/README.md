@@ -25,6 +25,7 @@ configuration, sockets or runtime drivers.
 | Area | Examples |
 | --- | --- |
 | Shared formats/types | `gnunet::wire`, `gnunet::types`, `gnunet::resources` |
+| Bandwidth | `gnunet::types::Bandwidth` for byte rates and TRANSPORT preferences; `gnunet::resources::BandwidthTracker` for caller-clocked quota accounting and optional excess notices. The separate native adapter `gnunet_transport_application_host::Application::preference_request` sends an explicit rate and priority on suggestion or cancellation. No automatic traffic shaping is enabled. |
 | Crypto/artifacts | `gnunet::crypto`, `gnunet::session_crypto`, `gnunet::hello`, `gnunet::gnscrypto` with `portable` or their individual features |
 | GNS ciphertext verification | `gnunet::gnscrypto` with `gnscrypto-verify` for public keys, labels, queries and signatures; `gnscrypto` adds payload sealing and opening |
 | Pure engines | `gnunet::core`, `gnunet::transport`, `gnunet::tcp`, `gnunet::udp`, `gnunet::statistics` with `portable` or their individual features |

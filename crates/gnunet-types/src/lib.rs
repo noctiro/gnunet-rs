@@ -1,9 +1,11 @@
 //! Checked resource units, capability contracts and errors shared by GNUnet components.
 #![no_std]
 #![forbid(unsafe_code)]
+mod bandwidth;
 pub mod base32;
 mod block;
 mod entropy;
+pub use bandwidth::Bandwidth;
 pub use block::BlockType;
 use core::fmt;
 pub use entropy::Entropy;
@@ -136,6 +138,10 @@ unit!(
     u64,
     "An internal monotonic microsecond timestamp, separate from wire UTC."
 );
+impl Duration {
+    /// One second in the internal microsecond clock domain.
+    pub const SECOND: Self = Self(1_000_000);
+}
 impl MonoInstant {
     /// Compute an original deadline without wrapping.
     pub fn after(self, duration: Duration) -> Result<Self, Error> {

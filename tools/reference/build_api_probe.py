@@ -26,6 +26,7 @@ class ApiProbe:
     libraries: tuple[tuple[str, str], ...]
     cflags: tuple[str, ...] = ()
     self_test: tuple[str, ...] = ()
+    record_generated_header: bool = False
 
     @property
     def kind(self):
@@ -42,7 +43,12 @@ class ApiProbe:
 
     def _input_digests(self, reference, generated, libraries):
         digests = {path: sha256(path) for path in (self.source, self.builder, Path(__file__).resolve())}
-        for path in (generated, *libraries):
+        # The base statistics build does not record the public header. For
+        # probes explicitly opting in, bind it into the local probe receipt
+        # instead, and verify it both before and after the compile and run.
+        if self.record_generated_header and generated not in reference.digests:
+            digests[generated] = sha256(generated)
+        for path in libraries if generated in digests else (generated, *libraries):
             if path not in reference.digests:
                 raise ValueError(f"probe input is missing from the official build: {path}")
             digests[path] = reference.digests[path]

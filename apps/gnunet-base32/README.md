@@ -22,9 +22,10 @@ printf D1JPRV3F | gnunet-base32 -d
 
 Fixed input/output arrays retain at most seven carried input bytes. Encoding
 writes complete groups incrementally. Decoding validates the entire input
-before writing stdout, storing decoded groups in a private disk spool rather
-than accumulating them in memory. The spool is created only for the first
-nonempty decoded group.
+before writing stdout. A result of up to 6,574 bytes stays in the existing
+output buffer and needs no temporary directory. For larger results, the
+decoder writes batches to a private disk spool, then replays it only after
+successful validation at EOF. Neither path exposes a malformed prefix.
 
 The shared native filesystem adapter creates a private directory and file
 relative to retained directory handles. Unix uses owner-only permissions;

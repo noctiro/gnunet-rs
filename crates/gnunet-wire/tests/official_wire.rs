@@ -718,3 +718,25 @@ fn communicator_fixed_callbacks_preserve_raw_bits_and_refuse_extended_frames() -
     }
     Ok(())
 }
+
+#[test]
+fn transport_preferences_preserve_the_full_network_order_byte_rate() -> Result<(), Error> {
+    use gnunet_types::Bandwidth;
+    use gnunet_wire::official::transport_application::{PREFERENCE_BYTES, Preference, Request};
+    let background = Preference::background([0x5a; 32]);
+    assert_eq!(background.requested_bandwidth(), Bandwidth::ZERO);
+    for raw in [0_u32, 0x0102_0304, u32::MAX] {
+        let rate = Bandwidth::from_bytes_per_second(raw);
+        let preference = background.with_bandwidth(rate);
+        assert_eq!(preference.bandwidth, raw);
+        for request in [Request::Suggest(preference), Request::Cancel(preference)] {
+            let mut output = [0xa5; PREFERENCE_BYTES];
+            assert_eq!(request.encode(&mut output[..43]), Err(Error::Capacity));
+            assert_eq!(output, [0xa5; PREFERENCE_BYTES]);
+            assert_eq!(request.encode(&mut output)?, 44);
+            assert_eq!(&output[40..], &raw.to_be_bytes());
+            assert_eq!(Request::decode(&output)?, request);
+        }
+    }
+    Ok(())
+}

@@ -447,8 +447,10 @@ fn private_file_identity_refuses_hard_link_aliases_and_native_lock_release_is_ob
     let file = directory.create_private_file(OsStr::new("lock"))?;
     let original = private_single_file_identity(&file)?;
     assert_eq!(file_links(&file)?, 1);
+    assert_eq!(FileIdentity::with_link_count(&file)?, (original, 1));
     fs::hard_link(scratch.0.join("lock"), scratch.0.join("alias"))?;
     assert_eq!(file_links(&file)?, 2);
+    assert_eq!(FileIdentity::with_link_count(&file)?, (original, 2));
     assert!(private_single_file_identity(&file).is_err());
     fs::remove_file(scratch.0.join("alias"))?;
     assert_eq!(private_single_file_identity(&file)?, original);

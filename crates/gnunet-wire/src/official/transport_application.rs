@@ -1,7 +1,7 @@
 //! Official TRANSPORT application connection preferences and address hints.
 
 use super::{Frame, MessageHeader, message_type as mt};
-use gnunet_types::Error;
+use gnunet_types::{Bandwidth, Error};
 
 /// Exact size of a suggestion or cancellation, including its common header.
 pub const PREFERENCE_BYTES: usize = 44;
@@ -58,13 +58,39 @@ impl<'a> ValidateAddress<'a> {
         address: &[&[u8]],
         output: &mut [u8],
     ) -> Result<usize, Error> {
+        ValidationParts::new(address)?.encode(network, peer, output)
+    }
+}
+
+/// A preflighted address, borrowed until it is encoded in the caller's final
+/// frame. No joined string or repeated NUL check is required.
+pub struct ValidationParts<'a> {
+    address: &'a [&'a [u8]],
+    total: usize,
+}
+
+impl<'a> ValidationParts<'a> {
+    /// Check the exact wire length and reject embedded NUL before allocation.
+    pub fn new(address: &'a [&'a [u8]]) -> Result<Self, Error> {
         let count = address.iter().try_fold(0_usize, |count, part| {
             count.checked_add(part.len()).ok_or(Error::TooLarge)
         })?;
-        let total = Self::encoded_len(count)?;
+        let total = ValidateAddress::encoded_len(count)?;
         if address.iter().any(|part| part.contains(&0)) {
             return Err(Error::InvalidInput);
         }
+        Ok(Self { address, total })
+    }
+
+    /// Exact total including the header and terminator.
+    #[must_use]
+    pub const fn encoded_len(&self) -> usize {
+        self.total
+    }
+
+    /// Write this validated address once. Insufficient capacity leaves output unchanged.
+    pub fn encode(self, network: u32, peer: [u8; 32], output: &mut [u8]) -> Result<usize, Error> {
+        let Self { address, total } = self;
         let output = output.get_mut(..total).ok_or(Error::Capacity)?;
         MessageHeader::from_total_size(mt::TRANSPORT_REQUEST_HELLO_VALIDATION, total)?
             .encode(output)?;
@@ -93,6 +119,19 @@ pub struct Preference {
 }
 
 impl Preference {
+    /// Read the requested rate without interpreting it as an admission decision.
+    #[must_use]
+    pub const fn requested_bandwidth(&self) -> Bandwidth {
+        Bandwidth::from_bytes_per_second(self.bandwidth)
+    }
+
+    /// Set a requested rate without changing the peer or preference bits.
+    #[must_use]
+    pub const fn with_bandwidth(mut self, rate: Bandwidth) -> Self {
+        self.bandwidth = rate.bytes_per_second();
+        self
+    }
+
     /// Request a background connection without a bandwidth reservation.
     #[must_use]
     pub const fn background(peer: [u8; 32]) -> Self {
@@ -123,7 +162,10 @@ impl Request {
         let preference = Preference {
             priority: u32::from_be_bytes(input[4..8].try_into().map_err(|_| Error::Truncated)?),
             peer: input[8..40].try_into().map_err(|_| Error::Truncated)?,
-            bandwidth: u32::from_be_bytes(input[40..44].try_into().map_err(|_| Error::Truncated)?),
+            bandwidth: Bandwidth::from_be_bytes(
+                input[40..44].try_into().map_err(|_| Error::Truncated)?,
+            )
+            .bytes_per_second(),
         };
         match frame.header().message_type() {
             mt::TRANSPORT_SUGGEST => Ok(Self::Suggest(preference)),
@@ -142,7 +184,7 @@ impl Request {
         MessageHeader::from_total_size(message_type, PREFERENCE_BYTES)?.encode(output)?;
         output[4..8].copy_from_slice(&preference.priority.to_be_bytes());
         output[8..40].copy_from_slice(&preference.peer);
-        output[40..44].copy_from_slice(&preference.bandwidth.to_be_bytes());
+        output[40..44].copy_from_slice(&preference.requested_bandwidth().to_be_bytes());
         Ok(PREFERENCE_BYTES)
     }
 }

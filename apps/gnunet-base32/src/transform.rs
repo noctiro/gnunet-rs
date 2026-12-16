@@ -1,11 +1,21 @@
 use crate::{Cause, Problem, descriptors::Descriptor, spool::Spool};
-use gnunet_types::base32::{decode as decode_base32, encode as encode_base32};
 use std::{fmt, future::poll_fn, io, task::Poll};
+mod output;
 mod signals;
 use signals::Signals;
 pub(crate) const INPUT: usize = 4096;
 const RETAINED: usize = INPUT + 8;
 pub(crate) const OUTPUT: usize = RETAINED * 8 / 5 + 8;
+pub(super) enum Mode {
+    Encode,
+    Decode,
+}
+
+struct Buffers {
+    incoming: [u8; RETAINED],
+    outgoing: [u8; OUTPUT],
+}
+
 #[derive(Debug, Default)]
 struct Facts {
     input_bytes: u64,
@@ -78,92 +88,15 @@ async fn read(
     })
     .await
 }
-async fn output(
-    output: &mut Descriptor,
-    signals: &mut Signals,
-    facts: &mut Facts,
-    bytes: &[u8],
-) -> Result<(), Problem> {
-    let mut at = 0;
-    while at < bytes.len() {
-        let n = poll_fn(|cx| {
-            signals.check(cx, facts)?;
-            match output.write(cx, &bytes[at..]) {
-                Poll::Ready(Ok(0)) => Poll::Ready(Err(Problem::message(4, "zero stdout write"))),
-                Poll::Ready(Ok(n)) => {
-                    count(&mut facts.stdout_bytes, n)?;
-                    Poll::Ready(Ok(n))
-                }
-                Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
-                    cx.waker().wake_by_ref();
-                    Poll::Pending
-                }
-                Poll::Ready(Err(e)) => Poll::Ready(Err(Problem::new(4, e))),
-                Poll::Pending => Poll::Pending,
-            }
-        })
-        .await?;
-        at += n;
-        tokio::task::yield_now().await;
-    }
-    Ok(())
-}
-async fn spooled(
-    owner: &mut Option<Spool>,
-    signals: &mut Signals,
-    facts: &mut Facts,
-    bytes: &[u8],
-) -> Result<(), Problem> {
-    if bytes.is_empty() {
-        return Ok(());
-    }
-    if owner.is_none() {
-        poll_fn(|cx| {
-            signals.check(cx, facts)?;
-            let result = Spool::create(owner);
-            facts.spool_created |= owner.is_some();
-            Poll::Ready(result.map_err(|e| Problem::new(5, e)))
-        })
-        .await?;
-    }
-    let spool = owner
-        .as_mut()
-        .ok_or_else(|| Problem::message(5, "spool owner absent"))?;
-    let mut at = 0;
-    while at < bytes.len() {
-        let n = poll_fn(|cx| {
-            signals.check(cx, facts)?;
-            match spool.write(&bytes[at..]) {
-                Ok(0) => Poll::Ready(Err(Problem::message(5, "zero private spool write"))),
-                Ok(n) => {
-                    count(&mut facts.spool_bytes, n)?;
-                    Poll::Ready(Ok(n))
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                    cx.waker().wake_by_ref();
-                    Poll::Pending
-                }
-                Err(e) => Poll::Ready(Err(Problem::new(5, e))),
-            }
-        })
-        .await?;
-        at += n;
-        tokio::task::yield_now().await;
-    }
-    Ok(())
-}
 async fn convert(
-    decode: bool,
     input: &mut Descriptor,
-    out: &mut Descriptor,
+    incoming: &mut [u8; RETAINED],
+    mut delivery: output::Output<'_>,
     signals: &mut Signals,
-    spool: &mut Option<Spool>,
     facts: &mut Facts,
 ) -> Result<(), Problem> {
-    let mut incoming = [0u8; RETAINED];
-    let mut outgoing = [0u8; OUTPUT];
     let mut retained = 0;
-    let unit = if decode { 8 } else { 5 };
+    let unit = delivery.input_group();
     loop {
         let n = read(
             input,
@@ -175,16 +108,7 @@ async fn convert(
         let total = retained + n;
         let complete = if n == 0 { total } else { total / unit * unit };
         if complete != 0 {
-            let chunk = &incoming[..complete];
-            if decode {
-                let produced =
-                    decode_base32(chunk, &mut outgoing).map_err(|error| Problem::new(3, error))?;
-                spooled(spool, signals, facts, &outgoing[..produced]).await?;
-            } else {
-                let produced =
-                    encode_base32(chunk, &mut outgoing).map_err(|error| Problem::new(1, error))?;
-                output(out, signals, facts, &outgoing[..produced]).await?;
-            }
+            delivery.push(&incoming[..complete], signals, facts).await?;
         }
         if n == 0 {
             facts.validated = true;
@@ -194,51 +118,36 @@ async fn convert(
         retained = total - complete;
         tokio::task::yield_now().await;
     }
-    if decode && let Some(spool) = spool.as_mut() {
-        poll_fn(|cx| {
-            signals.check(cx, facts)?;
-            Poll::Ready(spool.rewind().map_err(|e| Problem::new(5, e)))
-        })
-        .await?;
-        let mut delivered = 0u64;
-        loop {
-            let n = poll_fn(|cx| {
-                signals.check(cx, facts)?;
-                match spool.read(&mut outgoing) {
-                    Ok(n) => Poll::Ready(Ok(n)),
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                        cx.waker().wake_by_ref();
-                        Poll::Pending
-                    }
-                    Err(e) => Poll::Ready(Err(Problem::new(5, e))),
-                }
-            })
-            .await?;
-            if n == 0 {
-                break;
-            }
-            count(&mut delivered, n)?;
-            output(out, signals, facts, &outgoing[..n]).await?;
-            tokio::task::yield_now().await;
-        }
-        if delivered != facts.spool_bytes {
-            return Err(Problem::message(5, "private spool extent changed"));
-        }
-    }
+    delivery.finish(signals, facts).await?;
     facts.output_complete = true;
     Ok(())
 }
-pub(super) async fn run(decode: bool) -> Result<(), Problem> {
+pub(super) fn run(mode: Mode) -> Result<(), Problem> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        // Only stdin, stdout, signals and runtime wakeups share this driver.
+        // This caps the poll batch, not registrations or pending work.
+        .max_io_events_per_tick(8)
+        .enable_all()
+        .build()
+        .map_err(|e| Problem::new(1, e))?;
+    // Keep the fixed scratch outside the futures moved through the runtime.
+    let mut buffers = Buffers {
+        incoming: [0; RETAINED],
+        outgoing: [0; OUTPUT],
+    };
+    runtime.block_on(drive(mode, &mut buffers))
+}
+
+async fn drive(mode: Mode, buffers: &mut Buffers) -> Result<(), Problem> {
     let mut signals = Signals::new().map_err(|e| Problem::new(1, e))?;
     let (mut input, mut output) = Descriptor::pair().map_err(|e| Problem::new(1, e))?;
     let mut spool = None;
     let mut facts = Facts::default();
     let original = convert(
-        decode,
         &mut input,
-        &mut output,
+        &mut buffers.incoming,
+        output::Output::new(mode, &mut output, &mut spool, &mut buffers.outgoing),
         &mut signals,
-        &mut spool,
         &mut facts,
     )
     .await
